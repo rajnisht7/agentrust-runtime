@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pathlib
 import socket
 import threading
 import time
@@ -14,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime.model_gateway.app import create_app
 from agentrust_runtime.model_gateway.edge import ModelEdge
-from tests import fake_model
+from tests import fake_model, tool_server
 
 
 def serve(app: Any) -> tuple[str, Callable[[], None]]:
@@ -104,3 +105,22 @@ def gateway(upstream: str, tmp_path: Any) -> Iterator[Callable[..., tuple[str, R
     yield make
     for stop in stops:
         stop()
+
+
+@pytest.fixture(scope="session")
+def tools() -> Any:
+    url, stop = serve(tool_server.app)
+    yield url + "/mcp"
+    stop()
+
+
+@pytest.fixture
+def setup(tmp_path: pathlib.Path, upstream: str, tools: str, monkeypatch: Any) -> dict[str, Any]:
+    monkeypatch.setenv("CMCP_DEV_MODE", "1")
+    monkeypatch.setenv("AGENT_LOG", str(tmp_path / "agent.log"))
+    return {
+        "tmp": tmp_path,
+        "upstream": upstream,
+        "cmcp_config": tool_server.write_cmcp_setup(tmp_path / "cmcp", tools),
+        "requester": Ed25519PrivateKey.generate(),
+    }

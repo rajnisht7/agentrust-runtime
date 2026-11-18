@@ -1,0 +1,10 @@
+{
+  "name": "agentrust-runtime-ts-agent",
+  "private": true,
+  "type": "module",
+  "description": "A test agent on the official TypeScript SDKs, for tests/test_e2e_agents.py.",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.10.0",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  }
+}

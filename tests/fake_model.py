@@ -12,6 +12,8 @@ no provider is called. Scripts:
     fake-stream-error   a stream that ends in an error event
     fake-big-int        a tool_use whose input holds an integer beyond 2^53
     fake-odd-tool       a tool_use whose name is not a block identifier
+    fake-agent          a tool-use loop: asks for the request's weather tool, then,
+                        given its tool_result, answers quoting it
     anything else       echoed as the model, with one text block
 """
 
@@ -31,7 +33,28 @@ TOOL_INPUT = {"city": "Paris", "days": 3}
 RECEIVED: list[tuple[str, dict[str, str], bytes]] = []
 
 
-def _content(model: str) -> list[dict[str, Any]]:
+def _agent_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
+    """One turn of a model working through a task with whatever tools it is offered."""
+    messages = params.get("messages") or []
+    last = messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+    results = [b for b in last if isinstance(b, dict) and b.get("type") == "tool_result"] if (
+        isinstance(last, list)) else []
+    if results:
+        content = results[-1].get("content")
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        return [{"type": "text", "text": f"Done. The tool said: {content}"}]
+    for tool in params.get("tools") or []:
+        name = tool.get("name", "") if isinstance(tool, dict) else ""
+        if "weather" in name:
+            return [{"type": "text", "text": "Let me look."},
+                    {"type": "tool_use", "id": "toolu_agent", "name": name, "input": TOOL_INPUT}]
+    return [{"type": "text", "text": "I have no weather tool."}]
+
+
+def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    if model == "fake-agent":
+        return _agent_turn(params or {})
     text = {"type": "text", "text": "Let me look."}
     tool = {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": TOOL_INPUT}
     if model == "fake-tool":
@@ -77,8 +100,8 @@ def _block_delta(index: int, delta: dict[str, Any]) -> bytes:
     return _sse("content_block_delta", data)
 
 
-def stream_events(model: str) -> list[bytes]:
-    content = _content(model)
+def stream_events(model: str, params: dict[str, Any] | None = None) -> list[bytes]:
+    content = _content(model, params)
     message = _message(model, [])
     message["stop_reason"] = None
     message["usage"] = {"input_tokens": 21, "output_tokens": 1}
@@ -122,13 +145,13 @@ async def messages(request: Request) -> Response:
         delay = float(request.headers.get("x-fake-delay", "0"))
 
         async def gen():
-            for event in stream_events(model):
+            for event in stream_events(model, params):
                 yield event
                 if delay:
                     await asyncio.sleep(delay)
 
         return StreamingResponse(gen(), media_type="text/event-stream")
-    return JSONResponse(_message(model, _content(model)))
+    return JSONResponse(_message(model, _content(model, params)))
 
 
 async def count_tokens(request: Request) -> Response:

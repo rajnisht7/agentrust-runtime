@@ -25,31 +25,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentrust_runtime.cli import main as cli
 from agentrust_runtime.run import EXIT_SETUP, RunError, prepare_contract, run
 from tests import tool_server
-from tests.conftest import serve
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 AGENT = [sys.executable, str(ROOT / "tests" / "agents" / "agent.py")]
 TASK = {"statement_commitment": "sha256:" + "1" * 64}
 WEATHER = {"city": "Paris", "days": 3}  # what the fake model asks for, too
-
-
-@pytest.fixture(scope="session")
-def tools() -> Any:
-    url, stop = serve(tool_server.app)
-    yield url + "/mcp"
-    stop()
-
-
-@pytest.fixture
-def setup(tmp_path: pathlib.Path, upstream: str, tools: str, monkeypatch: Any) -> dict[str, Any]:
-    monkeypatch.setenv("CMCP_DEV_MODE", "1")
-    monkeypatch.setenv("AGENT_LOG", str(tmp_path / "agent.log"))
-    return {
-        "tmp": tmp_path,
-        "upstream": upstream,
-        "cmcp_config": tool_server.write_cmcp_setup(tmp_path / "cmcp", tools),
-        "requester": Ed25519PrivateKey.generate(),
-    }
 
 
 def _template(**members: Any) -> dict[str, Any]:

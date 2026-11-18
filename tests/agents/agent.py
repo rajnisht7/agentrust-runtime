@@ -6,6 +6,8 @@ come from AGENT_PLAN (a JSON list):
 
     ["model", "<model>"]          a model call (streamed with "stream" as a third item)
     ["tool", "<name>", {...}]     a tool call through cMCP
+    ["loop", "<model>"]           an agent loop: offer cMCP's tools to the model and
+                                  run what it asks for until it answers
     ["sleep", <seconds>]
     ["hang"]                      wait for a signal
     ["hang-trap", <code>]         handle SIGINT and SIGTERM; after the first, wait a
@@ -51,6 +53,37 @@ async def call_tools(calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
             return out
 
 
+async def agent_loop(client: anthropic.Anthropic, model: str) -> dict[str, Any]:
+    """Offer cMCP's tools to the model, run each tool it asks for through cMCP, and
+    give it the results, until it answers."""
+    async with streamable_http_client(os.environ["AGENTRUST_CMCP_URL"]) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            listed = await session.list_tools()
+            tools = [{"name": t.name.replace(".", "_"), "description": t.description or "",
+                      "input_schema": t.input_schema} for t in listed.tools]
+            names = {t.name.replace(".", "_"): t.name for t in listed.tools}
+            messages: list[dict[str, Any]] = [{"role": "user", "content": "Weather in Paris?"}]
+            called = []
+            for _ in range(5):
+                message = client.messages.create(model=model, max_tokens=256, tools=tools,
+                                                  messages=messages)
+                asks = [b for b in message.content if b.type == "tool_use"]
+                if not asks:
+                    return {"answer": message.content[0].text, "called": called}
+                messages.append({"role": "assistant",
+                                 "content": [b.model_dump() for b in message.content]})
+                results = []
+                for ask in asks:
+                    result = await session.call_tool(names[ask.name], ask.input)
+                    called.append(names[ask.name])
+                    results.append({"type": "tool_result", "tool_use_id": ask.id,
+                                    "content": [{"type": "text", "text": c.text}
+                                                for c in result.content if c.type == "text"]})
+                messages.append({"role": "user", "content": results})
+            return {"answer": None, "called": called}
+
+
 def trap_signals() -> list[int]:
     """Handle SIGINT and SIGTERM until one arrives, then wait a second for a duplicate."""
     received: list[int] = []
@@ -94,6 +127,8 @@ def main() -> int:
                 log({"step": "tool", **result})
             except Exception as exc:  # noqa: BLE001 - the outcome is what the test reads
                 log({"step": "tool", "error": f"{type(exc).__name__}: {exc}"})
+        elif kind == "loop":
+            log({"step": "loop", **asyncio.run(agent_loop(client, step[1]))})
         elif kind == "sleep":
             time.sleep(step[1])
         elif kind == "hang":
