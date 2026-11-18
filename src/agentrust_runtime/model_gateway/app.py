@@ -68,6 +68,11 @@ def create_app(
         async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
             state["client"] = client
             yield
+        # Uvicorn has finished the requests in flight: the last heartbeat follows them.
+        try:
+            await asyncio.to_thread(edge.close)
+        except Exception:
+            logger.exception("model gateway: could not close the edge")
 
     async def proxy(request: Request) -> Response:
         adapter = ADAPTERS.get((request.method, request.url.path))

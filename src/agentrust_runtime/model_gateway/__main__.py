@@ -27,12 +27,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upstream", required=True, help="the provider's base URL")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8600)
-    parser.add_argument("--heartbeat-every-blocks", type=int, default=10)
     args = parser.parse_args(argv)
     try:
-        edge = ModelEdge(
-            load_run_file(args.run_file), heartbeat_every_blocks=args.heartbeat_every_blocks
-        )
+        edge = ModelEdge(load_run_file(args.run_file))
     except ValueError as exc:
         print(f"agentrust-model-gateway: {exc}", file=sys.stderr)
         return 2

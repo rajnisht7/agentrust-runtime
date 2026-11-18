@@ -53,8 +53,9 @@ class Run:
         context = RunContext(
             run_id=self.wrapper.run_id, edge_key=self.edge_key,
             commitment_key=self.commitment_key, blocks=tmp_path / "model.jsonl",
+            every_seconds=3600, every_blocks=every,  # timed heartbeats: see test_wrapper.py
         )
-        self.edge = ModelEdge(context, heartbeat_every_blocks=every, sink=self._record)
+        self.edge = ModelEdge(context, sink=self._record, timer=False)
 
     def _record(self, block: dict[str, Any]) -> None:
         if self._sink is not None:

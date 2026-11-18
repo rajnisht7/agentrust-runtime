@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import threading
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
-from agentrust_trace.edge import Committer, EdgeChain, JsonlSink, RunContext, Sink, identifier
+from agentrust_trace.edge import Committer, RunContext, Sink, identifier, open_edge
 
 from agentrust_runtime.model_gateway.observe import Observation
 
@@ -25,24 +24,17 @@ class ModelEdge:
         self,
         run: RunContext,
         *,
-        heartbeat_every_blocks: int = 10,
         sink: Sink | None = None,
+        timer: bool = True,
     ) -> None:
-        if isinstance(heartbeat_every_blocks, bool) or not isinstance(
-            heartbeat_every_blocks, int
-        ) or heartbeat_every_blocks < 1:
-            raise ValueError("heartbeat_every_blocks must be a positive integer")
         self.run_id = run.run_id
         self._commit = Committer(run.commitment_key)
-        self._chain = EdgeChain(
-            "model-gateway",
-            run.edge_key,
-            run_id=run.run_id,
-            sink=sink if sink is not None else JsonlSink(run.blocks),
-        )
-        self._every = heartbeat_every_blocks
-        self._since_heartbeat = 0
-        self._lock = threading.Lock()
+        # Heartbeats on the run's settings, and tips shared with the run's other edges.
+        self._live = open_edge(run, "model-gateway", sink=sink, timer=timer)
+
+    def close(self) -> None:
+        """Stop heartbeats and write the last one. Call once no call is in flight."""
+        self._live.close()
 
     def record(self, request: bytes, response: bytes, seen: Observation) -> str:
         """Sign one call: the request as sent upstream, the response as the
@@ -71,13 +63,7 @@ class ModelEdge:
         }
         if usage:
             body["usage"] = usage
-        with self._lock:
-            block = self._chain.append("model_call", body, provenance=provenance or None)
-            self._since_heartbeat += 1
-            if self._since_heartbeat >= self._every:
-                self._since_heartbeat = 0
-                # Until edges exchange tips, the one peer known is the wrapper's run_start.
-                self._chain.heartbeat({"wrapper": self.run_id})
+        block = self._live.append("model_call", body, provenance=provenance or None)
         return block_digest(block)
 
     def _args(self, args: Any) -> str:

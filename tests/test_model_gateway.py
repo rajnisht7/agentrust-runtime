@@ -434,3 +434,15 @@ def test_the_adapter_ignores_what_it_cannot_read():
     stream = adapter.stream()
     assert stream.event("x", b"[" * 100_000) == "forward"
     assert stream.event(None, b'{"type": "ping"}') == "now"
+
+
+def test_shutdown_writes_a_last_heartbeat(tmp_path, upstream):
+    from agentrust_runtime.model_gateway.app import create_app
+    from tests.conftest import Run, serve
+
+    run = Run(tmp_path)
+    url, stop = serve(create_app(run.edge, upstream))
+    _post(url, "fake-text")
+    stop()
+    assert [b["kind"] for b in run.blocks] == ["model_call", "heartbeat"]
+    assert run.verify()["classification"] == "verified"
