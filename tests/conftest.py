@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+import uvicorn
+from agentrust_trace import behavior, key_to_jwk
+from agentrust_trace.edge import RunContext, new_commitment_key, start_run
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agentrust_runtime.model_gateway.app import create_app
+from agentrust_runtime.model_gateway.edge import ModelEdge
+from tests import fake_model
+
+
+def serve(app: Any) -> tuple[str, Callable[[], None]]:
+    """Run *app* on a free local port in a thread. Returns its URL and a stopper."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("server did not start")
+        time.sleep(0.01)
+
+    def stop() -> None:
+        server.should_exit = True
+        thread.join(10)
+
+    return f"http://127.0.0.1:{port}", stop
+
+
+class Run:
+    """A wrapper chain and the model-gateway edge of one run."""
+
+    def __init__(self, tmp_path: Any, sink: Callable[[dict[str, Any]], None] | None = None,
+                 every: int = 100) -> None:
+        self.wrapper_key = Ed25519PrivateKey.generate()
+        self.edge_key = Ed25519PrivateKey.generate()
+        self.commitment_key = new_commitment_key()
+        self.wrapper_blocks: list[dict[str, Any]] = []
+        self.wrapper = start_run(self.wrapper_key, sink=self.wrapper_blocks.append)
+        self.blocks: list[dict[str, Any]] = []
+        self._sink = sink
+        context = RunContext(
+            run_id=self.wrapper.run_id, edge_key=self.edge_key,
+            commitment_key=self.commitment_key, blocks=tmp_path / "model.jsonl",
+        )
+        self.edge = ModelEdge(context, heartbeat_every_blocks=every, sink=self._record)
+
+    def _record(self, block: dict[str, Any]) -> None:
+        if self._sink is not None:
+            self._sink(block)
+        self.blocks.append(block)
+
+    def calls(self) -> list[dict[str, Any]]:
+        return [b for b in self.blocks if b["kind"] == "model_call"]
+
+    def verify(self) -> dict[str, Any]:
+        self.wrapper.append("run_end", {"outcome": "completed"})
+        pinned = {
+            "wrapper": [key_to_jwk(self.wrapper_key)],
+            "model-gateway": [key_to_jwk(self.edge_key)],
+        }
+        return behavior.verify_run(self.wrapper_blocks + self.blocks, pinned)
+
+
+_UPSTREAM: dict[str, str] = {}
+
+
+def upstream_url(_gateway_url: str) -> str:
+    """The fake upstream the test gateways forward to."""
+    return _UPSTREAM["url"]
+
+
+@pytest.fixture(scope="session")
+def upstream() -> Iterator[str]:
+    url, stop = serve(fake_model.app)
+    _UPSTREAM["url"] = url
+    yield url
+    stop()
+
+
+@pytest.fixture
+def gateway(upstream: str, tmp_path: Any) -> Iterator[Callable[..., tuple[str, Run]]]:
+    """Start a gateway for a fresh run; returns (url, run)."""
+    stops = []
+
+    def make(**run_options: Any) -> tuple[str, Run]:
+        run = Run(tmp_path, **run_options)
+        url, stop = serve(create_app(run.edge, upstream))
+        stops.append(stop)
+        return url, run
+
+    yield make
+    for stop in stops:
+        stop()

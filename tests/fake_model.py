@@ -1,0 +1,142 @@
+"""A fake Anthropic Messages upstream, scripted by the requested model name.
+
+It speaks the real wire shapes (the official SDK parses everything it sends), so
+no provider is called. Scripts:
+
+    fake-text           one text block
+    fake-tool           text, then a client tool_use streamed in input_json_delta pieces
+    fake-two-tools      text, then two tool_use blocks
+    fake-eager-bad      a tool_use whose streamed input is not valid JSON
+    fake-server-tool    a server_tool_use (runs at the provider), then text
+    fake-error          a 400 error response
+    fake-stream-error   a stream that ends in an error event
+    fake-big-int        a tool_use whose input holds an integer beyond 2^53
+    fake-odd-tool       a tool_use whose name is not a block identifier
+    anything else       echoed as the model, with one text block
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+TOOL_INPUT = {"city": "Paris", "days": 3}
+#: Requests the fake received, newest last: (path, headers, body).
+RECEIVED: list[tuple[str, dict[str, str], bytes]] = []
+
+
+def _content(model: str) -> list[dict[str, Any]]:
+    text = {"type": "text", "text": "Let me look."}
+    tool = {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": TOOL_INPUT}
+    if model == "fake-tool":
+        return [text, tool]
+    if model == "fake-two-tools":
+        second = {"type": "tool_use", "id": "toolu_02", "name": "get_time", "input": {"tz": "CET"}}
+        return [text, tool, second]
+    if model == "fake-eager-bad":
+        return [text, {**tool, "input": '{"city": "Par'}]  # streamed raw, never parsed here
+    if model == "fake-big-int":
+        return [{**tool, "input": {"n": 2**60}}]
+    if model == "fake-odd-tool":
+        return [{**tool, "name": "météo du jour"}]
+    if model == "fake-server-tool":
+        search = {
+            "type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search",
+            "input": {"query": "weather paris"},
+        }
+        return [search, {"type": "text", "text": "It is sunny."}]
+    return [{"type": "text", "text": "Hello there."}]
+
+
+def _message(model: str, content: list[dict[str, Any]]) -> dict[str, Any]:
+    tool = any(b["type"] == "tool_use" for b in content)
+    return {
+        "id": "msg_01", "type": "message", "role": "assistant", "model": model,
+        "content": content, "stop_reason": "tool_use" if tool else "end_turn",
+        "stop_sequence": None, "usage": {"input_tokens": 21, "output_tokens": 34},
+    }
+
+
+def _sse(kind: str, data: dict[str, Any]) -> bytes:
+    return f"event: {kind}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+def _block_start(index: int, block: dict[str, Any]) -> bytes:
+    data = {"type": "content_block_start", "index": index, "content_block": block}
+    return _sse("content_block_start", data)
+
+
+def _block_delta(index: int, delta: dict[str, Any]) -> bytes:
+    data = {"type": "content_block_delta", "index": index, "delta": delta}
+    return _sse("content_block_delta", data)
+
+
+def stream_events(model: str) -> list[bytes]:
+    content = _content(model)
+    message = _message(model, [])
+    message["stop_reason"] = None
+    message["usage"] = {"input_tokens": 21, "output_tokens": 1}
+    events = [_sse("message_start", {"type": "message_start", "message": message})]
+    events.append(_sse("ping", {"type": "ping"}))
+    for i, block in enumerate(content):
+        if block["type"] == "text":
+            start = {"type": "text", "text": ""}
+            events.append(_block_start(i, start))
+            for piece in (block["text"][:4], block["text"][4:]):
+                events.append(_block_delta(i, {"type": "text_delta", "text": piece}))
+        else:
+            start = {**block, "input": {}}
+            events.append(_block_start(i, start))
+            raw = block["input"] if isinstance(block["input"], str) else json.dumps(block["input"])
+            for piece in (raw[:7], raw[7:]):
+                events.append(_block_delta(i, {"type": "input_json_delta", "partial_json": piece}))
+            events.append(_sse("ping", {"type": "ping"}))
+        events.append(_sse("content_block_stop", {"type": "content_block_stop", "index": i}))
+    if model == "fake-stream-error":
+        error = {"type": "overloaded_error", "message": "Overloaded"}
+        return events + [_sse("error", {"type": "error", "error": error})]
+    stop = "tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn"
+    events.append(_sse("message_delta", {
+        "type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+        "usage": {"output_tokens": 34},
+    }))
+    events.append(_sse("message_stop", {"type": "message_stop"}))
+    return events
+
+
+async def messages(request: Request) -> Response:
+    body = await request.body()
+    RECEIVED.append((request.url.path, dict(request.headers), body))
+    params = json.loads(body)
+    model = params["model"]
+    if model == "fake-error":
+        error = {"type": "invalid_request_error", "message": "bad request"}
+        return JSONResponse({"type": "error", "error": error}, status_code=400)
+    if params.get("stream"):
+        delay = float(request.headers.get("x-fake-delay", "0"))
+
+        async def gen():
+            for event in stream_events(model):
+                yield event
+                if delay:
+                    await asyncio.sleep(delay)
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    return JSONResponse(_message(model, _content(model)))
+
+
+async def count_tokens(request: Request) -> Response:
+    RECEIVED.append((request.url.path, dict(request.headers), await request.body()))
+    return JSONResponse({"input_tokens": 21})
+
+
+app = Starlette(routes=[
+    Route("/v1/messages", messages, methods=["POST"]),
+    Route("/v1/messages/count_tokens", count_tokens, methods=["POST"]),
+])

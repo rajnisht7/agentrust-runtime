@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentrust-runtime"
+version = "0.1.0"
+description = "Edges that record an agent run as behavior-trace blocks"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # agentrust_trace.edge (block writing, run files) is in the release after 0.11.0;
+    # pin to it once it is published.
+    "agentrust-trace",
+    "httpx>=0.27",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.17.2",
+    "mypy>=2.4.0",
+    # Tests drive the gateway with the official client, as an agent would.
+    "anthropic>=0.40",
+]
+
+[project.scripts]
+agentrust-model-gateway = "agentrust_runtime.model_gateway.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentrust_runtime"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "--tb=short"
+
+[tool.ruff]
+src = ["src"]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4"]
+ignore = ["I001"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src/agentrust_runtime"]
