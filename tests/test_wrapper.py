@@ -1,0 +1,498 @@
+"""The quick-tier wrapper, end to end: real edge processes, a scripted agent on the
+official clients, a fake model and a fake tool server, and the bundle checked by
+the verifier."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pathlib
+import signal
+import stat
+import subprocess
+import sys
+import time
+from typing import Any
+
+import pytest
+from agentrust_trace.behavior import block_digest
+from agentrust_trace.contract import contract_digest
+from agentrust_trace.edge import Committer
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agentrust_runtime.cli import main as cli
+from agentrust_runtime.run import EXIT_SETUP, RunError, prepare_contract, run
+from tests import tool_server
+from tests.conftest import serve
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+AGENT = [sys.executable, str(ROOT / "tests" / "agents" / "agent.py")]
+TASK = {"statement_commitment": "sha256:" + "1" * 64}
+WEATHER = {"city": "Paris", "days": 3}  # what the fake model asks for, too
+
+
+@pytest.fixture(scope="session")
+def tools() -> Any:
+    url, stop = serve(tool_server.app)
+    yield url + "/mcp"
+    stop()
+
+
+@pytest.fixture
+def setup(tmp_path: pathlib.Path, upstream: str, tools: str, monkeypatch: Any) -> dict[str, Any]:
+    monkeypatch.setenv("CMCP_DEV_MODE", "1")
+    monkeypatch.setenv("AGENT_LOG", str(tmp_path / "agent.log"))
+    return {
+        "tmp": tmp_path,
+        "upstream": upstream,
+        "cmcp_config": tool_server.write_cmcp_setup(tmp_path / "cmcp", tools),
+        "requester": Ed25519PrivateKey.generate(),
+    }
+
+
+def _template(**members: Any) -> dict[str, Any]:
+    return {"requester": {"id": "workload:test"}, "task": TASK, **members}
+
+
+def _go(setup: dict[str, Any], plan: list[Any], *, model: bool = True, cmcp: bool = True,
+        command: list[str] | None = None, **members: Any) -> Any:
+    os.environ["AGENT_PLAN"] = json.dumps(plan)
+    return run(_template(**members), setup["requester"], command or AGENT,
+               runs_dir=setup["tmp"] / "runs",
+               model_upstream=setup["upstream"] if model else None,
+               cmcp_config=setup["cmcp_config"] if cmcp else None)
+
+
+def _agent_log(setup: dict[str, Any]) -> list[dict[str, Any]]:
+    path = setup["tmp"] / "agent.log"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _bundle(result: Any) -> dict[str, Any]:
+    return json.loads(result.bundle.read_text())
+
+
+def _of(bundle: dict[str, Any], edge: str, kind: str | None = None) -> list[dict[str, Any]]:
+    blocks = sorted((b for b in bundle["blocks"] if b["edge"] == edge), key=lambda b: b["seq"])
+    return [b for b in blocks if kind is None or b["kind"] == kind]
+
+
+def _signals(result: Any) -> list[tuple[str, Any]]:
+    return [(f["signal"], f.get("tool") or f.get("edge") or f.get("model") or f.get("limit"))
+            for f in result.report["signals"] or []]
+
+
+# ── A whole run ──────────────────────────────────────────────────────────────
+
+
+def test_a_full_run_records_every_edge_and_verifies(setup: dict[str, Any]) -> None:
+    tool_server.CALLS.clear()
+    result = _go(setup, [
+        ["model", "fake-tool", "stream"],
+        ["tool", "weather.get", WEATHER],
+        ["tool", "admin.delete", {"id": "x"}],
+        ["model", "fake-text"],
+    ], scope={"tools": ["weather.get"]})
+    assert result.exit_code == 0 and result.notes == []
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    bundle = _bundle(result)
+
+    # The agent saw the edges, and only the allowed call reached the tool server.
+    log = _agent_log(setup)
+    assert log[0]["base_url"].startswith("http://127.0.0.1:")
+    assert log[0]["cmcp_url"].endswith("/mcp")
+    assert log[0]["run_id"] == block_digest(_of(bundle, "wrapper", "run_start")[0])
+    assert log[1] == {"step": "model", "stop": "tool_use", "tools": ["get_weather"]}
+    assert log[2]["is_error"] is False and "sunny in Paris" in log[2]["text"][0]
+    assert "error" in log[3]  # cMCP refuses with HTTP 403; see the report for this finding
+    assert tool_server.CALLS == [("weather.get", WEATHER)]
+
+    # Each edge's chain, as observed.
+    assert [b["body"]["decision"] for b in _of(bundle, "cmcp", "tool_call")] == ["allow", "deny"]
+    assert [b["body"]["model"] for b in _of(bundle, "model-gateway", "model_call")] == [
+        "fake-tool", "fake-text"]
+    start, end = _of(bundle, "wrapper", "run_start")[0], _of(bundle, "wrapper")[-1]
+    assert start["body"]["contract"] == contract_digest(bundle["contract"])
+    assert end["kind"] == "run_end" and end["body"] == {"outcome": "completed"}
+
+    # run_end follows every edge's last block.
+    last = {e: block_digest(_of(bundle, e)[-1]) for e in ("cmcp", "model-gateway")}
+    assert sorted(end["parents"]) == sorted(last.values())
+    assert all(_of(bundle, e)[-1]["kind"] == "heartbeat" for e in last)
+    # The wrapper's own last heartbeat, just before run_end, names them too.
+    closing = _of(bundle, "wrapper")[-2]
+    assert closing["kind"] == "heartbeat" and closing["body"]["peers"] == last
+
+    # One commitment key for the run: the model's tool request and the tool call
+    # it led to commit to the same arguments.
+    asked = _of(bundle, "model-gateway", "model_call")[0]["body"]["requested_tools"][0]["args"]
+    called = _of(bundle, "cmcp", "tool_call")[0]["body"]["args"]
+    assert asked == called
+    key = (result.directory / "commitment.key").read_text().strip()
+    raw = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
+    assert called == Committer(raw).json(WEATHER)
+
+    assert ("out_of_scope.tool", "admin.delete") in _signals(result)
+    assert cli(["verify", str(result.bundle)]) == 0
+
+
+def test_a_manifest_in_the_contract_is_bound_to_the_run(setup: dict[str, Any]) -> None:
+    manifest = "sha256:" + "d" * 64
+    result = _go(setup, [["exit", 0]], model=False, cmcp=False, manifest=manifest)
+    start = _of(_bundle(result), "wrapper", "run_start")[0]
+    assert start["body"]["manifest"] == manifest
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+
+
+def test_secrets_and_permissions(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-text"]], cmcp=False)
+    d = result.directory
+    assert stat.S_IMODE(d.stat().st_mode) == 0o700
+    assert stat.S_IMODE((d / "commitment.key").stat().st_mode) == 0o600
+    assert list((d / "edges").iterdir()) == []  # edge keys gone: no one adds blocks now
+    contract = json.loads((d / "contract.json").read_text())
+    assert contract == _bundle(result)["contract"]
+    assert set(contract["edge_keys"]) == {"wrapper", "model-gateway"}
+    for jwks in contract["edge_keys"].values():
+        assert all(set(jwk) == {"kty", "crv", "x"} for jwk in jwks)  # public keys only
+
+
+@pytest.mark.parametrize(
+    "model, cmcp, edges",
+    [(True, False, {"wrapper", "model-gateway"}), (False, True, {"wrapper", "cmcp"}),
+     (False, False, {"wrapper"})],
+)
+def test_only_the_edges_asked_for(setup: dict[str, Any], model: bool, cmcp: bool,
+                                  edges: set[str]) -> None:
+    plan = ([["model", "fake-text"]] if model else []) + (
+        [["tool", "weather.get", WEATHER]] if cmcp else [])
+    result = _go(setup, plan, model=model, cmcp=cmcp)
+    bundle = _bundle(result)
+    assert set(bundle["contract"]["edge_keys"]) == edges
+    assert {b["edge"] for b in bundle["blocks"]} == edges
+    assert result.exit_code == 0 and result.report["verification"]["classification"] == "verified"
+    log = _agent_log(setup)[0]
+    assert (log["base_url"] is not None) is model and (log["cmcp_url"] is not None) is cmcp
+
+
+# ── How runs end ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("code, outcome", [(0, "completed"), (3, "failed"), (1, "failed")])
+def test_the_agents_exit_code_and_outcome(setup: dict[str, Any], code: int, outcome: str) -> None:
+    result = _go(setup, [["exit", code]], cmcp=False)
+    assert result.exit_code == code
+    assert _of(_bundle(result), "wrapper")[-1]["body"] == {"outcome": outcome}
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_an_agent_that_cannot_start(setup: dict[str, Any]) -> None:
+    result = _go(setup, [], cmcp=False, command=["/nonexistent/agent"])
+    assert result.exit_code == 127
+    assert _of(_bundle(result), "wrapper")[-1]["body"] == {"outcome": "failed"}
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_a_setup_failure_starts_no_agent(setup: dict[str, Any]) -> None:
+    (setup["cmcp_config"].parent / "catalog.json").write_text("not json")
+    result = _go(setup, [["model", "fake-text"]])
+    assert result.exit_code == EXIT_SETUP
+    assert any("cmcp exited" in n for n in result.notes)
+    assert _agent_log(setup) == []
+    bundle = _bundle(result)
+    assert _of(bundle, "wrapper")[-1]["body"] == {"outcome": "failed"}
+    assert result.report["verification"]["classification"] == "verified"
+    assert "Catalog invalid" in (result.directory / "logs" / "cmcp.log").read_text()
+
+
+def _cli_run(setup: dict[str, Any], plan: list[Any], *extra: str) -> subprocess.Popen[str]:
+    key = setup["tmp"] / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    contract = setup["tmp"] / "task.json"
+    contract.write_text(json.dumps(_template()))
+    env = {**os.environ, "AGENT_PLAN": json.dumps(plan)}
+    return subprocess.Popen(
+        [sys.executable, "-m", "agentrust_runtime.cli", "run", "--contract", str(contract),
+         "--requester-key", str(key), "--runs-dir", str(setup["tmp"] / "runs"), *extra,
+         "--", *AGENT],
+        env=env, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def _wait_for(setup: dict[str, Any], step: str, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not any(e.get("step") == step for e in _agent_log(setup)):
+        assert time.monotonic() < deadline, f"agent never reached {step}"
+        time.sleep(0.05)
+
+
+def _only_bundle(setup: dict[str, Any]) -> dict[str, Any]:
+    [path] = (setup["tmp"] / "runs").glob("*/bundle.json")
+    return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_to_the_wrapper_reaches_the_agent(setup: dict[str, Any], signum: int) -> None:
+    proc = _cli_run(setup, [["model", "fake-text"], ["hang"]],
+                    "--model-upstream", setup["upstream"])
+    _wait_for(setup, "hang")
+    proc.send_signal(signum)
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signum
+    bundle = _only_bundle(setup)
+    assert _of(bundle, "wrapper")[-1]["body"] == {"outcome": "killed"}
+    assert bundle["report"]["verification"]["classification"] == "verified"
+    assert "run: verified" in err
+
+
+def test_an_agent_that_handles_sigint_and_carries_on_was_not_killed(
+    setup: dict[str, Any]
+) -> None:
+    """Ctrl-C interrupts a turn of an interactive agent; it may then finish normally."""
+    proc = _cli_run(setup, [["hang-trap", 0]])
+    _wait_for(setup, "hang")
+    proc.send_signal(signal.SIGINT)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 0
+    assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 1, "sigterm": 0}
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "completed"}
+
+
+def test_ctrl_c_at_the_terminal_reaches_the_agent_once(setup: dict[str, Any]) -> None:
+    """The terminal sends SIGINT to the whole foreground group, agent included; the
+    wrapper must not pass on a second one."""
+    import fcntl
+    import pty
+    import termios
+
+    master, slave = pty.openpty()
+
+    def own_terminal() -> None:
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+    key = setup["tmp"] / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    contract = setup["tmp"] / "task.json"
+    contract.write_text(json.dumps(_template()))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agentrust_runtime.cli", "run", "--contract", str(contract),
+         "--requester-key", str(key), "--runs-dir", str(setup["tmp"] / "runs"), "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps([["hang-trap", 0]])},
+        stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal,  # noqa: PLW1509
+    )
+    os.close(slave)
+    try:
+        _wait_for(setup, "hang")
+        os.write(master, b"\x03")  # Ctrl-C, as typed
+        proc.wait(timeout=60)
+    finally:
+        os.close(master)
+    assert proc.returncode == 0
+    assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 1, "sigterm": 0}
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "completed"}
+
+
+def test_sigterm_to_the_wrapper_is_killed_even_if_the_agent_exits_cleanly(
+    setup: dict[str, Any]
+) -> None:
+    proc = _cli_run(setup, [["hang-trap", 0]])
+    _wait_for(setup, "hang")
+    proc.send_signal(signal.SIGTERM)  # the agent handles it and exits 0
+    proc.communicate(timeout=60)
+    assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 0, "sigterm": 1}
+    assert proc.returncode == 128 + signal.SIGTERM
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "killed"}
+
+
+def test_the_cli_prints_a_summary_and_returns_the_agents_code(setup: dict[str, Any]) -> None:
+    proc = _cli_run(setup, [["model", "fake-text"], ["exit", 5]],
+                    "--model-upstream", setup["upstream"])
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 5
+    assert "run: verified" in err and "first_touch.model" in err and "bundle: " in err
+
+
+# ── Edges and heartbeats in a live run ───────────────────────────────────────
+
+
+def test_timed_heartbeats_share_tips_and_raise_no_false_signal(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER],
+                         ["sleep", 3.5], ["model", "fake-text"]],
+                 heartbeat={"every_seconds": 1, "missed_after": 5})
+    bundle = _bundle(result)
+    digests = {block_digest(b): b for b in bundle["blocks"]}
+    for edge in ("wrapper", "cmcp", "model-gateway"):
+        beats = _of(bundle, edge, "heartbeat")
+        assert len(beats) >= 3, (edge, len(beats))
+        for beat in beats:
+            for peer, tip in beat["body"]["peers"].items():
+                assert digests[tip]["edge"] == peer  # names a real block of that edge
+    peers = {p for b in _of(bundle, "cmcp", "heartbeat") for p in b["body"]["peers"]}
+    assert peers == {"wrapper", "model-gateway"}
+    kinds = {s for s, _ in _signals(result)}
+    assert not kinds & {"heartbeat_missed", "silence"}
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_each_edge_announces_itself_when_it_comes_up(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["exit", 0]], heartbeat={"every_seconds": 3600})
+    bundle = _bundle(result)
+    start = _of(bundle, "wrapper", "run_start")[0]["t"]["observed_at"]
+    for edge in ("cmcp", "model-gateway"):
+        first = _of(bundle, edge)[0]
+        assert first["kind"] == "heartbeat"
+        assert 0 <= first["t"]["observed_at"] - start < 15_000  # its start-up time
+
+
+def test_an_edge_that_dies_mid_run_shows_in_notes_and_signals(setup: dict[str, Any]) -> None:
+    result = _go(setup, [
+        ["model", "fake-text"],
+        ["shell", 'pkill -KILL -f "$AGENTRUST_RUN_DIR/edges/model-gateway.json"'],
+        ["sleep", 2.5],
+        ["model", "fake-text"],
+    ], cmcp=False, heartbeat={"every_seconds": 1, "missed_after": 1})
+    assert any("model-gateway stopped on its own" in n for n in result.notes)
+    log = _agent_log(setup)
+    assert log[-1] == {"step": "model", "error": "APIConnectionError"}
+    assert ("heartbeat_missed", "model-gateway") in _signals(result)
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_repeated_calls_raise_a_loop_with_equal_commitments(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["tool", "weather.get", WEATHER]] * 3, model=False)
+    calls = _of(_bundle(result), "cmcp", "tool_call")
+    assert len({c["body"]["args"] for c in calls}) == 1
+    assert ("loop", "weather.get") in _signals(result)
+
+
+def test_limits_reach_the_report(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-text"], ["model", "fake-text"]], cmcp=False,
+                 limits={"max_output_tokens": 50})
+    budgets = sorted((f for f in result.report["signals"] if f["signal"] == "budget"),
+                     key=lambda f: f["percent"])
+    assert [(f["percent"], f["used"]) for f in budgets] == [(50, 34), (80, 68), (100, 68)]
+    assert [f["severity"] for f in budgets] == ["info", "info", "hard"]
+
+
+# ── The contract the wrapper signs ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        ([], "JSON object"),
+        ({"requester": {"id": "x"}, "task": TASK, "sig": {}}, "must not hold sig"),
+        ({"requester": {"id": "x"}, "task": TASK, "edge_keys": {}}, "must not hold edge_keys"),
+        ({"task": TASK}, "requester"),
+        ({"requester": {"id": "x", "key": {}}, "task": TASK}, "requester"),
+        ({"requester": {"id": "x"}}, "contract_schema_invalid"),
+        ({"requester": {"id": "x"}, "task": TASK, "scope": {"tools": ["a b"]}},
+         "contract_schema_invalid"),
+    ],
+)
+def test_a_bad_contract_is_refused_before_anything_starts(
+    tmp_path: pathlib.Path, template: Any, message: str
+) -> None:
+    with pytest.raises(RunError, match=message):
+        run(template, Ed25519PrivateKey.generate(), ["true"], runs_dir=tmp_path / "runs")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_prepare_contract_keeps_the_template_and_pins_the_keys() -> None:
+    requester, wrapper = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    signed = prepare_contract(_template(tier="confined", plan=[{"tool": "a"}]), requester,
+                              {"wrapper": wrapper})
+    assert signed["tier"] == "confined" and signed["plan"] == [{"tool": "a"}]
+    assert signed["v"] == "agentrust-task-contract/experimental-v1"
+    assert len(signed["edge_keys"]["wrapper"]) == 1
+
+
+def test_no_command_is_refused(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(RunError, match="no agent command"):
+        run(_template(), Ed25519PrivateKey.generate(), [], runs_dir=tmp_path)
+
+
+def test_cli_setup_errors_exit_70(tmp_path: pathlib.Path) -> None:
+    contract = tmp_path / "task.json"
+    contract.write_text(json.dumps(_template()))
+    bad_key = tmp_path / "key.pem"
+    bad_key.write_text("not a pem")
+    assert cli(["run", "--contract", str(contract), "--requester-key", str(bad_key),
+                "--", "true"]) == EXIT_SETUP
+    assert cli(["run", "--contract", str(tmp_path / "missing.json"), "--requester-key",
+                str(bad_key), "--", "true"]) == EXIT_SETUP
+
+
+# ── Verifying a bundle ───────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def finished(setup: dict[str, Any]) -> tuple[pathlib.Path, dict[str, Any], dict[str, Any]]:
+    result = _go(setup, [["model", "fake-tool"], ["tool", "weather.get", WEATHER]],
+                 scope={"tools": ["search"]})
+    return result.bundle, _bundle(result), setup
+
+
+def _write(path: pathlib.Path, bundle: dict[str, Any]) -> str:
+    path.write_text(json.dumps(bundle))
+    return str(path)
+
+
+def test_verify_accepts_the_bundle_and_a_trusted_requester(finished: Any) -> None:
+    path, bundle, setup = finished
+    jwk = setup["tmp"] / "requester.jwk"
+    jwk.write_text(json.dumps(bundle["contract"]["requester"]["key"]))
+    assert cli(["verify", str(path)]) == 0
+    assert cli(["verify", str(path), "--trusted-requester", str(jwk)]) == 0
+
+
+def test_verify_refuses_another_requester(finished: Any, tmp_path: pathlib.Path) -> None:
+    from agentrust_trace.sign import key_to_jwk
+
+    path, _, _ = finished
+    other = tmp_path / "other.jwk"
+    other.write_text(json.dumps(key_to_jwk(Ed25519PrivateKey.generate())))
+    assert cli(["verify", str(path), "--trusted-requester", str(other)]) == 1
+
+
+def test_verify_catches_a_hidden_signal(finished: Any, tmp_path: pathlib.Path,
+                                        capsys: Any) -> None:
+    _, bundle, _ = finished
+    bundle["report"]["signals"] = [f for f in bundle["report"]["signals"]
+                                   if f["signal"] != "out_of_scope.tool"]
+    assert cli(["verify", _write(tmp_path / "b.json", bundle)]) == 1
+    assert "does not match" in capsys.readouterr().err
+
+
+def test_verify_catches_a_changed_block(finished: Any, tmp_path: pathlib.Path) -> None:
+    _, bundle, _ = finished
+    call = next(b for b in bundle["blocks"] if b["kind"] == "tool_call")
+    call["body"]["decision"] = "deny"
+    assert cli(["verify", _write(tmp_path / "b.json", bundle)]) == 1
+
+
+def test_verify_catches_a_dropped_block(finished: Any, tmp_path: pathlib.Path) -> None:
+    _, bundle, _ = finished
+    bundle["blocks"] = [b for b in bundle["blocks"] if b["kind"] != "tool_result"]
+    assert cli(["verify", _write(tmp_path / "b.json", bundle)]) == 1
+
+
+def test_verify_catches_a_changed_contract(finished: Any, tmp_path: pathlib.Path) -> None:
+    _, bundle, _ = finished
+    bundle["contract"]["scope"]["tools"] = ["weather.get"]
+    assert cli(["verify", _write(tmp_path / "b.json", bundle)]) == 1
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"bundle": "other"}'])
+def test_verify_refuses_what_is_not_a_bundle(tmp_path: pathlib.Path, content: str) -> None:
+    path = tmp_path / "b.json"
+    path.write_text(content)
+    assert cli(["verify", str(path)]) == 2
+    assert cli(["verify", str(tmp_path / "missing.json")]) == 2
