@@ -1,6 +1,7 @@
 {
   "name": "agentrust-runtime-ts-agent",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "description": "A test agent on the official TypeScript SDKs, for tests/test_e2e_agents.py.",
   "dependencies": {

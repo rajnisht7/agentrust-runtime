@@ -1,0 +1,41 @@
+AgenTrust Runtime
+Copyright 2026 AgenTrust Authors
+
+This product includes software developed by the AgenTrust project
+(https://github.com/agentrust-io/agentrust-runtime).
+
+---
+
+Third-party components used at run time:
+
+agentrust-trace
+  License: Apache-2.0
+  https://github.com/agentrust-io/trace-spec
+
+httpx
+  License: BSD-3-Clause
+  https://github.com/encode/httpx
+
+starlette
+  License: BSD-3-Clause
+  https://github.com/encode/starlette
+
+uvicorn
+  License: BSD-3-Clause
+  https://github.com/encode/uvicorn
+
+PyYAML
+  License: MIT
+  https://github.com/yaml/pyyaml
+
+Used only by the tests, to drive the edges as an agent would:
+
+anthropic (Python) and @anthropic-ai/sdk (TypeScript)
+  License: Apache-2.0
+  https://github.com/anthropics/anthropic-sdk-python
+  https://github.com/anthropics/anthropic-sdk-typescript
+
+mcp (Python) and @modelcontextprotocol/sdk (TypeScript)
+  License: MIT
+  https://github.com/modelcontextprotocol/python-sdk
+  https://github.com/modelcontextprotocol/typescript-sdk

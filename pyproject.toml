@@ -7,7 +7,14 @@ name = "agentrust-runtime"
 version = "0.1.0"
 description = "Edges that record an agent run as behavior-trace blocks"
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
 dependencies = [
     # agentrust_trace.edge (block writing, run files) is in the release after 0.11.0;
     # pin to it once it is published.
