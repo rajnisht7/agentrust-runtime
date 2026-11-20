@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+import subprocess
+import sys
 from typing import Any
 
 from starlette.applications import Starlette
@@ -72,6 +74,7 @@ permit (principal, action == Action::"Weather.get", resource);
 
 def write_cmcp_setup(directory: pathlib.Path, tool_url: str) -> pathlib.Path:
     """A cMCP config, catalog and policy bundle for the tool server at *tool_url*.
+    The catalog is generated from the running tool server.
 
     Paths in the config are relative, as an operator would write them, so the
     wrapper must start cMCP from the config's directory.
@@ -85,31 +88,18 @@ def write_cmcp_setup(directory: pathlib.Path, tool_url: str) -> pathlib.Path:
     (policies / "schema.cedarschema").write_text(
         (demo / "policies" / "schema.cedarschema").read_text()
     )
-    from cmcp_runtime.catalog.loader import _compute_definition_hash
-
-    catalog = [
-        {
-            "tool_name": tool["name"],
-            "definition_hash": _compute_definition_hash({
-                "description": tool["description"],
-                "input_schema": tool["inputSchema"],
-                "output_schema": tool["outputSchema"],
-            }),
-            "server": {"display_name": "Test tools", "url": tool_url,
-                       "tls_fingerprint": "SHA256:" + "A" * 43 + "=",
-                       "rotation_mode": "key-pinned", "transport": "http-sse"},
-            "compliance_domain": "internal",
-            "requires_baa": False,
-            "sensitivity_level": "public",
-            "added_at": "2026-11-19T00:00:00Z",
-            "approved_by": "test-setup",
-            "approved_definition": {"description": tool["description"],
-                                    "input_schema": tool["inputSchema"],
-                                    "output_schema": tool["outputSchema"]},
-        }
-        for tool in TOOLS
-    ]
-    (directory / "catalog.json").write_text(json.dumps(catalog, indent=2))
+    # The catalog comes from the tool server itself, through `cmcp catalog
+    # generate`, as an operator would build it.
+    (directory / "servers.yaml").write_text(
+        f"servers:\n  - name: Test tools\n    url: {tool_url}\n    transport: http-sse\n"
+        "    compliance_domain: internal\n    sensitivity_level: public\n"
+        "    requires_baa: false\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", "from cmcp_runtime.cli import main; main()", "catalog",
+         "generate", "--servers", "servers.yaml", "--approved-by", "test-setup"],
+        cwd=directory, check=True, capture_output=True,
+    )
     config = directory / "cmcp-config.yaml"
     config.write_text(
         "attestation:\n  provider: auto\n  enforcement_mode: enforcing\n"
