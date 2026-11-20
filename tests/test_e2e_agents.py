@@ -60,6 +60,9 @@ def _check(bundle_path: pathlib.Path) -> dict[str, Any]:
     assert bundle["report"]["verification"] == {"classification": "verified", "codes": []}
     assert subprocess.run([str(CLI), "verify", str(bundle_path)]).returncode == 0
     if TS_VERIFIER.exists():
+        # dist/ is built, not tracked: a build from another branch lacks runReport.
+        if "runReport" not in TS_VERIFIER.read_text():
+            pytest.fail(f"{TS_VERIFIER} has no runReport: run `npm run build` there on phase2")
         script = (
             'import { readFileSync } from "node:fs";'
             "const [index, path] = process.argv.slice(1);"

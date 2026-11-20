@@ -86,7 +86,8 @@ def test_a_full_run_records_every_edge_and_verifies(setup: dict[str, Any]) -> No
     assert log[0]["run_id"] == block_digest(_of(bundle, "wrapper", "run_start")[0])
     assert log[1] == {"step": "model", "stop": "tool_use", "tools": ["get_weather"]}
     assert log[2]["is_error"] is False and "sunny in Paris" in log[2]["text"][0]
-    assert "error" in log[3]  # cMCP refuses with HTTP 403; see the report for this finding
+    # The refusal reaches the agent as a tool error it can read, not a broken connection.
+    assert log[3] == {"step": "tool", "is_error": True, "text": ["Refused by policy"]}
     assert tool_server.CALLS == [("weather.get", WEATHER)]
 
     # Each edge's chain, as observed.
