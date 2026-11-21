@@ -11,7 +11,7 @@ from typing import Any
 from agentrust_trace.sign import load_key
 from agentrust_trace.signals import run_report
 
-from agentrust_runtime.run import BUNDLE, EXIT_SETUP, RunError, run
+from agentrust_runtime.run import BUNDLE, EXIT_SETUP, RunError, run_agent
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +23,11 @@ def main(argv: list[str] | None = None) -> int:
                        help="the task contract, unsigned and without edge_keys")
     start.add_argument("--requester-key", required=True, type=pathlib.Path,
                        help="the requester's Ed25519 private key (PEM)")
-    start.add_argument("--model-upstream", help="record model calls, forwarding to this URL")
+    start.add_argument(
+        "--model-upstream", action="append",
+        help="record model calls, forwarding to [anthropic=|openai=]URL, a provider's base URL "
+             "as its SDK would use it; repeatable",
+    )
     start.add_argument("--cmcp-config", type=pathlib.Path, help="record tool calls through cMCP")
     start.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
@@ -47,8 +51,8 @@ def _run(args: argparse.Namespace) -> int:
     try:
         template = json.loads(args.contract.read_text(encoding="utf-8"))
         requester = load_key(args.requester_key.read_text(encoding="utf-8"))
-        result = run(template, requester, agent, runs_dir=args.runs_dir,
-                     model_upstream=args.model_upstream, cmcp_config=args.cmcp_config)
+        result = run_agent(template, requester, agent, runs_dir=args.runs_dir,
+                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config)
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP

@@ -23,7 +23,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime.cli import main as cli
-from agentrust_runtime.run import EXIT_SETUP, RunError, prepare_contract, run
+from agentrust_runtime.run import EXIT_SETUP, RunError, prepare_contract
+from agentrust_runtime.run import run_agent as run
 from tests import tool_server
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -298,6 +299,21 @@ def test_the_cli_prints_a_summary_and_returns_the_agents_code(setup: dict[str, A
     _, err = proc.communicate(timeout=60)
     assert proc.returncode == 5
     assert "run: verified" in err and "first_touch.model" in err and "bundle: " in err
+
+
+def test_the_cli_takes_an_upstream_per_provider(setup: dict[str, Any]) -> None:
+    proc = _cli_run(setup, [["model", "fake-text"], ["openai", "gpt-text"]],
+                    "--model-upstream", f"anthropic={setup['upstream']}",
+                    "--model-upstream", f"openai={setup['openai_upstream']}/v1")
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0 and "run: verified" in err
+    assert [e.get("tools") for e in _agent_log(setup)[1:]] == [[], []]
+
+
+def test_the_cli_refuses_an_unknown_provider(setup: dict[str, Any]) -> None:
+    proc = _cli_run(setup, [], "--model-upstream", "gemini=https://g")
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == EXIT_SETUP and "unknown provider" in err
 
 
 # ── Edges and heartbeats in a live run ───────────────────────────────────────

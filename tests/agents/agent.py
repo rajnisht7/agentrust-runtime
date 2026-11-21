@@ -1,6 +1,6 @@
-"""A scripted agent, driven by the official Anthropic and MCP clients.
+"""A scripted agent, driven by the official Anthropic, OpenAI and MCP clients.
 
-It reaches the model through ANTHROPIC_BASE_URL and tools through
+It reaches the model through ANTHROPIC_BASE_URL (or OPENAI_BASE_URL) and tools through
 AGENTRUST_CMCP_URL, as a real agent run under `agentrust run` would. Its steps
 come from AGENT_PLAN (a JSON list):
 
@@ -8,6 +8,8 @@ come from AGENT_PLAN (a JSON list):
     ["tool", "<name>", {...}]     a tool call through cMCP
     ["loop", "<model>"]           an agent loop: offer cMCP's tools to the model and
                                   run what it asks for until it answers
+    ["openai", "<model>"]         a Chat Completions call (streamed with "stream")
+    ["openai-loop", "<model>"]    the agent loop, over Chat Completions
     ["sleep", <seconds>]
     ["hang"]                      wait for a signal
     ["hang-trap", <code>]         handle SIGINT and SIGTERM; after the first, wait a
@@ -30,6 +32,7 @@ import time
 from typing import Any
 
 import anthropic
+import openai
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -84,6 +87,33 @@ async def agent_loop(client: anthropic.Anthropic, model: str) -> dict[str, Any]:
             return {"answer": None, "called": called}
 
 
+async def openai_loop(client: openai.OpenAI, model: str) -> dict[str, Any]:
+    """agent_loop, with the model reached over Chat Completions."""
+    async with streamable_http_client(os.environ["AGENTRUST_CMCP_URL"]) as streams:
+        async with ClientSession(streams[0], streams[1]) as session:
+            await session.initialize()
+            listed = await session.list_tools()
+            tools = [{"type": "function", "function": {
+                "name": t.name.replace(".", "_"), "description": t.description or "",
+                "parameters": t.input_schema}} for t in listed.tools]
+            names = {t.name.replace(".", "_"): t.name for t in listed.tools}
+            messages: list[dict[str, Any]] = [{"role": "user", "content": "Weather in Paris?"}]
+            called = []
+            for _ in range(5):
+                done = client.chat.completions.create(model=model, tools=tools, messages=messages)
+                message = done.choices[0].message
+                if not message.tool_calls:
+                    return {"answer": message.content, "called": called}
+                messages.append(message.model_dump(exclude_none=True))
+                for ask in message.tool_calls:
+                    result = await session.call_tool(names[ask.function.name],
+                                                     json.loads(ask.function.arguments))
+                    called.append(names[ask.function.name])
+                    messages.append({"role": "tool", "tool_call_id": ask.id, "content": " ".join(
+                        c.text for c in result.content if c.type == "text")})
+            return {"answer": None, "called": called}
+
+
 def trap_signals() -> list[int]:
     """Handle SIGINT and SIGTERM until one arrives, then wait a second for a duplicate."""
     received: list[int] = []
@@ -104,6 +134,7 @@ def main() -> int:
     plan = json.loads(os.environ["AGENT_PLAN"])
     log({"step": "env", "run_id": os.environ.get("AGENTRUST_RUN_ID"),
          "base_url": os.environ.get("ANTHROPIC_BASE_URL"),
+         "openai_base_url": os.environ.get("OPENAI_BASE_URL"),
          "cmcp_url": os.environ.get("AGENTRUST_CMCP_URL")})
     client = anthropic.Anthropic(api_key="test-key", max_retries=0)
     for step in plan:
@@ -127,6 +158,24 @@ def main() -> int:
                 log({"step": "tool", **result})
             except Exception as exc:  # noqa: BLE001 - the outcome is what the test reads
                 log({"step": "tool", "error": f"{type(exc).__name__}: {exc}"})
+        elif kind == "openai":
+            chat = openai.OpenAI(api_key="test-key", max_retries=0)
+            params = {"model": step[1], "messages": [{"role": "user", "content": "hi"}]}
+            try:
+                if len(step) > 2 and step[2] == "stream":
+                    calls = [c.function.name for chunk in chat.chat.completions.create(
+                                 **params, stream=True)
+                             for choice in chunk.choices for c in choice.delta.tool_calls or []
+                             if c.function and c.function.name]
+                else:
+                    reply = chat.chat.completions.create(**params).choices[0].message
+                    calls = [c.function.name for c in reply.tool_calls or []]
+                log({"step": "openai", "tools": calls})
+            except openai.APIError as exc:
+                log({"step": "openai", "error": type(exc).__name__})
+        elif kind == "openai-loop":
+            chat = openai.OpenAI(api_key="test-key", max_retries=0)
+            log({"step": "loop", **asyncio.run(openai_loop(chat, step[1]))})
         elif kind == "loop":
             log({"step": "loop", **asyncio.run(agent_loop(client, step[1]))})
         elif kind == "sleep":

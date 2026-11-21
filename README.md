@@ -12,6 +12,14 @@ agentrust run --contract task.json --requester-key requester.pem \
 agentrust verify agentrust-runs/<run>/bundle.json
 ```
 
+`--model-upstream` takes a provider's base URL, as its SDK would use it. Repeat it
+with a provider name for an agent that uses more than one:
+
+```
+agentrust run ... --model-upstream anthropic=https://api.anthropic.com \
+    --model-upstream openai=https://api.openai.com/v1 -- my-agent
+```
+
 `task.json` is a task contract (trace-spec `docs/rfcs/task-contract.md`) without
 `edge_keys` or `sig`, and with `"requester": {"id": ...}`. For each run the wrapper:
 
@@ -20,9 +28,10 @@ agentrust verify agentrust-runs/<run>/bundle.json
 2. writes `run_start` naming the contract (and its manifest), then starts each edge
    as its own process: the model gateway for `--model-upstream`, cMCP for
    `--cmcp-config`. If an edge cannot start, the agent is not started;
-3. runs the agent with `ANTHROPIC_BASE_URL`, `AGENTRUST_CMCP_URL` (cMCP's MCP
-   endpoint), `AGENTRUST_RUN_ID` and `AGENTRUST_RUN_DIR` set, passing SIGTERM on to
-   it (a Ctrl-C at the terminal already reaches it);
+3. runs the agent with `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` (the gateway),
+   `AGENTRUST_CMCP_URL` (cMCP's MCP endpoint), `AGENTRUST_RUN_ID` and
+   `AGENTRUST_RUN_DIR` set, passing SIGTERM on to it (a Ctrl-C at the terminal
+   already reaches it);
 4. when the agent exits, stops the edges (each writes a last heartbeat), writes
    `run_end` after their last blocks with the outcome (`completed`, `failed` by exit
    code, `killed` by a signal), and writes `bundle.json`: the contract, every block
@@ -37,6 +46,29 @@ The wrapper exits with the agent's exit code, 128 + signal when a signal ended i
 or 70 when the run could not be set up. `agentrust verify` recomputes the report from
 the bundle's blocks and contract and fails if it differs from the recorded one.
 
+## From Python
+
+`run_agent(...)` does what `agentrust run` does, for a command. `recorded_run`
+records the calling process itself:
+
+```python
+from agentrust_runtime import recorded_run
+
+with recorded_run("task.json", "requester.pem",
+                  model_upstream="https://api.anthropic.com",
+                  cmcp_config="cmcp-config.yaml") as run:
+    client = anthropic.Anthropic()  # created inside, so it reads ANTHROPIC_BASE_URL
+    ...
+print(run.report["verification"], run.bundle)
+```
+
+Inside the block, the environment variables above point this process's SDK clients
+at the run's edges, and are restored on leaving. A client created before the block
+does not see them; give it the URLs in `run.env`. The run ends `completed` when the
+block returns, `killed` on `KeyboardInterrupt` and `failed` on any other exception,
+which is raised as usual. If an edge cannot start, `RunError` is raised before the
+block runs, and the run is left as `failed`.
+
 ## Model gateway
 
 A reverse proxy in front of a model provider. It passes requests and responses
@@ -50,13 +82,27 @@ agentrust-model-gateway --run-file run.json --upstream https://api.anthropic.com
 ANTHROPIC_BASE_URL=http://127.0.0.1:8600 claude
 ```
 
+With named upstreams (`--upstream anthropic=... --upstream openai=...`), each
+provider is reached under its own prefix: `http://127.0.0.1:8600/anthropic` and
+`http://127.0.0.1:8600/openai` are the base URLs to give the SDKs. A bare
+`--upstream` serves every path without a prefix.
+
 A call that cannot be recorded does not reach the agent. Text streams live;
 everything from the model's first tool request, and the end of the message, waits
 until the block is written. If writing fails, a buffered response becomes a 502
 and a stream ends with an error event.
 
-Supported now: Anthropic Messages (`POST /v1/messages`), streamed or not. Other
-wire formats are adapters on the same core (`model_gateway/observe.py`).
+Recorded, streamed or not:
+
+- Anthropic Messages (`POST .../v1/messages`);
+- OpenAI Chat Completions (`POST .../chat/completions`), which vLLM, Ollama,
+  OpenRouter, Groq, Together, LiteLLM, Azure OpenAI and most OpenAI-compatible
+  servers also speak. A stream holds everything from the first tool call, and
+  `[DONE]`.
+
+The format comes from the path, so a server under a path prefix works. Other
+requests pass through unrecorded. Other wire formats (such as OpenAI's Responses
+API) are adapters on the same core (`model_gateway/observe.py`).
 
 The run file is written by the wrapper; its format is in
 `agentrust_trace.edge.load_run_file`.

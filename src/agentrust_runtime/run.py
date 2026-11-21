@@ -3,6 +3,9 @@
     agentrust run --contract task.json --requester-key requester.pem \\
         --model-upstream https://api.anthropic.com --cmcp-config cmcp-config.yaml -- claude
 
+From Python, ``run_agent`` does the same for a command, and ``recorded_run``
+records the calling process itself (a ``with`` block).
+
 For one run it:
 
 1. draws a fresh key for each edge and a commitment key for the run, fills the
@@ -10,7 +13,8 @@ For one run it:
 2. writes ``run_start`` naming the contract, then starts each edge as its own
    process with a run file (the model gateway for ``--model-upstream``, cMCP for
    ``--cmcp-config``);
-3. runs the agent with its base URLs pointed at the edges;
+3. runs the agent with its base URLs pointed at the edges (``ANTHROPIC_BASE_URL``,
+   ``OPENAI_BASE_URL``, ``AGENTRUST_CMCP_URL``);
 4. when the agent exits, stops the edges (each writes a last heartbeat), writes
    ``run_end`` after their last blocks, and assembles ``bundle.json``: the
    contract, every block, and the run report (verification and signals);
@@ -39,6 +43,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from collections.abc import Iterable, Iterator, Mapping
 from types import FrameType
 from typing import Any
 
@@ -53,9 +58,11 @@ from agentrust_trace.edge import (
     read_jsonl,
     start_run,
 )
-from agentrust_trace.sign import key_to_jwk
+from agentrust_trace.sign import key_to_jwk, load_key
 from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
 
 logger = logging.getLogger(__name__)
 
@@ -116,92 +123,219 @@ def prepare_contract(
     return signed
 
 
-def run(
+class RecordedRun:
+    """One recorded run: its keys, contract, edges and, at the end, its bundle.
+
+    ``run_agent`` drives one around a child process, ``recorded_run`` around the
+    calling process; both use ``start``, ``env`` and ``finish``.
+    """
+
+    def __init__(
+        self,
+        template: dict[str, Any],
+        requester: Ed25519PrivateKey,
+        *,
+        runs_dir: pathlib.Path,
+        model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
+        cmcp_config: pathlib.Path | None = None,
+    ) -> None:
+        self.upstreams = _upstreams(model_upstream)
+        self.cmcp_config = cmcp_config
+        names = ["wrapper"]
+        if self.upstreams:
+            names.append("model-gateway")
+        if cmcp_config is not None:
+            names.append("cmcp")
+        self.edges = {name: Edge(name, Ed25519PrivateKey.generate()) for name in names}
+        self.contract = prepare_contract(
+            template, requester, {n: e.key for n, e in self.edges.items()}
+        )
+        self.notes: list[str] = []
+        self.bundle: pathlib.Path | None = None
+        self.report: dict[str, Any] | None = None
+        self._finished = False
+
+        directory = self.directory = _run_directory(runs_dir)
+        for sub in ("blocks", "edges", "logs", "tips"):
+            (directory / sub).mkdir(mode=0o700)
+        _write(directory / "contract.json", json.dumps(self.contract, indent=2) + "\n", 0o644)
+        commitment_key = new_commitment_key()
+        _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
+
+        beat = self.contract.get("heartbeat", {})
+        every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
+        every_blocks = beat.get("every_blocks", HEARTBEAT_EVERY_BLOCKS)
+        self._tips = TipBoard(directory / "tips")
+        chain = start_run(
+            self.edges["wrapper"].key,
+            contract=contract_digest(self.contract),
+            manifest=self.contract.get("manifest"),
+            sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
+        )
+        self._wrapper = LiveEdge(
+            chain, every_seconds=every_seconds, every_blocks=every_blocks, tips=self._tips
+        )
+        assert chain.run_id is not None
+        self.run_id: str = chain.run_id
+        for edge in self.edges.values():
+            if edge.name != "wrapper":
+                edge.run_file = directory / "edges" / f"{edge.name}.json"
+                _write(edge.run_file, json.dumps({
+                    "run_id": self.run_id,
+                    "edge_key": _b64(edge.key.private_bytes_raw()),
+                    "commitment_key": _b64(commitment_key),
+                    "blocks": str(directory / "blocks" / f"{edge.name}.jsonl"),
+                    "heartbeat": {"every_seconds": every_seconds, "every_blocks": every_blocks},
+                    "tips": str(directory / "tips"),
+                }), 0o600)
+
+    def start(self) -> None:
+        """Start the edges. On failure the run is finished (outcome failed) and
+        RunError says why; nothing should run as the agent."""
+        try:
+            if "model-gateway" in self.edges:
+                _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory)
+            if "cmcp" in self.edges:
+                assert self.cmcp_config is not None
+                _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory)
+        except RunError as exc:
+            self.notes.append(f"setup failed: {exc}")
+            self.finish("failed")
+            raise
+
+    @property
+    def env(self) -> dict[str, str]:
+        """What points an agent at this run's edges: each provider SDK's base URL,
+        cMCP's MCP endpoint, and the run's id and directory."""
+        env = {"AGENTRUST_RUN_ID": self.run_id, "AGENTRUST_RUN_DIR": str(self.directory)}
+        gateway = self.edges.get("model-gateway")
+        if gateway is not None:
+            if DEFAULT in self.upstreams:
+                env["ANTHROPIC_BASE_URL"] = env["OPENAI_BASE_URL"] = gateway.url
+            for name, variable in (("anthropic", "ANTHROPIC_BASE_URL"),
+                                   ("openai", "OPENAI_BASE_URL")):
+                if name in self.upstreams:
+                    env[variable] = f"{gateway.url}/{name}"
+        if "cmcp" in self.edges:
+            env["AGENTRUST_CMCP_URL"] = self.edges["cmcp"].url + "/mcp"
+        return env
+
+    def finish(self, outcome: str) -> None:
+        """Stop the edges, write run_end after their last blocks, delete the edge
+        keys, and assemble the bundle. Only the first call does anything."""
+        if self._finished:
+            return
+        self._finished = True
+        for edge in self.edges.values():
+            if edge.process is not None:
+                note = _stop(edge)
+                if note:
+                    self.notes.append(note)
+        # The edges have written their last blocks; run_end follows all of them.
+        self._wrapper.close()
+        last = {name: tip for name, tip in self._tips.read().items() if name != "wrapper"}
+        self._wrapper.append("run_end", {"outcome": outcome}, parents=sorted(last.values()))
+        for edge in self.edges.values():
+            if edge.run_file is not None:
+                edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
+        self.bundle, self.report = _assemble(self.directory, self.contract)
+
+
+def run_agent(
     template: dict[str, Any],
     requester: Ed25519PrivateKey,
     command: list[str],
     *,
     runs_dir: pathlib.Path,
-    model_upstream: str | None = None,
+    model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
     cmcp_config: pathlib.Path | None = None,
 ) -> RunResult:
-    """Run *command* as one recorded run. See the module docstring."""
+    """Run *command* as a child process, as one recorded run. See the module docstring."""
     if not command:
         raise RunError("no agent command given")
-    names = ["wrapper"]
-    if model_upstream is not None:
-        names.append("model-gateway")
-    if cmcp_config is not None:
-        names.append("cmcp")
-    edges = {name: Edge(name, Ed25519PrivateKey.generate()) for name in names}
-    contract = prepare_contract(template, requester, {n: e.key for n, e in edges.items()})
+    recorded = RecordedRun(template, requester, runs_dir=runs_dir,
+                           model_upstream=model_upstream, cmcp_config=cmcp_config)
+    exit_code, outcome = EXIT_SETUP, "failed"
+    try:
+        recorded.start()
+    except RunError:
+        pass  # finished already, with the reason in notes
+    else:
+        try:
+            exit_code, outcome = _run_agent(command, {**os.environ, **recorded.env})
+        finally:
+            recorded.finish(outcome)
+    return RunResult(exit_code=exit_code, directory=recorded.directory, bundle=recorded.bundle,
+                     report=recorded.report, notes=recorded.notes)
 
-    directory = _run_directory(runs_dir)
-    for sub in ("blocks", "edges", "logs", "tips"):
-        (directory / sub).mkdir(mode=0o700)
-    _write(directory / "contract.json", json.dumps(contract, indent=2) + "\n", 0o644)
-    commitment_key = new_commitment_key()
-    _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
 
-    beat = contract.get("heartbeat", {})
-    every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
-    every_blocks = beat.get("every_blocks", HEARTBEAT_EVERY_BLOCKS)
-    tips = TipBoard(directory / "tips")
-    chain = start_run(
-        edges["wrapper"].key,
-        contract=contract_digest(contract),
-        manifest=contract.get("manifest"),
-        sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
+@contextlib.contextmanager
+def recorded_run(
+    contract: dict[str, Any] | str | os.PathLike[str],
+    requester_key: Ed25519PrivateKey | str | os.PathLike[str],
+    *,
+    runs_dir: str | os.PathLike[str] = "agentrust-runs",
+    model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
+    cmcp_config: str | os.PathLike[str] | None = None,
+) -> Iterator[RecordedRun]:
+    """Record the code inside the block, in this process, as one run::
+
+        with recorded_run("task.json", "requester.pem",
+                          model_upstream="https://api.anthropic.com") as run:
+            client = anthropic.Anthropic()   # created inside: it reads ANTHROPIC_BASE_URL
+            ...
+        run.report, run.bundle
+
+    *contract* is the template (a dict or a JSON file) and *requester_key* the
+    requester's Ed25519 key (or a PEM file). Inside the block this process's
+    environment points SDK clients at the run's edges (``run.env``); the earlier
+    values are restored on leaving. Clients created before the block do not see
+    it: pass them ``run.env``'s base URLs instead. The run ends completed if the
+    block returns, killed on KeyboardInterrupt, and failed on any other
+    exception, which is raised as usual.
+    """
+    template = (
+        contract if isinstance(contract, dict)
+        else json.loads(pathlib.Path(contract).read_text(encoding="utf-8"))
     )
-    wrapper = LiveEdge(chain, every_seconds=every_seconds, every_blocks=every_blocks, tips=tips)
-    assert chain.run_id is not None
-    for edge in edges.values():
-        if edge.name != "wrapper":
-            edge.run_file = directory / "edges" / f"{edge.name}.json"
-            _write(edge.run_file, json.dumps({
-                "run_id": chain.run_id,
-                "edge_key": _b64(edge.key.private_bytes_raw()),
-                "commitment_key": _b64(commitment_key),
-                "blocks": str(directory / "blocks" / f"{edge.name}.jsonl"),
-                "heartbeat": {"every_seconds": every_seconds, "every_blocks": every_blocks},
-                "tips": str(directory / "tips"),
-            }), 0o600)
-
-    result = RunResult(exit_code=EXIT_SETUP, directory=directory, bundle=None, report=None)
+    requester = (
+        requester_key if isinstance(requester_key, Ed25519PrivateKey)
+        else load_key(pathlib.Path(requester_key).read_text(encoding="utf-8"))
+    )
+    recorded = RecordedRun(
+        template, requester, runs_dir=pathlib.Path(runs_dir), model_upstream=model_upstream,
+        cmcp_config=pathlib.Path(cmcp_config) if cmcp_config is not None else None,
+    )
+    recorded.start()
+    saved = {name: os.environ.get(name) for name in recorded.env}
+    os.environ.update(recorded.env)
     outcome = "failed"
     try:
-        try:
-            if "model-gateway" in edges:
-                assert model_upstream is not None
-                _start_model_gateway(edges["model-gateway"], model_upstream, directory)
-            if "cmcp" in edges:
-                assert cmcp_config is not None
-                _start_cmcp(edges["cmcp"], cmcp_config, directory)
-        except RunError as exc:
-            result.notes.append(f"setup failed: {exc}")
-        else:
-            env = {**os.environ, "AGENTRUST_RUN_ID": chain.run_id,
-                   "AGENTRUST_RUN_DIR": str(directory)}
-            if "model-gateway" in edges:
-                env["ANTHROPIC_BASE_URL"] = edges["model-gateway"].url
-            if "cmcp" in edges:
-                env["AGENTRUST_CMCP_URL"] = edges["cmcp"].url + "/mcp"
-            result.exit_code, outcome = _run_agent(command, env)
+        yield recorded
+        outcome = "completed"
+    except KeyboardInterrupt:
+        outcome = "killed"
+        raise
     finally:
-        for edge in edges.values():
-            if edge.process is not None:
-                note = _stop(edge)
-                if note:
-                    result.notes.append(note)
-        # The edges have written their last blocks; run_end follows all of them.
-        wrapper.close()
-        last = {name: tip for name, tip in tips.read().items() if name != "wrapper"}
-        wrapper.append("run_end", {"outcome": outcome}, parents=sorted(last.values()))
-        for edge in edges.values():
-            if edge.run_file is not None:
-                edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
-        result.bundle, result.report = _assemble(directory, contract)
-    return result
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        recorded.finish(outcome)
+
+
+def _upstreams(value: str | Iterable[str] | Mapping[str, str] | None) -> dict[str, str]:
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        value = [value]
+    elif isinstance(value, Mapping):
+        value = [url if name == DEFAULT else f"{name}={url}" for name, url in value.items()]
+    try:
+        return parse_upstreams(value)
+    except ValueError as exc:
+        raise RunError(str(exc)) from exc
 
 
 def _in_terminal_foreground() -> bool:
@@ -250,13 +384,17 @@ def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str]:
     return code, "completed" if code == 0 else "failed"
 
 
-def _start_model_gateway(edge: Edge, upstream: str, directory: pathlib.Path) -> None:
+def _start_model_gateway(edge: Edge, upstreams: dict[str, str], directory: pathlib.Path) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
     assert edge.run_file is not None
+    flags = [
+        part for name, url in upstreams.items()
+        for part in ("--upstream", url if name == DEFAULT else f"{name}={url}")
+    ]
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-m", "agentrust_runtime.model_gateway",
-        "--run-file", str(edge.run_file), "--upstream", upstream, "--port", str(port),
+        "--run-file", str(edge.run_file), *flags, "--port", str(port),
     ])
     _wait_until(edge, lambda: _accepts(port))
 
