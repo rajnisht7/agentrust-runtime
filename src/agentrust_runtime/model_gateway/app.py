@@ -1,5 +1,11 @@
 """The model gateway: a reverse proxy that is the model-gateway edge of a run.
 
+Upstreams are named per provider (``anthropic=https://api.anthropic.com``,
+``openai=https://api.openai.com/v1``), each the base URL that provider's SDK
+would use. A named provider is reached under its own prefix: point the
+Anthropic SDK at ``<gateway>/anthropic`` and the OpenAI SDK at
+``<gateway>/openai``. A bare URL is the upstream for every unprefixed path.
+
 The agent's client points its base URL here. Requests and responses pass through
 byte for byte (while events are held, a keepalive ping may go ahead of them); each
 model call is recorded as one signed model_call block. A
@@ -17,7 +23,8 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 
 import httpx
@@ -29,11 +36,57 @@ from starlette.routing import Route
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
 from agentrust_runtime.model_gateway.edge import ModelEdge
 from agentrust_runtime.model_gateway.observe import Adapter
+from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
 
 logger = logging.getLogger(__name__)
 
-#: Recorded routes: (method, path) -> the wire format spoken there.
-ADAPTERS: dict[tuple[str, str], Adapter] = {("POST", "/v1/messages"): MessagesAdapter()}
+#: The wire formats recorded, each with the path its calls are POSTed to (after
+#: the provider prefix and the SDK's base path).
+ADAPTERS: tuple[tuple[str, Adapter], ...] = (
+    ("/v1/messages", MessagesAdapter()),
+    ("/chat/completions", ChatCompletionsAdapter()),
+)
+PROVIDERS = tuple(adapter.name for _, adapter in ADAPTERS)
+#: The key of the bare upstream, for every path without a provider prefix.
+DEFAULT = "*"
+
+
+def parse_upstreams(values: Iterable[str]) -> dict[str, str]:
+    """``[provider=]URL`` values (as given on a command line) as a mapping."""
+    upstreams: dict[str, str] = {}
+    for value in values:
+        name, sep, url = value.partition("=")
+        if not sep or "://" in name:
+            name, url = DEFAULT, value
+        if name != DEFAULT and name not in PROVIDERS:
+            raise ValueError(f"unknown provider {name!r}; one of {', '.join(PROVIDERS)}")
+        if name in upstreams:
+            raise ValueError(f"two upstreams for {'the bare URL' if name == DEFAULT else name}")
+        if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
+            raise ValueError(f"upstream {url!r} must be an http or https URL")
+        upstreams[name] = url.rstrip("/")
+    if not upstreams:
+        raise ValueError("no upstream given")
+    return upstreams
+
+
+def _route(
+    upstreams: Mapping[str, str], method: str, path: str
+) -> tuple[str, str, Adapter | None] | None:
+    """(upstream base, path to forward, adapter to record with) for a request,
+    or None when no upstream serves the path. The wire format comes from the
+    path alone: a provider may speak another's (Anthropic serves Chat
+    Completions too)."""
+    base = upstreams.get(DEFAULT)
+    for name in PROVIDERS:
+        prefix = f"/{name}"
+        if name in upstreams and (path == prefix or path.startswith(prefix + "/")):
+            base, path = upstreams[name], path[len(prefix):] or "/"
+            break
+    if base is None:
+        return None
+    adapter = next((a for suffix, a in ADAPTERS if path.endswith(suffix)), None)
+    return base, path, adapter if method == "POST" else None
 
 # Hop-by-hop headers (RFC 9110 section 7.6.1) and those httpx sets itself. The
 # client's accept-encoding is dropped so the upstream compresses only in ways
@@ -53,13 +106,16 @@ _UNRECORDED = "the model call could not be recorded"
 
 def create_app(
     edge: ModelEdge,
-    upstream: str,
+    upstreams: str | Mapping[str, str],
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Starlette:
-    """The gateway for one run, forwarding to *upstream* (such as
-    ``https://api.anthropic.com``)."""
-    base = upstream.rstrip("/")
+    """The gateway for one run. *upstreams* maps a provider (or ``*``, the bare
+    upstream) to its base URL; a string is the bare upstream alone."""
+    routes = parse_upstreams(
+        [upstreams] if isinstance(upstreams, str)
+        else [f"{name}={url}" if name != DEFAULT else url for name, url in upstreams.items()]
+    )
     state: dict[str, httpx.AsyncClient] = {}
 
     @asynccontextmanager
@@ -75,9 +131,12 @@ def create_app(
             logger.exception("model gateway: could not close the edge")
 
     async def proxy(request: Request) -> Response:
-        adapter = ADAPTERS.get((request.method, request.url.path))
+        route = _route(routes, request.method, request.url.path)
+        if route is None:
+            return _error(404, "no upstream is configured for this path")
+        base, path, adapter = route
         body = await request.body()
-        url = base + request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         outgoing = client.build_request(
             request.method, url, headers=_keep(request.headers, _DROP_REQUEST), content=body

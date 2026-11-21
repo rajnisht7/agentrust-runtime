@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime.model_gateway.app import create_app
 from agentrust_runtime.model_gateway.edge import ModelEdge
-from tests import fake_model, tool_server
+from tests import fake_model, fake_openai, tool_server
 
 
 def serve(app: Any) -> tuple[str, Callable[[], None]]:
@@ -91,6 +91,13 @@ def upstream() -> Iterator[str]:
     stop()
 
 
+@pytest.fixture(scope="session")
+def openai_upstream() -> Iterator[str]:
+    url, stop = serve(fake_openai.app)
+    yield url
+    stop()
+
+
 @pytest.fixture
 def gateway(upstream: str, tmp_path: Any) -> Iterator[Callable[..., tuple[str, Run]]]:
     """Start a gateway for a fresh run; returns (url, run)."""
@@ -115,12 +122,14 @@ def tools() -> Any:
 
 
 @pytest.fixture
-def setup(tmp_path: pathlib.Path, upstream: str, tools: str, monkeypatch: Any) -> dict[str, Any]:
+def setup(tmp_path: pathlib.Path, upstream: str, openai_upstream: str, tools: str,
+          monkeypatch: Any) -> dict[str, Any]:
     monkeypatch.setenv("CMCP_DEV_MODE", "1")
     monkeypatch.setenv("AGENT_LOG", str(tmp_path / "agent.log"))
     return {
         "tmp": tmp_path,
         "upstream": upstream,
+        "openai_upstream": openai_upstream,
         "cmcp_config": tool_server.write_cmcp_setup(tmp_path / "cmcp", tools),
         "requester": Ed25519PrivateKey.generate(),
     }

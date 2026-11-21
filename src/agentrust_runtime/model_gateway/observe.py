@@ -47,6 +47,9 @@ class StreamObserver(Protocol):
 class Adapter(Protocol):
     """One provider wire format, such as Anthropic Messages."""
 
+    #: The provider name a named upstream is given (``anthropic=...``).
+    name: str
+
     def request_model(self, body: bytes) -> str | None:
         """The model the request names, used when the response names none."""
         ...

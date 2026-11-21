@@ -26,6 +26,8 @@ _CLIENT_TOOL_BLOCKS = frozenset({"tool_use"})
 
 
 class MessagesAdapter:
+    name = "anthropic"
+
     def request_model(self, body: bytes) -> str | None:
         value = _object(body)
         model = value.get("model") if value is not None else None

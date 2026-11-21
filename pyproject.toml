@@ -33,6 +33,7 @@ dev = [
     "mypy>=2.4.0",
     # Tests drive the gateway with the official client, as an agent would.
     "anthropic>=0.40",
+    "openai>=1.40",
 ]
 
 [project.scripts]
