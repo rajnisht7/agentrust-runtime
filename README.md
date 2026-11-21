@@ -46,6 +46,38 @@ The wrapper exits with the agent's exit code, 128 + signal when a signal ended i
 or 70 when the run could not be set up. `agentrust verify` recomputes the report from
 the bundle's blocks and contract and fails if it differs from the recorded one.
 
+## Dashboard
+
+```
+agentrust dashboard --runs-dir agentrust-runs     # http://127.0.0.1:8700
+```
+
+A page listing the runs in a runs directory, live ones included, with each run as
+a graph (one lane per edge, ordered by the signed links between blocks, never by
+timestamps), its steps in order, and every block's fields with their provenance
+labels. The page verifies each run itself, in the browser, with the TypeScript
+verifier: it does not trust the service, and a recorded report is only compared
+with the one it computes. A tampered or broken run is shown as failed.
+
+The status box states facts only: verification failed, truncated, live and
+unverified, a hard rule fired, informational signals fired, or 0 signals. It
+never says a run is safe. The coverage bar shows the tier and which pinned edges
+wrote blocks; in the quick tier, the agent's own tools (shell, files, web) are
+not observed.
+
+The service listens on 127.0.0.1 only, answers only loopback host names, and
+reads nothing in a run directory but `contract.json`, the block files and
+`bundle.json` (no keys), never following symlinks.
+
+The page is one self-contained file, also usable with no service: open
+`src/agentrust_runtime/dashboard_static/index.html` in a browser and open a
+`bundle.json`. To build it (it needs trace-spec checked out beside this repo, for
+the verifier):
+
+```
+cd dashboard && npm ci && npm run build && npm test
+```
+
 ## From Python
 
 `run_agent(...)` does what `agentrust run` does, for a command. `recorded_run`

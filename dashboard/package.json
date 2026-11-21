@@ -1,0 +1,29 @@
+{
+  "name": "agentrust-dashboard",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "The agentrust dashboard page: every run verified in the browser.",
+  "scripts": {
+    "build": "tsc --noEmit -p . && vite build",
+    "test": "vitest run",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "@agentrust-io/trust-record-verify": "file:../../trace-spec/trust-record-verify",
+    "@xyflow/react": "12.12.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.2.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.3.6",
+    "vite-plugin-singlefile": "2.3.4",
+    "vitest": "5.1.0"
+  }
+}
