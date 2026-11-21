@@ -32,6 +32,10 @@ def main(argv: list[str] | None = None) -> int:
     start.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
+    view = sub.add_parser("dashboard", help="view the runs in a runs directory, on 127.0.0.1")
+    view.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
+    view.add_argument("--port", type=int, default=8700)
+
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
@@ -41,9 +45,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return _run(args)
+        if args.command == "dashboard":
+            return _dashboard(args)
         return _verify(args)
     except KeyboardInterrupt:  # Ctrl-C before or after the agent ran
         return 130
+
+
+def _dashboard(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from agentrust_runtime.dashboard import create_app
+
+    print(f"agentrust: dashboard for {args.runs_dir} at http://127.0.0.1:{args.port}",
+          file=sys.stderr)
+    uvicorn.run(create_app(args.runs_dir), host="127.0.0.1", port=args.port, log_level="warning")
+    return 0
 
 
 def _run(args: argparse.Namespace) -> int:

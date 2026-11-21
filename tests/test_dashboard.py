@@ -1,0 +1,296 @@
+"""The dashboard service: what it serves, what it never serves, and live events."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+import pytest
+
+from agentrust_runtime.dashboard import create_app
+from tests.conftest import serve
+from tests.test_wrapper import WEATHER, _go
+
+NAME = "20261121T072441Z-d7978906"
+BLOCK = {"v": "behavior-trace-block/experimental-v1", "edge": "wrapper", "seq": 0}
+
+
+def _live_run(root: pathlib.Path, name: str = NAME) -> pathlib.Path:
+    """A run directory as it looks mid-run, secrets included."""
+    directory = root / name
+    for sub in ("blocks", "edges", "logs", "tips"):
+        (directory / sub).mkdir(parents=True)
+    (directory / "contract.json").write_text(json.dumps({"tier": "quick"}))
+    (directory / "commitment.key").write_text("c2VjcmV0\n")
+    (directory / "edges" / "model-gateway.json").write_text('{"edge_key": "secret"}')
+    (directory / "cmcp-config.yaml").write_text("secret: yes\n")
+    (directory / "logs" / "cmcp.log").write_text("log\n")
+    (directory / "blocks" / "wrapper.jsonl").write_text(json.dumps(BLOCK) + "\n" + '{"half')
+    return directory
+
+
+@pytest.fixture
+def dashboard(tmp_path: pathlib.Path) -> Iterator[tuple[str, pathlib.Path]]:
+    root = tmp_path / "runs"
+    root.mkdir()
+    url, stop = serve(create_app(root, static=tmp_path / "static", poll=0.05))
+    yield url, root
+    stop()
+
+
+def _events(response: httpx.Response) -> Iterator[tuple[str, Any]]:
+    event = None
+    for line in response.iter_lines():
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: ") and event:
+            yield event, json.loads(line[6:])
+            event = None
+
+
+# ── What is served ───────────────────────────────────────────────────────────
+
+
+def test_a_finished_run_is_its_bundle(setup: dict[str, Any], tmp_path: pathlib.Path) -> None:
+    result = _go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER]])
+    url, stop = serve(create_app(result.directory.parent))
+    try:
+        [listed] = httpx.get(url + "/api/runs").json()
+        assert listed == {"name": result.directory.name, "finished": True, "outcome": "completed",
+                          "edges": ["cmcp", "model-gateway", "wrapper"]}
+        run = httpx.get(url + f"/api/runs/{result.directory.name}").json()
+    finally:
+        stop()
+    bundle = json.loads(result.bundle.read_text())
+    assert run == {"name": result.directory.name, "finished": True, "contract": bundle["contract"],
+                   "blocks": bundle["blocks"], "report": bundle["report"]}
+
+
+def test_a_live_run_is_its_complete_lines(dashboard) -> None:
+    url, root = dashboard
+    _live_run(root)
+    assert httpx.get(url + "/api/runs").json() == [
+        {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"]}]
+    assert httpx.get(url + f"/api/runs/{NAME}").json() == {
+        "name": NAME, "finished": False, "contract": {"tier": "quick"}, "blocks": [BLOCK],
+        "report": None}
+
+
+def test_a_line_that_is_not_json_is_passed_on_as_null(dashboard) -> None:
+    """So the verifier in the page reports it, rather than the service hiding it."""
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "blocks" / "wrapper.jsonl").write_text(json.dumps(BLOCK) + "\nnot json\n")
+    assert httpx.get(url + f"/api/runs/{NAME}").json()["blocks"] == [BLOCK, None]
+
+
+def test_runs_are_listed_newest_first_and_other_entries_ignored(dashboard) -> None:
+    url, root = dashboard
+    _live_run(root, "20261120T000000Z-00000000")
+    _live_run(root, "20261121T000000Z-00000000")
+    (root / "notes").mkdir()
+    (root / "20261122T000000Z-0000000g").mkdir()
+    (root / "stray.json").write_text("{}")
+    assert [r["name"] for r in httpx.get(url + "/api/runs").json()] == [
+        "20261121T000000Z-00000000", "20261120T000000Z-00000000"]
+
+
+# ── What is never served ─────────────────────────────────────────────────────
+
+
+def test_no_secret_in_a_run_directory_is_reachable(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    secrets = [p for p in directory.rglob("*") if p.is_file() and p.name != "wrapper.jsonl"
+               and p.name != "contract.json"]
+    assert len(secrets) == 4
+    for path in ["/commitment.key", f"/{NAME}/commitment.key", f"/api/runs/{NAME}/commitment.key",
+                 f"/api/runs/{NAME}/edges/model-gateway.json", "/api/runs/..%2F..%2Fetc",
+                 f"/api/runs/{NAME}/../../commitment.key", "/static/../commitment.key"]:
+        got = httpx.get(url + path)
+        assert got.status_code in (404, 405, 503), path
+        assert b"secret" not in got.content and b"c2VjcmV0" not in got.content, path
+    every = httpx.get(url + f"/api/runs/{NAME}").content + httpx.get(url + "/api/runs").content
+    assert b"secret" not in every and b"c2VjcmV0" not in every
+
+
+def test_symlinks_planted_by_the_agent_are_not_followed(dashboard, tmp_path) -> None:
+    """The agent knows its run directory, so it could link a block file to a
+    private file of the user's."""
+    url, root = dashboard
+    directory = _live_run(root)
+    private = tmp_path / "private.jsonl"
+    private.write_text('{"private": "key material"}\n')
+    (directory / "blocks" / "model-gateway.jsonl").symlink_to(private)
+    (directory / "contract.json").unlink()
+    (directory / "contract.json").symlink_to(private)
+    (root / "20261122T000000Z-11111111").symlink_to(directory)
+    run = httpx.get(url + f"/api/runs/{NAME}").json()
+    assert run["blocks"] == [BLOCK] and run["contract"] is None
+    assert [r["name"] for r in httpx.get(url + "/api/runs").json()] == [NAME]
+    assert httpx.get(url + "/api/runs/20261122T000000Z-11111111").status_code == 404
+
+
+def test_a_fifo_or_directory_planted_as_a_block_file_is_skipped(dashboard) -> None:
+    """Opening a FIFO for reading would wait for a writer and hang the service."""
+    url, root = dashboard
+    directory = _live_run(root)
+    os.mkfifo(directory / "blocks" / "model-gateway.jsonl")
+    (directory / "blocks" / "cmcp.jsonl").mkdir()
+    os.mkfifo(directory / "contract.json.fifo")
+    started = time.monotonic()
+    run = httpx.get(url + f"/api/runs/{NAME}", timeout=5).json()
+    assert run["blocks"] == [BLOCK] and time.monotonic() - started < 3
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=5) as got:
+        assert next(_events(got))[1]["blocks"] == [BLOCK]
+
+
+def test_a_bundle_planted_as_a_symlink_is_not_read(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    fake = tmp_path / "fake.json"
+    fake.write_text(json.dumps({"contract": {"private": 1}, "blocks": [], "report": None}))
+    (directory / "bundle.json").symlink_to(fake)
+    run = httpx.get(url + f"/api/runs/{NAME}").json()
+    assert run["contract"] == {"tier": "quick"} and run["finished"] is False
+
+
+@pytest.mark.parametrize("host", ["evil.example", "127.0.0.1.evil.example", "attacker:8700"])
+def test_only_loopback_names_are_answered(dashboard, host) -> None:
+    """A page elsewhere could point its own name at 127.0.0.1 (DNS rebinding)."""
+    url, root = dashboard
+    _live_run(root)
+    got = httpx.get(url + "/api/runs", headers={"host": host})
+    assert got.status_code == 400 and NAME.encode() not in got.content
+    assert httpx.get(url + "/api/runs", headers={"host": "localhost:8700"}).status_code == 200
+
+
+# ── Live events ──────────────────────────────────────────────────────────────
+
+
+def test_a_live_run_streams_its_snapshot_new_blocks_then_its_bundle(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    wrapper = directory / "blocks" / "wrapper.jsonl"
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=10) as got:
+        assert got.headers["content-type"].startswith("text/event-stream")
+        events = _events(got)
+        event, run = next(events)
+        assert event == "run" and run["blocks"] == [BLOCK] and run["finished"] is False
+        second = {**BLOCK, "seq": 1}
+        with wrapper.open("a") as handle:  # completes the half line, then one more
+            handle.write('": 1}\n' + json.dumps(second) + "\n")
+        assert next(events) == ("blocks", [{"half": 1}, second])
+        cmcp = {**BLOCK, "edge": "cmcp"}
+        (directory / "blocks" / "cmcp.jsonl").write_text(json.dumps(cmcp) + "\n")
+        assert next(events) == ("blocks", [cmcp])
+        bundle = {"contract": {"tier": "quick"}, "blocks": [BLOCK], "report": {"r": 1}}
+        (directory / "bundle.json").write_text(json.dumps(bundle))
+        event, run = next(events)
+        assert event == "finished" and run["report"] == {"r": 1} and run["finished"] is True
+        assert list(events) == []  # the stream ends
+
+
+def test_a_finished_run_streams_only_its_bundle(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "bundle.json").write_text(json.dumps({"contract": {}, "blocks": [], "report": {}}))
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=10) as got:
+        assert [e for e, _ in _events(got)] == ["finished"]
+
+
+def test_symlinked_block_files_stay_out_of_the_stream(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    private = tmp_path / "private.jsonl"
+    private.write_text('{"private": "key material"}\n')
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=10) as got:
+        events = _events(got)
+        next(events)
+        (directory / "blocks" / "model-gateway.jsonl").symlink_to(private)
+        with (directory / "blocks" / "wrapper.jsonl").open("a") as handle:
+            handle.write('": 2}\n')
+        assert next(events) == ("blocks", [{"half": 2}])
+
+
+def test_the_run_list_streams_changes(dashboard) -> None:
+    url, root = dashboard
+    with httpx.stream("GET", url + "/api/events", timeout=10) as got:
+        events = _events(got)
+        assert next(events) == ("runs", [])
+        _live_run(root)
+        event, listed = next(events)
+        while not listed:  # the directory can be seen before its block file
+            event, listed = next(events)
+        assert event == "runs" and listed[0]["name"] == NAME
+        (root / NAME / "bundle.json").write_text("{}")
+        assert next(events)[1][0]["finished"] is True
+
+
+def test_an_unknown_run_is_a_404(dashboard) -> None:
+    url, _ = dashboard
+    for path in (f"/api/runs/{NAME}", f"/api/runs/{NAME}/events", "/api/runs/nope/events"):
+        assert httpx.get(url + path).status_code == 404
+
+
+# ── The page ─────────────────────────────────────────────────────────────────
+
+
+def test_an_unbuilt_page_says_how_to_build_it(dashboard) -> None:
+    url, _ = dashboard
+    got = httpx.get(url + "/")
+    assert got.status_code == 503 and "npm run build" in got.text
+
+
+def test_the_page_is_served_with_a_strict_policy(tmp_path) -> None:
+    static = tmp_path / "static"
+    static.mkdir()
+    script = b"console.log(1)"
+    (static / "index.html").write_bytes(b'<!doctype html><script type="module">' + script
+                                        + b"</script><title>t</title>")
+    url, stop = serve(create_app(tmp_path, static=static))
+    try:
+        got = httpx.get(url + "/")
+    finally:
+        stop()
+    assert got.status_code == 200 and got.text.startswith("<!doctype html>")
+    policy = got.headers["content-security-policy"]
+    digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+    assert f"script-src 'sha256-{digest}';" in policy
+    assert "unsafe-inline" not in policy.split("style-src")[0]
+    assert "default-src 'none'" in policy and "connect-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy
+
+
+def test_the_cli_serves_a_runs_directory(tmp_path) -> None:
+    root = tmp_path / "runs"
+    _live_run(root)
+    with __import__("socket").socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([sys.executable, "-m", "agentrust_runtime.cli", "dashboard",
+                             "--runs-dir", str(root), "--port", str(port)],
+                            stderr=subprocess.PIPE, text=True, env=os.environ.copy())
+    try:
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                got = httpx.get(f"http://127.0.0.1:{port}/api/runs")
+                break
+            except httpx.HTTPError:
+                assert time.monotonic() < deadline and proc.poll() is None
+                time.sleep(0.1)
+        assert [r["name"] for r in got.json()] == [NAME]
+    finally:
+        proc.terminate()
+        _, err = proc.communicate(timeout=10)
+    assert f"http://127.0.0.1:{port}" in err

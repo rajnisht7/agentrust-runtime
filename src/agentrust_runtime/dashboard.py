@@ -1,0 +1,277 @@
+"""``agentrust dashboard``: a local, read-only view of the runs in a runs directory.
+
+    agentrust dashboard --runs-dir agentrust-runs      # http://127.0.0.1:8700
+
+The service only hands over what a run's bundle would hold: each run's
+``contract.json``, its block files and, once it has ended, ``bundle.json``. A
+run directory also holds secrets while the run is live (edge keys, the
+commitment key, the cMCP config); nothing else in it is ever read. Files are
+opened without following symlinks, since the agent knows its run directory and
+could plant one.
+
+The page verifies every run itself, in the browser, so it does not have to
+trust this service. Live runs are pushed as server-sent events.
+
+It listens on 127.0.0.1 only, and answers only requests addressed to a loopback
+name, so a web page elsewhere cannot reach it by DNS rebinding.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+from collections.abc import AsyncIterator
+from typing import Any
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import Request
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.routing import Route
+
+#: Where ``npm run build`` in ``dashboard/`` puts the page.
+STATIC = pathlib.Path(__file__).parent / "dashboard_static"
+#: How often live runs are checked for new blocks, in seconds.
+POLL_SECONDS = 0.5
+#: The largest file read, as a bound before parsing (a bundle of 100,000 blocks
+#: is well under this).
+MAX_BYTES = 512 * 1024 * 1024
+
+_RUN_NAME = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
+_BLOCK_FILE = re.compile(r"^[a-z][a-z0-9-]{0,63}\.jsonl$")
+_NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AgenTrust dashboard</title>
+<p>The dashboard page is not built. Run <code>npm ci && npm run build</code> in
+<code>agentrust-runtime/dashboard</code>, then restart <code>agentrust dashboard</code>.</p>"""
+
+
+def _read(path: pathlib.Path) -> bytes | None:
+    """A regular file's bytes, or None: missing, a symlink, not a file, too big.
+    O_NONBLOCK, because opening a FIFO planted in its place would otherwise wait
+    for a writer; it changes nothing for a regular file."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(MAX_BYTES + 1)
+
+
+def _json(path: pathlib.Path) -> Any:
+    data = _read(path)
+    if data is None:
+        return None
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
+
+
+def _lines(data: bytes) -> tuple[list[Any], int]:
+    """The complete lines of a block file, parsed (a line that is not JSON is
+    kept as null, so the verifier reports it), and how many bytes they span."""
+    end = data.rfind(b"\n") + 1
+    blocks = []
+    for line in data[:end].splitlines():
+        if line.strip():
+            try:
+                blocks.append(json.loads(line))
+            except ValueError:
+                blocks.append(None)
+    return blocks, end
+
+
+class Runs:
+    """The runs in one runs directory, read from disk on every request."""
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root
+
+    def directory(self, name: str) -> pathlib.Path | None:
+        if not _RUN_NAME.match(name):
+            return None
+        path = self.root / name
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):  # lstat: not a symlink
+                return None
+        except OSError:
+            return None
+        return path
+
+    def names(self) -> list[str]:
+        try:
+            found = [p.name for p in self.root.iterdir() if self.directory(p.name)]
+        except OSError:
+            return []
+        return sorted(found, reverse=True)  # newest first: names start with the time
+
+    def block_files(self, directory: pathlib.Path) -> list[pathlib.Path]:
+        try:
+            return sorted(p for p in (directory / "blocks").iterdir() if _BLOCK_FILE.match(p.name))
+        except OSError:
+            return []
+
+    def summary(self, name: str) -> dict[str, Any] | None:
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        finished = (directory / "bundle.json").exists()
+        outcome = None
+        wrapper = _read(directory / "blocks" / "wrapper.jsonl")
+        if wrapper:
+            blocks, _ = _lines(wrapper)
+            last = blocks[-1] if blocks else None
+            if isinstance(last, dict) and last.get("kind") == "run_end":
+                outcome = (last.get("body") or {}).get("outcome")
+        return {"name": name, "finished": finished, "outcome": outcome,
+                "edges": [p.stem for p in self.block_files(directory)]}
+
+    def summaries(self) -> list[dict[str, Any]]:
+        return [s for n in self.names() if (s := self.summary(n))]
+
+    def since(self, directory: pathlib.Path, sent: dict[str, int]) -> list[Any]:
+        """The blocks written after *sent* (bytes read per file), which it advances."""
+        new: list[Any] = []
+        for path in self.block_files(directory):
+            data = _read(path) or b""
+            start = sent.get(path.name, 0)
+            blocks, end = _lines(data[start:])
+            if end:
+                new.extend(blocks)
+                sent[path.name] = start + end
+        return new
+
+    def run(self, name: str) -> dict[str, Any] | None:
+        directory = self.directory(name)
+        return self.snapshot(directory)[0] if directory is not None else None
+
+    def snapshot(self, directory: pathlib.Path) -> tuple[dict[str, Any], dict[str, int]]:
+        """({name, finished, contract, blocks, report}, bytes read per block file):
+        the bundle once it exists, else what has been written so far (report is
+        then null)."""
+        name = directory.name
+        bundle = _json(directory / "bundle.json")
+        if isinstance(bundle, dict):
+            return {"name": name, "finished": True, "contract": bundle.get("contract"),
+                    "blocks": bundle.get("blocks"), "report": bundle.get("report")}, {}
+        blocks: list[Any] = []
+        offsets: dict[str, int] = {}
+        for path in self.block_files(directory):
+            found, offsets[path.name] = _lines(_read(path) or b"")
+            blocks.extend(found)
+        return {"name": name, "finished": False, "contract": _json(directory / "contract.json"),
+                "blocks": blocks, "report": None}, offsets
+
+
+def _sse(event: str, data: Any) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
+
+
+def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
+               poll: float = POLL_SECONDS) -> Starlette:
+    runs = Runs(runs_dir)
+
+    # File reads run in a thread, so a large bundle never stalls the live streams.
+    async def list_runs(_request: Request) -> Response:
+        return JSONResponse(await asyncio.to_thread(runs.summaries))
+
+    async def one_run(request: Request) -> Response:
+        found = await asyncio.to_thread(runs.run, request.path_params["name"])
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
+    async def run_events(request: Request) -> Response:
+        """"run" with everything so far, then "blocks" with each new batch, and
+        "finished" with the bundle once the run has ended. A reconnect starts
+        again with "run", so nothing is missed."""
+        directory = runs.directory(request.path_params["name"])
+        if directory is None:
+            return JSONResponse({"error": "no such run"}, 404)
+
+        async def stream() -> AsyncIterator[bytes]:
+            yield b"retry: 1000\n\n"
+            first, sent = await asyncio.to_thread(runs.snapshot, directory)
+            yield _sse("finished" if first["finished"] else "run", first)
+            while not first["finished"] and not await request.is_disconnected():
+                await asyncio.sleep(poll)
+                if (directory / "bundle.json").exists():
+                    yield _sse("finished", (await asyncio.to_thread(runs.snapshot, directory))[0])
+                    return
+                new = await asyncio.to_thread(runs.since, directory, sent)
+                if new:
+                    yield _sse("blocks", new)
+
+        return _event_stream(stream())
+
+    async def list_events(request: Request) -> Response:
+        """"runs" with the whole list whenever it changes."""
+        async def stream() -> AsyncIterator[bytes]:
+            last = None
+            yield b"retry: 1000\n\n"
+            while not await request.is_disconnected():
+                now = await asyncio.to_thread(runs.summaries)
+                if now != last:
+                    yield _sse("runs", now)
+                    last = now
+                await asyncio.sleep(poll)
+
+        return _event_stream(stream())
+
+    async def page(_request: Request) -> Response:
+        data = _read(static / "index.html")
+        if data is None:
+            return HTMLResponse(_NOT_BUILT, status_code=503)
+        return Response(data, media_type="text/html; charset=utf-8", headers=_page_headers(data))
+
+    routes = [
+        Route("/", page),
+        Route("/api/runs", list_runs),
+        Route("/api/runs/{name}", one_run),
+        Route("/api/runs/{name}/events", run_events),
+        Route("/api/events", list_events),
+    ]
+    hosts = ["127.0.0.1", "localhost"]
+    middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=hosts)]
+    return Starlette(routes=routes, middleware=middleware)
+
+
+_SCRIPT = re.compile(rb"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+
+
+def _page_headers(page: bytes) -> dict[str, str]:
+    """The page is one self-contained file: nothing loads from anywhere else, and
+    only its own scripts run (allowed by hash). Inline styles are allowed, since
+    the graph positions its nodes with them."""
+    hashes = " ".join(
+        f"'sha256-{base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode()}'"
+        for m in _SCRIPT.finditer(page)
+    )
+    scripts = hashes or "'none'"
+    return {
+        "content-security-policy": f"default-src 'none'; script-src {scripts}; "
+        "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cache-control": "no-store",
+    }
+
+
+def _event_stream(body: AsyncIterator[bytes]) -> StreamingResponse:
+    return StreamingResponse(body, media_type="text/event-stream",
+                             headers={"cache-control": "no-store", "x-accel-buffering": "no"})
