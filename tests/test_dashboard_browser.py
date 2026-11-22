@@ -448,3 +448,38 @@ def test_a_run_whose_edges_stated_nothing_says_so(page: Any) -> None:
     _status(page)
     text = page.get_by_test_id("trust").inner_text()
     assert text.startswith("Not hardware-attested") and text.count("did not state") == 3
+
+
+# ── Contract tab ─────────────────────────────────────────────────────────────
+
+
+def test_the_contract_tab_shows_what_the_run_was_signed_for(page: Any,
+                                                             setup: dict[str, Any]) -> None:
+    from agentrust_runtime import run_agent
+    from tests.test_wrapper import AGENT, _template
+
+    os.environ["AGENT_PLAN"] = json.dumps([["model", "fake-text"], ["tool", "weather.get", WEATHER],
+                                           ["tool", "admin.delete", {"id": "x"}]])
+    template = _template(scope={"tools": ["weather.get"]}, plan=[{"tool": "weather.get"}],
+                         limits={"max_steps": 5, "max_seconds": 600})
+    directory = run_agent(template, setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+                          model_upstream=setup["upstream"],
+                          cmcp_config=setup["cmcp_config"]).directory
+    bundle = json.loads((directory / "bundle.json").read_text())
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("tab-contract").click()
+        text = page.get_by_test_id("contract").inner_text()
+        start = next(b for b in bundle["blocks"] if b["kind"] == "run_start")
+        assert "signed by the requester key it names; checked here" in text
+        assert start["body"]["contract"] in text and "yes: run_start names this digest" in text
+        assert "workload:test" in text and "who holds this key is not checked here" in text
+        assert "admin.delete, weather.get; outside the list: admin.delete" in text
+        assert "max steps (tool calls)\n5" in text and "max steps (tool calls): used\n2" in text
+        assert "weather.get" in text and "not in the record" in text
+        _no_claims(page)
+    finally:
+        stop()
+    assert page.problems == []

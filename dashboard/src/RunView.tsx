@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
+import { contractSections } from "./contract";
 import { Graph } from "./Graph";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -21,7 +22,7 @@ import {
   type Verified,
 } from "./model";
 
-type Tab = "steps" | "incidents";
+type Tab = "steps" | "incidents" | "contract";
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -123,12 +124,15 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
           <div className="flex items-center gap-1 border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
                role="tablist">
             <TabButton id="steps" tab={tab} setTab={setTab}>Steps ({analysis.nodes.length})</TabButton>
-            <span className="hidden text-neutral-500 xl:inline"
-                  title="Signed links fix the order; steps they leave unordered follow the edges' clocks">
-              in signed-link order
-            </span>
+            {tab === "steps" && (
+              <span className="hidden text-neutral-500 xl:inline"
+                    title="Signed links fix the order; steps they leave unordered follow the edges' clocks">
+                in signed-link order
+              </span>
+            )}
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
-            {tab === "steps" ? (
+            <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
+            {tab === "contract" ? null : tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
                 <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                 heartbeats
@@ -138,7 +142,9 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             )}
           </div>
           <div className="min-h-0 flex-1" role="tabpanel">
-            {tab === "steps" ? (
+            {tab === "contract" ? (
+              <ContractPanel run={run} verified={analysis} />
+            ) : tab === "steps" ? (
               <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
                 render={(n) => (
                   <StepRow node={n} selected={selected === n.digest} onSelect={setSelected}
@@ -264,6 +270,19 @@ function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
        data-testid="details-note">
       {text} Hover over a block to see what it did.
     </p>
+  );
+}
+
+function ContractPanel({ run, verified }: { run: RunData; verified: Verified }) {
+  return (
+    <div className="h-full overflow-y-auto p-3 text-xs" data-testid="contract">
+      {contractSections(run.contract, verified, verified.contractFacts).map((s) => (
+        <section key={s.title} className="mb-3">
+          <h4 className="mb-1 font-semibold">{s.title}</h4>
+          {s.lines.map((l, i) => <LineRow key={i} line={l} />)}
+        </section>
+      ))}
+    </div>
   );
 }
 

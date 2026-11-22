@@ -9,6 +9,7 @@ import {
   SIGNAL_RULESET,
   type RunReport,
 } from "@agentrust-io/trust-record-verify";
+import { contractFacts, type ContractFacts } from "./contract";
 
 export interface RunData {
   name: string;
@@ -108,6 +109,8 @@ export interface Verified {
   status: Status;
   coverage: Coverage;
   trust: Trust;
+  /** The contract's digest and pinned key thumbprints, computed here. */
+  contractFacts: ContractFacts;
   /** The run has no run_end block. */
   open: boolean;
 }
@@ -559,6 +562,7 @@ export async function verify(run: RunData): Promise<Verified> {
     status: statusOf(report, error, mismatches, run.finished, incidents),
     coverage: coverageOf(run.contract, blocks),
     trust: trustOf(run.contract, blocks),
+    contractFacts: await contractFacts(run.contract),
     open: !blocks.some((b) => b.kind === "run_end"),
   };
 }
