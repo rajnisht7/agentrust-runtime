@@ -177,3 +177,103 @@ export function pairEntries(sessions: Session[], digests: string[], blocks: Bloc
   }
   return pairs;
 }
+
+export interface FactLine {
+  label: string;
+  value: string;
+}
+
+export interface FactSection {
+  title: string;
+  lines: FactLine[];
+}
+
+const list = (v: unknown) => (Array.isArray(v) && v.length ? v.map(String).join(", ") : "none");
+const when = (seconds: unknown) => (typeof seconds === "number" ? new Date(seconds * 1000).toISOString() : "not stated");
+
+// cmcp agent_manifest.verify_agent_manifest_binding: where the subject came from.
+const SUBJECT_SOURCES: Record<string, string> = {
+  "manifest-dev": "dev mode copied it from the manifest; the agent was not authenticated",
+  config: "named by the operator in cMCP's config",
+  svid: "authenticated by the agent's SPIFFE SVID",
+};
+
+/** Everything else cMCP's TRACE claim states, as it states it, worded by
+ * cMCP's own definitions (cmcp audit/trace_claim.py, session/call_log.py).
+ * Only meaningful once the claim's signature verified. */
+export function claimFacts(claim: any): FactSection[] {
+  const t = claim?.trace ?? {};
+  const g = claim?.gateway ?? {};
+  const s = g.call_summary ?? {};
+  const graph = s.call_graph_summary ?? {};
+  const sections: FactSection[] = [];
+  sections.push({ title: "The claim", lines: [
+    { label: "signed at", value: when(t.iat) },
+    { label: "gateway", value: `${String(t.subject)}, cMCP ${String(g.gateway_version)}` },
+    { label: "signing key", value: `${String(t.cnf?.jwk?.kid)} (made at this cMCP start)` },
+    { label: "claim number", value: `${String(g.sequence_number)} from this cMCP start` +
+      (g.prev_claim_hash ? `; links to the claim before it, ${String(g.prev_claim_hash)}` : "; no claim before it") },
+    { label: "appraisal", value: t.appraisal?.status === "none" ? "none: no verifier appraised this gateway's evidence"
+                                                              : `${String(t.appraisal?.status)} by ${String(t.appraisal?.verifier)}` },
+    { label: "left out", value: Array.isArray(g.trace_omitted) && g.trace_omitted.length
+        ? `${g.trace_omitted.join(", ")}: not observed by this gateway, so not claimed` : "nothing" },
+  ] });
+  const transcript = Array.isArray(g.transcript_entries) ? g.transcript_entries : [];
+  sections.push({ title: "Calls", lines: [
+    { label: "counts", value: `${String(s.tool_calls_total)} total: ${String(s.tool_calls_allowed)} allowed, ` +
+      `${String(s.tool_calls_denied)} denied, ${String(s.tool_calls_faulted)} faulted` },
+    { label: "tools", value: list(s.tools_invoked) },
+    ...transcript.map((e: any, i: number) => ({ label: `call ${i + 1}`,
+      value: `${String(e.tool_name)}: ${String(e.decision)}, data class ${String(e.data_class)}` })),
+    { label: "transcript hash", value: String(t.tool_transcript?.hash ?? "not stated") +
+      (t.tool_transcript?.hash === `sha256:${g.audit_chain?.tip}` ? " (the audit chain's tip)" : "") },
+    { label: "repeated calls", value: g.call_log_summary
+        ? `${String(g.call_log_summary.suspicious_sequences_detected)} flagged (the same tool called more than 3 times in a row)`
+        : "not stated" },
+  ] });
+  const crossings = Array.isArray(graph.cross_boundary_events) ? graph.cross_boundary_events : [];
+  sections.push({ title: "Data", lines: [
+    { label: "data class", value: `${String(t.data_class)} (the most sensitive data the session touched)` },
+    { label: "domains", value: list(graph.compliance_domains_touched) },
+    { label: "crossings", value: crossings.length
+        ? crossings.map((c: any) => `${String(c.tool_name)} (call ${String(c.sequence_number)}): ${String(c.from_domain)} → ${String(c.to_domain)}`).join("; ")
+        : "none (a crossing is a call into another domain right after a pii, phi, pci or restricted one)" },
+  ] });
+  const r = t.runtime ?? {};
+  const ev = g.attestation_evidence;
+  sections.push({ title: "Protection", lines: [
+    { label: "platform", value: `${String(r.platform)}, firmware ${String(r.firmware_version)}` },
+    { label: "measurement", value: String(r.measurement) },
+    { label: "attestation", value: `made ${String(g.attestation_generated_at)}, valid ${String(g.attestation_validity_seconds)} s; ` +
+      (g.attestation_stale ? "STALE when the claim was signed" : "not stale when the claim was signed") },
+    { label: "evidence", value: ev ? `carried: ${Object.keys(ev).join(", ")} (not checked here)` : "none carried" },
+    { label: "build", value: t.build_provenance ? JSON.stringify(t.build_provenance) : "not claimed" },
+    { label: "policy", value: `version ${String(t.policy?.version)}, ${String(t.policy?.enforcement_mode)}` },
+    { label: "policy signing", value: g.policy_signing
+        ? `key ${String(g.policy_signing.key_id ?? "none")}; revoked: ${list(g.policy_signing.revoked_key_ids)}`
+        : "no policy signing key pinned" },
+    { label: "kill switch", value: g.kill_switch
+        ? `${g.kill_switch.enabled ? "armed" : "off"}: trips at a deny rate of ${String(g.kill_switch.deny_rate_threshold)} ` +
+          `over ${String(g.kill_switch.window_seconds)} s, after ${String(g.kill_switch.min_calls)} calls; ` +
+          (g.kill_switch.trigger ? `TRIPPED (${g.kill_switch.trigger === "operator" ? "by an operator" : "deny rate crossed"})` : "did not trip")
+        : `not enabled on this gateway${g.kill_switch_triggered ? "; yet the claim says it tripped" : ""}` },
+  ] });
+  const exceptions = Array.isArray(g.catalog_exceptions) ? g.catalog_exceptions : [];
+  sections.push({ title: "Catalog", lines: [
+    { label: "drift", value: g.catalog?.drift_detected ? "DETECTED: a tool's definition changed from the approved one" : "none detected" },
+    { label: "exceptions", value: exceptions.length
+        ? exceptions.map((e: any) => `${String(e.tool_name)}: ${String(e.reason)}, by ${String(e.authorized_by)} at ${String(e.added_at)}`).join("; ")
+        : "none" },
+  ] });
+  const a = g.agent_identity;
+  sections.push({ title: "Agent identity", lines: a ? [
+    { label: "manifest", value: `${String(a.manifest_id)}, agent ${String(a.agent_id)}` },
+    { label: "subject", value: `${String(a.authenticated_subject)} (from ${String(a.subject_source)}: ${
+        SUBJECT_SOURCES[String(a.subject_source)] ?? "a source this page does not know"})` },
+    { label: "issuer", value: `${String(a.issuer)}, key ${String(a.issuer_key_id)}` },
+    { label: "intent", value: a.intent_hash ? String(a.intent_hash) : "none declared" },
+    { label: "agent key", value: a.agent_key_thumbprint ? String(a.agent_key_thumbprint) : "not stated" },
+    { label: "enforcement", value: a.enforcement_mode ? String(a.enforcement_mode) : "not stated" },
+  ] : [{ label: "manifest", value: "none bound" }] });
+  return sections;
+}

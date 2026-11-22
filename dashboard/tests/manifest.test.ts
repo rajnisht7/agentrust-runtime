@@ -133,3 +133,15 @@ group("what the page may show", () => {
     expect(view.checks.find((c) => c.label === "TRACE claim")?.ok).toBe(false);
   });
 });
+
+group("the claim's agent identity", () => {
+  it("states the manifest cMCP bound, as the claim has it", async () => {
+    const { claimFacts } = await import("../src/audit");
+    const lines = claimFacts(F["0.2"].claim).find((s) => s.title === "Agent identity")!.lines;
+    const a = F["0.2"].claim.gateway.agent_identity;
+    expect(lines.find((l) => l.label === "manifest")!.value).toBe(`${a.manifest_id}, agent ${a.agent_id}`);
+    expect(a.subject_source).toBe("manifest-dev");
+    expect(lines.find((l) => l.label === "subject")!.value).toBe(
+      `${a.authenticated_subject} (from manifest-dev: dev mode copied it from the manifest; the agent was not authenticated)`);
+  });
+});

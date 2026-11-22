@@ -11,7 +11,7 @@
 
 import type { Block } from "./model";
 
-export type Source = "signed" | "kept" | "derived";
+export type Source = "signed" | "kept" | "derived" | "claim";
 
 export interface Line {
   label: string;

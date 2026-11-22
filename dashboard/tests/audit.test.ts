@@ -1,6 +1,6 @@
 import { blockDigest } from "@agentrust-io/trust-record-verify";
 import { describe as group, expect, it } from "vitest";
-import { canonicalBody, claimChecks, claimSignature, pairEntries, readChain } from "../src/audit";
+import { canonicalBody, claimChecks, claimFacts, claimSignature, pairEntries, readChain } from "../src/audit";
 import type { Block } from "../src/model";
 import auditRun from "./fixtures/audit-run.json";
 
@@ -101,5 +101,56 @@ group("pairing entries with blocks", () => {
     other.find((b) => b.kind === "tool_call" && b.body.tool === "weather.get")!.body.rule = "another-policy";
     const otherDigests = await Promise.all(other.map((b) => blockDigest(b)));
     expect(pairEntries(await readChain(RUN.entries), otherDigests, other).size).toBe(1);
+  });
+});
+
+group("what the claim states", () => {
+  const facts = (claim: any) => Object.fromEntries(claimFacts(claim).flatMap((s) => s.lines.map((l) => [`${s.title}/${l.label}`, l.value])));
+
+  it("reads a real claim as cMCP wrote it", () => {
+    const f = facts(RUN.claim);
+    expect(f["Calls/counts"]).toBe("2 total: 1 allowed, 1 denied, 0 faulted");
+    expect(f["Calls/tools"]).toBe(RUN.claim.gateway.call_summary.tools_invoked.join(", "));
+    expect(f["Calls/call 1"]).toMatch(/^weather\.get: allow, data class /);
+    expect(f["Calls/call 2"]).toMatch(/^admin\.delete: deny, data class /);
+    expect(f["Calls/transcript hash"]).toMatch(/\(the audit chain's tip\)$/);
+    expect(f["Calls/repeated calls"]).toMatch(/^0 flagged/);
+    expect(f["Data/data class"]).toBe("public (the most sensitive data the session touched)");
+    expect(f["Data/crossings"]).toMatch(/^none/);
+    expect(f["Protection/platform"]).toBe("software-only, firmware software-only-dev-mode");
+    expect(f["Protection/attestation"]).toMatch(/not stale/);
+    expect(f["Protection/evidence"]).toBe("none carried");
+    expect(f["Protection/kill switch"]).toBe("not enabled on this gateway");
+    expect(f["The claim/claim number"]).toBe("1 from this cMCP start; no claim before it");
+    expect(f["The claim/appraisal"]).toBe("none: no verifier appraised this gateway's evidence");
+    expect(f["The claim/left out"]).toBe("model, build_provenance: not observed by this gateway, so not claimed");
+    expect(f["Catalog/drift"]).toBe("none detected");
+    expect(f["Agent identity/manifest"]).toBe("none bound");
+    expect(f["The claim/signed at"]).toBe(new Date(RUN.claim.trace.iat * 1000).toISOString());
+  });
+
+  it("states a tripped kill switch, drift, exceptions, crossings and a stale attestation", () => {
+    const c = structuredClone(RUN.claim);
+    c.gateway.kill_switch = { enabled: true, window_seconds: 60, deny_rate_threshold: 0.5, min_calls: 4, trigger: "deny_rate" };
+    c.gateway.kill_switch_triggered = true;
+    c.gateway.catalog.drift_detected = true;
+    c.gateway.catalog_exceptions = [{ tool_name: "x.y", reason: "trial", authorized_by: "ops", added_at: "2026-11-01" }];
+    c.gateway.call_summary.call_graph_summary.cross_boundary_events =
+      [{ from_domain: "pii", to_domain: "internal", call_id: "c", tool_name: "mail.send", sequence_number: 3 }];
+    c.gateway.attestation_stale = true;
+    c.gateway.prev_claim_hash = "sha256:" + "9".repeat(64);
+    c.gateway.transcript_entries = [];
+    c.trace.tool_transcript.hash = "sha256:" + "1".repeat(64);
+    const f = facts(c);
+    expect(f["Protection/kill switch"]).toBe("armed: trips at a deny rate of 0.5 over 60 s, after 4 calls; TRIPPED (deny rate crossed)");
+    expect(f["Catalog/drift"]).toMatch(/^DETECTED/);
+    expect(f["Catalog/exceptions"]).toBe("x.y: trial, by ops at 2026-11-01");
+    expect(f["Data/crossings"]).toBe("mail.send (call 3): pii → internal");
+    expect(f["Protection/attestation"]).toMatch(/STALE/);
+    expect(f["The claim/claim number"]).toMatch(/links to the claim before it, sha256:9{64}$/);
+    expect(f["Calls/transcript hash"]).toBe("sha256:" + "1".repeat(64));
+    expect(f["Calls/call 1"]).toBeUndefined();
+    delete c.gateway.kill_switch;
+    expect(facts(c)["Protection/kill switch"]).toBe("not enabled on this gateway; yet the claim says it tripped");
   });
 });

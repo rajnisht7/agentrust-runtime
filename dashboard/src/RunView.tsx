@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { contractSections } from "./contract";
 import { Graph } from "./Graph";
-import { claimChecks, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
+import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
@@ -261,6 +261,7 @@ const SOURCE_TAG: Record<string, [string, string]> = {
   signed: ["signed", "Read from the signed block"],
   kept: ["matches record", "Kept content whose commitment this page recomputed and found equal to the signed one"],
   derived: ["derived", "Computed from signed facts by the rule the text states"],
+  claim: ["in signed claim", "Read from cMCP's TRACE claim, whose signature this page checked"],
 };
 
 function LineRow({ line }: { line: Line }) {
@@ -438,6 +439,16 @@ function AuditPanel({ view, served, finished, onSelect }: {
         <h4 className="mb-1 font-semibold">cMCP's own record</h4>
         {lines.map((l, i) => <LineRow key={i} line={l} />)}
       </section>
+      {view.claim && claimFacts(view.claim).map((section) => (
+        <section key={section.title} className="mb-3" data-testid={`claim-${section.title}`}>
+          <h4 className="mb-1 font-semibold">
+            {section.title}{view.signature === "valid" ? "" : " (the claim's signature did not verify: not established)"}
+          </h4>
+          {section.lines.map((l, i) => (
+            <LineRow key={i} line={{ ...l, source: view.signature === "valid" ? "claim" : null }} />
+          ))}
+        </section>
+      ))}
       {view.sessions.map((s) => (
         <section key={s.id} className="mb-3 rounded border border-neutral-200 p-2 dark:border-neutral-800">
           <h4 className="font-semibold">Session {s.id.slice(0, 8)}…{s === claimed ? " (closed, claimed)" : s.closed ? " (closed)"

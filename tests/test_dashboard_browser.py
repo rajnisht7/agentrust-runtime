@@ -667,3 +667,41 @@ def test_a_changed_manifest_copy_is_not_shown(page: Any, setup: dict[str, Any]) 
         assert "weather/prd" not in panel.inner_text()
     finally:
         stop()
+
+
+def test_the_audit_tab_shows_what_the_claim_states(page: Any, denied: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        calls = page.get_by_test_id("claim-Calls")
+        sync_api.expect(calls).to_contain_text("2 total: 1 allowed, 1 denied, 0 faulted")
+        assert "in signed claim" in calls.inner_text()
+        protection = page.get_by_test_id("claim-Protection").inner_text()
+        assert "not enabled on this gateway" in protection and "not stale" in protection
+        assert "none detected" in page.get_by_test_id("claim-Catalog").inner_text()
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_changed_claim_establishes_nothing(page: Any, denied: pathlib.Path,
+                                             tmp_path: pathlib.Path) -> None:
+    copy = tmp_path / "changed" / denied.name
+    shutil.copytree(denied, copy)
+    claim = json.loads((copy / "cmcp-trace-claim.json").read_text())
+    claim["gateway"]["call_summary"]["tool_calls_denied"] = 0
+    (copy / "cmcp-trace-claim.json").write_text(json.dumps(claim))
+    url, stop = serve(create_app(copy.parent))
+    try:
+        _open_run(page, url, copy.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        panel = page.get_by_test_id("audit")
+        sync_api.expect(panel).to_contain_text("its signature does not verify")
+        calls = page.get_by_test_id("claim-Calls").inner_text()
+        assert "did not verify: not established" in calls
+        assert "in signed claim" not in panel.inner_text()
+    finally:
+        stop()
