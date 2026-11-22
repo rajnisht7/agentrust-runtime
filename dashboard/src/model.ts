@@ -317,21 +317,86 @@ export function layout(
     rank.set(d, Math.max(0, Math.min(...children) - 1));
   }
   const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(laneCompare);
-  // Blocks the links leave unordered (the same rank) follow the edges' clocks,
-  // then lane, seq and input order, so the list reads as the run went; the
-  // ranks themselves never use a clock.
+  // The list order: a topological order of the drawn links, so no step comes
+  // before a block it is linked to; among the steps free to come next, the
+  // earliest on its edge's clock goes first (then lane, seq, input order). The
+  // ranks (the graph's columns) never use a clock.
   const given = new Map([...all.keys()].map((d, i) => [d, i]));
-  const at = (b: Block) => (typeof b.t?.observed_at === "number" ? b.t.observed_at : 0);
-  const nodes = order
-    .filter((d) => visible(d))
-    .map((d) => {
-      const block = all.get(d) as Block;
-      const node = { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
-      const m = missing.get(d);
-      return m ? { ...node, missing: m.kind } : node;
-    })
-    .sort((a, b) => a.rank - b.rank || at(a.block) - at(b.block) || a.lane - b.lane || a.block.seq - b.block.seq
-                    || (given.get(a.digest) as number) - (given.get(b.digest) as number));
+  const placed2 = order.filter((d) => visible(d)).map((d) => {
+    const block = all.get(d) as Block;
+    const node = { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
+    const m = missing.get(d);
+    return m ? { ...node, missing: m.kind } : node;
+  });
+  const into = new Map<string, number>(placed2.map((n) => [n.digest, 0]));
+  const next = new Map<string, string[]>();
+  for (const l of links) {
+    if (!into.has(l.from) || !into.has(l.to)) continue;
+    into.set(l.to, (into.get(l.to) as number) + 1);
+    const list = next.get(l.from);
+    if (list) list.push(l.to);
+    else next.set(l.from, [l.to]);
+  }
+  const node = new Map(placed2.map((n) => [n.digest, n]));
+  // A placeholder has no clock of its own: it sorts just before what names it.
+  const at = (d: string): number => {
+    const b = (node.get(d) as { block: Block }).block;
+    if (b.kind !== "missing") return typeof b.t?.observed_at === "number" ? b.t.observed_at : 0;
+    const after = (next.get(d) ?? []).map((c) => (node.get(c) as { block: Block }).block.t?.observed_at ?? 0);
+    return (after.length ? Math.min(...after) : 0) - 0.5;
+  };
+  const key = (d: string) => {
+    const n = node.get(d) as { lane: number; block: Block };
+    return [at(d), n.lane, n.block.seq, given.get(d) as number];
+  };
+  const before = (a: string, b: string) => {
+    const x = key(a);
+    const y = key(b);
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return (x[i] as number) < (y[i] as number);
+    return false;
+  };
+  const heap: string[] = [];
+  const push = (d: string) => {
+    heap.push(d);
+    for (let i = heap.length - 1; i > 0;) {
+      const p = (i - 1) >> 1;
+      if (!before(heap[i] as string, heap[p] as string)) break;
+      [heap[i], heap[p]] = [heap[p] as string, heap[i] as string];
+      i = p;
+    }
+  };
+  const pop = (): string => {
+    const top = heap[0] as string;
+    const last = heap.pop() as string;
+    if (heap.length) {
+      heap[0] = last;
+      for (let i = 0; ;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < heap.length && before(heap[l] as string, heap[m] as string)) m = l;
+        if (r < heap.length && before(heap[r] as string, heap[m] as string)) m = r;
+        if (m === i) break;
+        [heap[i], heap[m]] = [heap[m] as string, heap[i] as string];
+        i = m;
+      }
+    }
+    return top;
+  };
+  for (const [d, n] of into) if (n === 0) push(d);
+  const listed: string[] = [];
+  while (heap.length) {
+    const d = pop();
+    listed.push(d);
+    for (const c of next.get(d) ?? []) {
+      const left = (into.get(c) as number) - 1;
+      into.set(c, left);
+      if (left === 0) push(c);
+    }
+  }
+  const done = new Set(listed);
+  for (const n of placed2) if (!done.has(n.digest)) listed.push(n.digest); // only a malformed run
+  const nodes = listed.map((d) => node.get(d) as (typeof placed2)[number]);
   return { lanes, nodes, links };
 }
 
@@ -367,12 +432,16 @@ export function quietGaps(report: RunReport | null, digests: string[], blocks: B
   return gaps.filter((g) => g.severity === "hard" || !hard.has(`${g.from}>${g.to}`));
 }
 
-/** A tool name as the model and as cMCP spell it, compared: an MCP client
- * prefix ("mcp__<server>__") dropped and dots read as underscores, so Claude
- * Code's "mcp__cmcp__weather_current" is cMCP's "weather.current". */
+/** A tool name as the model and as cMCP spell it, compared. MCP clients prefix
+ * a tool with their own name for its server, which the record does not hold
+ * ("mcp__cmcp__weather_current" in Claude Code, "cmcp_weather_current" in
+ * OpenCode), so with dots read as underscores the requested name must equal
+ * cMCP's name or end in "_" followed by it. */
 export function sameTool(requested: string, called: string): boolean {
-  const plain = (name: string) => name.replace(/^mcp__.+?__/, "").replaceAll(".", "_");
-  return plain(requested) === plain(called);
+  const plain = (name: string) => name.replaceAll(".", "_");
+  const asked = plain(requested);
+  const tool = plain(called);
+  return asked === tool || asked.endsWith(`_${tool}`);
 }
 
 /**

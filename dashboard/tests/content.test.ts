@@ -139,6 +139,19 @@ group("a tool call no model asked for", () => {
   });
 });
 
+group("never claiming a model call did not ask", () => {
+  it("names a model call that asked for the same arguments under another name", async () => {
+    const { ctx, at } = await context(ANTHROPIC, false);
+    const [digest, call] = at("tool_call");
+    // Rename what the model asked for, keeping its arguments' commitment.
+    const renamed = new Map([...ctx.byDigest].map(([d, b]) => [d, b.kind === "model_call" && Array.isArray(b.body.requested_tools)
+      ? { ...b, body: { ...b.body, requested_tools: (b.body.requested_tools as any[]).map((r) => ({ ...r, tool: "lookup" })) } }
+      : b] as [string, Block]));
+    const all = lines(digest, call, { ...ctx, byDigest: renamed, askedBy: new Map() });
+    expect(line(all, "asked for by")?.value).toMatch(/asked for "lookup" with these exact arguments; its tool name does not correspond/);
+  });
+});
+
 group("what each block did, OpenAI", () => {
   it("reads Chat Completions requests and replies, and links the tool call", async () => {
     const { ctx, at } = await context(OPENAI);
@@ -159,8 +172,10 @@ group("pieces", () => {
     expect(sameTool("weather_get", "weather.get")).toBe(true);
     expect(sameTool("weather.get", "weather.get")).toBe(true);
     expect(sameTool("mcp__other__weather_get", "weather.current")).toBe(false);
+    expect(sameTool("cmcp_weather_current", "weather.current")).toBe(true); // OpenCode's spelling
     expect(sameTool("get_weather", "weather.get")).toBe(false);
-    expect(sameTool("evil__weather_get", "weather.get")).toBe(false); // only the MCP prefix is dropped
+    expect(sameTool("xweather_get", "weather.get")).toBe(false); // a prefix needs its separator
+    expect(sameTool("weather_get_v2", "weather.get")).toBe(false);
   });
 
   it("pairs repeated identical requests with calls in chain order, one each", () => {

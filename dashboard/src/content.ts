@@ -333,7 +333,20 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         derived("asked for by", `the model call at ${clock(asker?.t?.observed_at)}: its requested arguments ` +
                 "have the same commitment, so they are identical");
       } else if (ctx.modelEdge) {
-        derived("asked for by", "no recorded model call asked for these exact arguments");
+        // Never claim more than the record shows: a model call with the same
+        // arguments under a name that does not correspond is named, not denied.
+        const same = [...ctx.byDigest.values()].flatMap((b) =>
+          b.kind === "model_call" && Array.isArray(b.body?.requested_tools)
+            ? (b.body.requested_tools as { tool?: unknown; args?: unknown }[])
+                .filter((r) => r.args === body.args).map((r) => [b, String(r.tool)] as const)
+            : []);
+        if (same.length) {
+          const [asker, name] = same[0] as readonly [Block, string];
+          derived("asked for by", `the model call at ${clock(asker.t?.observed_at)} asked for "${name}" ` +
+                  "with these exact arguments; its tool name does not correspond to this one, so they are not linked");
+        } else {
+          derived("asked for by", "no recorded model call asked for these exact arguments");
+        }
       }
       break;
     }

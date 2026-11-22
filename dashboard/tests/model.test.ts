@@ -120,8 +120,9 @@ group("incidents", () => {
     // The report lists the tool signals first; the model call came before them.
     const v = await verify(run({}, denyBundle));
     const lines = v.incidents.map((i) => describe(v.blocks[v.digests.indexOf(i.block!)]!));
-    expect(lines).toEqual(["model fake-tool, asks for get_weather", "weather.get: allow", "model fake-text",
-                           "admin.delete: deny"]);
+    // As the edges' clocks put them (no signed link orders the two edges here).
+    expect(lines).toEqual(["model fake-tool, asks for get_weather", "weather.get: allow", "admin.delete: deny",
+                           "model fake-text"]);
     expect((v.report!.signals as any[])[0].signal).toBe("first_touch.tool");
   });
 
@@ -216,6 +217,24 @@ group("layout", () => {
     const given = [mk("a", "wrapper", 0), mk("b", "model-gateway", 50), mk("c", "cmcp", 20)];
     const { nodes } = layout(given.map(([d]) => d), given.map(([, b]) => b));
     expect(nodes.map((n) => [n.digest, n.rank])).toEqual([["a", 0], ["c", 1], ["b", 1]]);
+  });
+
+  it("never lists a step before a block it is linked to, whatever the clocks say", () => {
+    // c links to b, but c's clock is earliest of all: it still comes after b.
+    const mk = (d: string, edge: string, seq: number, prev: string | null, at: number) =>
+      [d, { edge, seq, kind: "x", prev, parents: [], t: { observed_at: at }, body: {} } as Block] as const;
+    const given = [mk("a", "wrapper", 0, null, 10), mk("b", "cmcp", 0, "a", 50), mk("c", "cmcp", 1, "b", 5),
+                   mk("d", "model-gateway", 0, "a", 30)];
+    const { nodes } = layout(given.map(([d]) => d), given.map(([, b]) => b));
+    expect(nodes.map((n) => n.digest)).toEqual(["a", "d", "b", "c"]);
+  });
+
+  it("lists a missing parent just before the block that names it", async () => {
+    const last = Math.max(...bundle.blocks.filter((b: any) => b.edge === "model-gateway").map((b: any) => b.seq));
+    const a = view(await verify(run({ report: null,
+      blocks: bundle.blocks.filter((b: any) => !(b.edge === "model-gateway" && b.seq === last)) })));
+    const i = a.nodes.findIndex((n) => n.missing === "parent");
+    expect(a.nodes[i + 1]?.block.kind).toBe("run_end");
   });
 
   it("gives each edge its own lane, wrapper first", async () => {

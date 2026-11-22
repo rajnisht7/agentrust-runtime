@@ -13,6 +13,14 @@ import { useEffect, useMemo, useRef } from "react";
 import { describe, type Analysis } from "./model";
 
 const GAP_ROOM = 270;
+
+/** The highest rank (the list is in step order, not rank order). A loop, not
+ * Math.max(...), which overflows the call stack on very long runs. */
+function lastRank(nodes: readonly { rank: number }[]): number {
+  let most = 0;
+  for (const n of nodes) if (n.rank > most) most = n.rank;
+  return most;
+}
 const GAP_COLOUR = { failure: "#b91c1c", hard: "#dc2626", info: "#d97706" } as const;
 
 /** A block the run refers to but does not hold. */
@@ -111,7 +119,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       // Windows move in whole chunks, so choosing a nearby step does not redraw.
       const low = Math.max(0, (Math.floor(centre / WINDOW) - 1) * WINDOW);
       within = analysis.nodes.filter((n) => n.rank >= low && n.rank < low + 3 * WINDOW);
-      shown = [low, low + 3 * WINDOW - 1, analysis.nodes.at(-1)?.rank ?? 0]; // nodes come sorted by rank
+      shown = [low, low + 3 * WINDOW - 1, lastRank(analysis.nodes)];
     }
     const inWindow = new Set(within.map((n) => n.digest));
     const offset = shown?.[0] ?? 0; // positions start at the window's first step
@@ -131,7 +139,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     const end = analysis.open
       ? [{
           id: "open-end",
-          position: { x: xOf((within.at(-1)?.rank ?? 0) + 1), y: 0 },
+          position: { x: xOf(lastRank(within) + 1), y: 0 },
           data: { label: "no run_end" },
           draggable: false,
           style: { border: "2px dashed #b91c1c", color: "#b91c1c", fontSize: 11, width: 150 },
