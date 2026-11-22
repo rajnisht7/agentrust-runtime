@@ -1,0 +1,108 @@
+{
+ "weather": {
+  "catalog": [
+   {
+    "tool_name": "weather.current",
+    "server": {
+     "display_name": "Weather",
+     "transport": "http-sse",
+     "url": "http://127.0.0.1:51217/mcp",
+     "tls_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    "approved_definition": {
+     "description": "Current weather for a place: temperature, feels-like, conditions, humidity, wind and precipitation, with the place's local time.",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "location": {
+        "type": "string",
+        "description": "A city or place name"
+       }
+      },
+      "required": [
+       "location"
+      ],
+      "additionalProperties": false
+     },
+     "output_schema": null
+    },
+    "definition_hash": "sha256:abc0f4a61d01528c792b68093dba1b2312ab206e80726a92de8d965fe2736d91",
+    "compliance_domain": "internal",
+    "sensitivity_level": "public",
+    "requires_baa": false,
+    "added_at": "2026-11-22T10:21:05Z",
+    "approved_by": "free-agents-demo"
+   }
+  ],
+  "hash": "sha256:49a3b7c5b7c446c255243d36947ede074321c444386f91769e1fa371deea6804"
+ },
+ "unicode_and_order": {
+  "catalog": [
+   {
+    "tool_name": "weather.current",
+    "server": {
+     "display_name": "Weather",
+     "transport": "http-sse",
+     "url": "http://127.0.0.1:51217/mcp",
+     "tls_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    "approved_definition": {
+     "description": "Météo à Paris — \"quoted\" \\ tab\there\nnew line \u0001 ctrl ☀ and 🌦",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "location": {
+        "type": "string",
+        "description": "A city or place name"
+       }
+      },
+      "required": [
+       "location"
+      ],
+      "additionalProperties": false
+     },
+     "output_schema": null
+    },
+    "definition_hash": "sha256:abc0f4a61d01528c792b68093dba1b2312ab206e80726a92de8d965fe2736d91",
+    "compliance_domain": "internal",
+    "sensitivity_level": "public",
+    "requires_baa": false,
+    "added_at": "2026-11-22T10:21:05Z",
+    "approved_by": "free-agents-demo"
+   },
+   {
+    "tool_name": "a.first",
+    "server": {
+     "display_name": "Weather",
+     "transport": "http-sse",
+     "url": "http://127.0.0.1:51217/mcp",
+     "tls_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    "approved_definition": {
+     "description": "Current weather for a place: temperature, feels-like, conditions, humidity, wind and precipitation, with the place's local time.",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "location": {
+        "type": "string",
+        "description": "A city or place name"
+       }
+      },
+      "required": [
+       "location"
+      ],
+      "additionalProperties": false
+     },
+     "output_schema": null
+    },
+    "definition_hash": "sha256:abc0f4a61d01528c792b68093dba1b2312ab206e80726a92de8d965fe2736d91",
+    "compliance_domain": "internal",
+    "sensitivity_level": "public",
+    "requires_baa": true,
+    "added_at": "2026-11-22T10:21:05Z",
+    "approved_by": "free-agents-demo"
+   }
+  ],
+  "hash": "sha256:e649aa03394415634b9b122f96498b73ab8af77d1eaa66493b1cc84014693d37"
+ }
+}

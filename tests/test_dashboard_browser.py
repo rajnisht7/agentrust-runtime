@@ -528,3 +528,44 @@ def test_an_edited_policy_copy_is_never_shown(page: Any, denied: pathlib.Path) -
         assert "decided by\nweather-permitted" in panel.inner_text()  # the signed name still shows
     finally:
         stop()
+
+
+# ── Catalog tab ──────────────────────────────────────────────────────────────
+
+
+def test_the_catalog_tab_shows_the_approved_tools(page: Any, denied: pathlib.Path) -> None:
+    catalog = json.loads((denied / "catalog.json").read_text())
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-catalog").click()
+        panel = page.get_by_test_id("catalog")
+        sync_api.expect(panel).to_contain_text("matches the catalog cMCP signed it loaded")
+        text = panel.inner_text()
+        for entry in catalog:
+            assert entry["tool_name"] in text and entry["definition_hash"] in text
+            assert entry["approved_by"] in text
+        weather = next(e for e in catalog if e["tool_name"] == "weather.get")
+        assert weather["approved_definition"]["description"] in text
+        assert "1 allow" in text  # weather.get, called once
+        assert "plain HTTP: no TLS, so nothing is pinned" in text and "undefined" not in text
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_an_edited_catalog_copy_is_never_shown(page: Any, denied: pathlib.Path) -> None:
+    catalog = json.loads((denied / "catalog.json").read_text())
+    catalog[0]["approved_by"] = "someone-else"
+    (denied / "catalog.json").write_text(json.dumps(catalog))
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-catalog").click()
+        panel = page.get_by_test_id("catalog")
+        sync_api.expect(panel).to_contain_text("matches no catalog cMCP stated, so it is not shown")
+        assert "someone-else" not in panel.inner_text()
+    finally:
+        stop()

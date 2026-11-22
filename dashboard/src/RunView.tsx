@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { contractSections } from "./contract";
 import { Graph } from "./Graph";
+import { catalogView, type CatalogView } from "./catalog";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -24,7 +25,7 @@ import {
   type Verified,
 } from "./model";
 
-type Tab = "steps" | "incidents" | "contract" | "policies";
+type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog";
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -41,6 +42,7 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
   // hash cMCP signed, before any policy text is shown.
   const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown } | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
+  const [catalog, setCatalog] = useState<CatalogView | null>(null);
   useEffect(() => {
     if (!served) return;
     let current = true;
@@ -56,6 +58,7 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
     if (!verified) return;
     let current = true;
     void policyView(inputs?.policies ?? {}, verified.blocks).then((v) => current && setPolicies(v));
+    void catalogView(inputs?.catalog ?? null, verified.blocks).then((v) => current && setCatalog(v));
     return () => {
       current = false;
     };
@@ -158,7 +161,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
             <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
-            {tab === "contract" || tab === "policies" ? null : tab === "steps" ? (
+            <TabButton id="catalog" tab={tab} setTab={setTab}>Catalog</TabButton>
+            {tab === "contract" || tab === "policies" || tab === "catalog" ? null : tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
                 <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                 heartbeats
@@ -170,6 +174,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
               <ContractPanel run={run} verified={analysis} />
+            ) : tab === "catalog" ? (
+              <CatalogPanel view={catalog} verified={analysis} served={served} />
             ) : tab === "policies" ? (
               <PoliciesPanel view={policies} verified={analysis} served={served} onSelect={setSelected} />
             ) : tab === "steps" ? (
@@ -298,6 +304,70 @@ function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
        data-testid="details-note">
       {text} Hover over a block to see what it did.
     </p>
+  );
+}
+
+function CatalogPanel({ view, verified, served }: { view: CatalogView | null; verified: Analysis; served: boolean }) {
+  if (!view) return <p className="p-3 text-xs text-neutral-500">Checking the catalog…</p>;
+  const calls = verified.blocks.filter((b) => b.edge === "cmcp" && b.kind === "tool_call");
+  const usage = (tool: string) => {
+    const mine = calls.filter((b) => b.body.tool === tool);
+    if (!mine.length) return "not called";
+    const by = new Map<string, number>();
+    for (const b of mine) by.set(String(b.body.decision), (by.get(String(b.body.decision)) ?? 0) + 1);
+    return [...by].map(([d, n]) => `${n} ${d}`).join(", ");
+  };
+  const listed = new Set(view.entries.map((e) => e.tool_name));
+  const outside = [...new Set(calls.map((b) => String(b.body.tool)))].filter((t) => !listed.has(t));
+  const keptLine: Line = !served
+    ? { label: "copy kept", value: "not available: opened from a file", source: null }
+    : view.kept === null
+    ? { label: "copy kept", value: "none for this run", source: null }
+    : view.matches
+    ? { label: "copy kept", value: `${view.kept}: matches the catalog cMCP signed it loaded`, source: "derived" }
+    : { label: "copy kept", value: `${view.kept}: matches no catalog cMCP stated, so it is not shown`, source: "derived" };
+  return (
+    <div className="h-full overflow-y-auto p-3 text-xs" data-testid="catalog">
+      <section className="mb-3">
+        <h4 className="mb-1 font-semibold">Tool catalog</h4>
+        <LineRow line={view.stated.length
+          ? { label: "cMCP loaded", value: view.stated.join(", then "), source: "signed" }
+          : { label: "cMCP loaded", value: "not stated in this run's record", source: null }} />
+        <LineRow line={keptLine} />
+      </section>
+      {view.entries.map((e) => {
+        const server = (e.server ?? {}) as Record<string, any>;
+        const plainHttp = typeof server.url === "string" && server.url.startsWith("http://");
+        const pin = server.transport === "stdio"
+          ? `binary ${String(server.binary_digest ?? "not pinned")}`
+          : plainHttp
+          ? "plain HTTP: no TLS, so nothing is pinned (the fingerprint field holds a placeholder)"
+          : `${String(server.tls_fingerprint)}` +
+            (server.rotation_mode ? ` (${String(server.rotation_mode)})` : "") +
+            (Array.isArray(server.next_tls_fingerprints) && server.next_tls_fingerprints.length
+              ? `; backup pins: ${server.next_tls_fingerprints.join(", ")}` : "");
+        const rows: [string, string][] = [
+          ["description", String(e.approved_definition?.description ?? "")],
+          ["server", `${String(server.display_name)}: ${String(server.url ?? server.command ?? "")} (${String(server.transport)})`],
+          ["identity", pin],
+          ["data", `${String(e.compliance_domain)}, sensitivity ${String(e.sensitivity_level)}${e.requires_baa ? ", requires a BAA" : ""}`],
+          ["definition", String(e.definition_hash)],
+          ["approved", `by ${String(e.approved_by)} at ${String(e.added_at)}`],
+        ];
+        return (
+          <div key={e.tool_name} className="mb-2 rounded border border-neutral-200 p-2 dark:border-neutral-800">
+            <div className="font-semibold">{e.tool_name}</div>
+            {rows.map(([label, value]) => (
+              <LineRow key={label} line={{ label, value, source: "kept" }} />
+            ))}
+            <LineRow line={{ label: "in this run", value: usage(e.tool_name), source: "signed" }} />
+          </div>
+        );
+      })}
+      {view.matches && outside.length > 0 && (
+        <LineRow line={{ label: "called, not listed", value: outside.join(", "), source: "signed" }} />
+      )}
+    </div>
   );
 }
 
