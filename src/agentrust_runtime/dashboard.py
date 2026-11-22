@@ -27,6 +27,7 @@ import json
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 from collections.abc import AsyncIterator
 from typing import Any
@@ -196,6 +197,25 @@ class Runs:
             pass
         return {"policies": policies, "catalog": _json(directory / "catalog.json")}
 
+    def audit(self, name: str) -> dict[str, Any] | None:
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        entries: list[str] = []
+        db = directory / "cmcp-audit.db"
+        try:
+            if stat.S_ISREG(db.lstat().st_mode):  # a regular file, never a symlink
+                conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                try:
+                    rows = conn.execute("SELECT payload FROM audit_entries ORDER BY rowid "
+                                        "LIMIT 200000").fetchall()
+                finally:
+                    conn.close()
+                entries = [row[0] for row in rows if isinstance(row[0], str)]
+        except (OSError, sqlite3.Error):  # missing or unreadable: shown as no chain
+            entries = []
+        return {"entries": entries, "claim": _json(directory / "cmcp-trace-claim.json")}
+
     def run(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
         return self.snapshot(directory)[0] if directory is not None else None
@@ -248,6 +268,14 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         found = await asyncio.to_thread(runs.inputs, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
+    async def run_audit(request: Request) -> Response:
+        """{"entries": [stored entry JSON, as text], "claim": <JSON> or null}:
+        cMCP's audit chain for the run, as written so far, and its signed TRACE
+        claim once the session closed. Entries are passed as the exact text
+        cMCP stored, since the page hashes those bytes."""
+        found = await asyncio.to_thread(runs.audit, request.path_params["name"])
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
     async def run_events(request: Request) -> Response:
         """"run" with everything so far, then "blocks" with each new batch, and
         "finished" with the bundle once the run has ended. A reconnect starts
@@ -298,6 +326,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/events", run_events),
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
+        Route("/api/runs/{name}/audit", run_audit),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

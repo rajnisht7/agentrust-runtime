@@ -569,3 +569,50 @@ def test_an_edited_catalog_copy_is_never_shown(page: Any, denied: pathlib.Path) 
         assert "someone-else" not in panel.inner_text()
     finally:
         stop()
+
+
+# ── cMCP audit tab ───────────────────────────────────────────────────────────
+
+
+def test_the_audit_tab_checks_cmcps_chain_and_claim(page: Any, denied: pathlib.Path) -> None:
+    assert (denied / "cmcp-trace-claim.json").is_file() and (denied / "cmcp-audit.db").is_file()
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        panel = page.get_by_test_id("audit")
+        sync_api.expect(panel).to_contain_text("signed by the key it names")
+        text = panel.inner_text()
+        for check in ("audit chain", "policy bundle", "tool catalog", "platform", "calls"):
+            assert f"{check}\nagrees:" in text, check
+        assert "DOES NOT AGREE" not in text
+        assert "(closed, claimed)" in text and "all 4 entries recompute and link" in text
+        assert "weather.get: allow" in text and "policy weather-permitted" in text
+        assert "admin.delete: deny" in text and "policy none" in text
+        assert panel.get_by_role("button", name="its block").count() == 2
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_crashed_cmcp_leaves_its_chain_and_says_there_is_no_claim(page: Any,
+                                                                   setup: dict[str, Any]) -> None:
+    """cMCP is killed mid-run (only this run's: its config path is unique)."""
+    directory = _go(setup, [["tool", "weather.get", WEATHER],
+                            ["shell", 'pkill -KILL -f "$AGENTRUST_RUN_DIR/cmcp-config.yaml"'],
+                            ["sleep", 1]], model=False).directory
+    assert not (directory / "cmcp-trace-claim.json").exists()
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        panel = page.get_by_test_id("audit")
+        sync_api.expect(panel).to_contain_text("cMCP did not close its session")
+        text = panel.inner_text()
+        assert "nothing signs it as complete" in text and "(not closed)" in text
+        assert "weather.get: allow" in text  # the entry written before the crash survived
+        assert "BROKEN" not in text
+    finally:
+        stop()

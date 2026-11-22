@@ -540,8 +540,10 @@ def test_no_content_keeps_only_commitments(setup: dict[str, Any]) -> None:
                  keep_content=False)
     assert not (result.directory / "content").exists()
     assert result.report["verification"]["classification"] == "verified"
-    assert "Paris" not in "".join(p.read_text() for p in result.directory.rglob("*")
-                                  if p.is_file() and p.name != "cmcp-config.yaml")
+    # Every file, binary ones too (cMCP's audit database): no argument in clear.
+    leaks = [p.name for p in result.directory.rglob("*")
+             if p.is_file() and p.name != "cmcp-config.yaml" and b"Paris" in p.read_bytes()]
+    assert leaks == []
 
 
 def test_the_cli_takes_no_content(setup: dict[str, Any]) -> None:

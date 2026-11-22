@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { contractSections } from "./contract";
 import { Graph } from "./Graph";
+import { claimChecks, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import VerifyWorker from "./verify.worker?worker&inline";
@@ -25,7 +26,7 @@ import {
   type Verified,
 } from "./model";
 
-type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog";
+type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit";
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -43,6 +44,27 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
   const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown } | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
+  const [audit, setAudit] = useState<AuditView | null>(null);
+  // cMCP's audit chain, refetched as the run grows (entries are on disk as
+  // they are recorded), and its claim once the session closed.
+  useEffect(() => {
+    if (!served || !verified) return;
+    let current = true;
+    void fetch(`api/runs/${encodeURIComponent(run.name)}/audit`)
+      .then((r) => (r.ok ? r.json() : { entries: [], claim: null }))
+      .then(async (a: { entries: string[]; claim: unknown }) => {
+        const sessions = await readChain(a.entries ?? []);
+        const claim = a.claim ?? null;
+        const signature = claim ? await claimSignature(claim) : null;
+        const checks = claim ? claimChecks(claim, sessions, verified.blocks) : [];
+        const pairs = pairEntries(sessions, verified.digests, verified.blocks);
+        if (current) setAudit({ sessions, claim, signature, checks, pairs });
+      })
+      .catch(() => current && setAudit(null));
+    return () => {
+      current = false;
+    };
+  }, [served, verified, run.name]);
   useEffect(() => {
     if (!served) return;
     let current = true;
@@ -162,7 +184,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
             <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
             <TabButton id="catalog" tab={tab} setTab={setTab}>Catalog</TabButton>
-            {tab === "contract" || tab === "policies" || tab === "catalog" ? null : tab === "steps" ? (
+            <TabButton id="audit" tab={tab} setTab={setTab}>cMCP audit</TabButton>
+            {tab === "contract" || tab === "policies" || tab === "catalog" || tab === "audit" ? null : tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
                 <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                 heartbeats
@@ -174,6 +197,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
               <ContractPanel run={run} verified={analysis} />
+            ) : tab === "audit" ? (
+              <AuditPanel view={audit} served={served} finished={run.finished} onSelect={setSelected} />
             ) : tab === "catalog" ? (
               <CatalogPanel view={catalog} verified={analysis} served={served} />
             ) : tab === "policies" ? (
@@ -304,6 +329,79 @@ function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
        data-testid="details-note">
       {text} Hover over a block to see what it did.
     </p>
+  );
+}
+
+interface AuditView {
+  sessions: Session[];
+  claim: any;
+  signature: "valid" | "invalid" | "unsupported" | null;
+  checks: Check[];
+  pairs: Map<string, string>;
+}
+
+function AuditPanel({ view, served, finished, onSelect }: {
+  view: AuditView | null; served: boolean; finished: boolean; onSelect: (d: string) => void;
+}) {
+  if (!served) {
+    return <p className="p-3 text-xs text-neutral-500" data-testid="audit">Not available: opened from a file. cMCP's audit chain is kept in the run directory.</p>;
+  }
+  if (!view) return <p className="p-3 text-xs text-neutral-500">Reading cMCP's audit chain…</p>;
+  const last = view.sessions.at(-1);
+  const claimed = view.claim ? view.sessions.find((s) => s.id === view.claim?.gateway?.session_id) : undefined;
+  const lines: Line[] = [];
+  if (!view.sessions.length) {
+    lines.push({ label: "audit chain", value: "none kept for this run", source: null });
+  }
+  if (view.claim) {
+    lines.push({ label: "TRACE claim", source: "derived",
+      value: view.signature === "valid" ? "signed by the key it names (cMCP's per-start key); checked here"
+           : view.signature === "invalid" ? "its signature does not verify: nothing in it is established"
+           : `cMCP version ${String(view.claim?.cmcp_version)}: its signature is not checked here` });
+    for (const c of view.checks) {
+      lines.push({ label: c.label, source: "derived", value: `${c.ok ? "agrees" : "DOES NOT AGREE"}: ${c.detail}` });
+    }
+  } else if (view.sessions.length) {
+    lines.push(finished
+      ? { label: "TRACE claim", source: null, value: `none: cMCP did not close its session. The chain is shown up to entry ${
+          (last?.entries.length ?? 0) - 1}; its hash links are checked here, but nothing signs it as complete.` }
+      : { label: "TRACE claim", source: null, value: "the run is live: cMCP signs its claim when the session closes, at the run's end" });
+  }
+  return (
+    <div className="h-full overflow-y-auto p-3 text-xs" data-testid="audit">
+      <section className="mb-3">
+        <h4 className="mb-1 font-semibold">cMCP's own record</h4>
+        {lines.map((l, i) => <LineRow key={i} line={l} />)}
+      </section>
+      {view.sessions.map((s) => (
+        <section key={s.id} className="mb-3 rounded border border-neutral-200 p-2 dark:border-neutral-800">
+          <h4 className="font-semibold">Session {s.id.slice(0, 8)}…{s === claimed ? " (closed, claimed)" : s.closed ? " (closed)"
+            : s.entries.length === 1 && view.sessions.indexOf(s) > 0 && view.sessions[view.sessions.indexOf(s) - 1]?.closed
+            ? " (opened by cMCP as the previous session closed; no calls)" : " (not closed)"}</h4>
+          <LineRow line={{ label: "hash links", source: "derived",
+            value: s.linked ? `all ${s.entries.length} entries recompute and link, from genesis` : "BROKEN: an entry does not recompute or link" }} />
+          <ol className="mt-1">
+            {s.entries.map((e) => {
+              const v = e.value;
+              const block = view.pairs.get(String(v.entry_hash));
+              return (
+                <li key={String(v.entry_hash)} className="flex gap-2 py-0.5">
+                  <span className="w-6 text-right text-neutral-500">{String(v.sequence_number)}</span>
+                  <span className={e.hashOk ? "" : "text-red-700"}>{String(v.entry_type)}</span>
+                  {v.tool_name && <span>{String(v.tool_name)}: {String(v.policy_decision)}</span>}
+                  {v.entry_type === "tool_call" && <span className="text-neutral-500">policy {String(v.policy_rule_matched ?? "none")}</span>}
+                  <span className="text-neutral-500">{String(v.timestamp_utc ?? "")}</span>
+                  {block && (
+                    <button className="text-violet-700 underline dark:text-violet-300" onClick={() => onSelect(block)}
+                            title="Paired by order, tool, decision and policy (derived)">its block</button>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      ))}
+    </div>
   );
 }
 

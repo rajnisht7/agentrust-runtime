@@ -236,6 +236,11 @@ class RecordedRun:
         if self._finished:
             return
         self._finished = True
+        cmcp = self.edges.get("cmcp")
+        if cmcp is not None and cmcp.process is not None and cmcp.process.poll() is None:
+            note = _close_cmcp_session(cmcp, self.directory)
+            if note:
+                self.notes.append(note)
         for edge in self.edges.values():
             if edge.process is not None:
                 note = _stop(edge)
@@ -427,6 +432,10 @@ def _start_cmcp(edge: Edge, config: pathlib.Path, directory: pathlib.Path) -> No
     assert edge.run_file is not None
     settings["listen_addr"] = f"127.0.0.1:{port}"
     settings["behavior_trace"] = {"run_file": str(edge.run_file)}
+    # cMCP's own audit chain for this run, in the run directory: each entry is on
+    # disk (SQLite, synchronous) when recorded, so the dashboard shows it live and
+    # a crash keeps everything already written.
+    settings["audit_db_path"] = str(directory / CMCP_AUDIT)
     derived = directory / "cmcp-config.yaml"
     _write(derived, yaml.safe_dump(settings, sort_keys=True), 0o600)
     _keep_cmcp_inputs(settings, config.resolve().parent, directory)
@@ -500,6 +509,52 @@ def _wait_until(edge: Edge, ready: Any) -> None:
         if time.monotonic() > deadline:
             raise RunError(f"{edge.name} did not start within {_START_TIMEOUT:.0f} s")
         time.sleep(0.05)
+
+
+CMCP_AUDIT = "cmcp-audit.db"
+CMCP_CLAIM = "cmcp-trace-claim.json"
+CMCP_AUDIT_BUNDLE = "cmcp-audit-bundle.json"
+
+
+def _open_cmcp_session(directory: pathlib.Path) -> str | None:
+    """The cMCP session still open in this run's audit database: the one whose
+    session_start has no session_end."""
+    import sqlite3
+
+    try:
+        db = sqlite3.connect(f"file:{directory / CMCP_AUDIT}?mode=ro", uri=True)
+        try:
+            rows = db.execute("SELECT session_id, entry_type FROM audit_entries "
+                              "ORDER BY rowid").fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    started = [sid for sid, kind in rows if kind == "session_start"]
+    ended = {sid for sid, kind in rows if kind == "session_end"}
+    open_ = [sid for sid in started if sid not in ended]
+    return open_[-1] if open_ else None
+
+
+def _close_cmcp_session(edge: Edge, directory: pathlib.Path) -> str | None:
+    """Close cMCP's session before stopping it, so it writes session_end and
+    signs its TRACE claim; keep the claim and the signed audit export in the run
+    directory. Best effort: a note says why if not (the dashboard then shows the
+    run's audit chain as never closed)."""
+    session = _open_cmcp_session(directory)
+    if session is None:
+        return "cMCP's session could not be found in its audit database: no TRACE claim kept"
+    try:
+        close = urllib.request.Request(f"{edge.url}/sessions/{session}/close", method="POST",
+                                       data=b"")
+        with urllib.request.urlopen(close, timeout=30) as response:  # noqa: S310 - local URL
+            _write(directory / CMCP_CLAIM, response.read().decode("utf-8"), 0o644)
+        export = f"{edge.url}/audit/export?session_id={session}"
+        with urllib.request.urlopen(export, timeout=30) as response:  # noqa: S310 - local URL
+            _write(directory / CMCP_AUDIT_BUNDLE, response.read().decode("utf-8"), 0o644)
+    except (urllib.error.URLError, OSError, UnicodeDecodeError) as exc:
+        return f"cMCP's session could not be closed ({exc}): no TRACE claim kept"
+    return None
 
 
 def _stop(edge: Edge) -> str | None:
