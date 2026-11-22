@@ -20,7 +20,9 @@ For one run it:
    contract, every block, and the run report (verification and signals);
 5. deletes the edge keys, so nobody can add blocks to the run afterwards. The
    commitment key stays in the run directory (0600), to show later what a
-   commitment stands for.
+   commitment stands for; so does ``content/`` (0700), where each edge keeps
+   what it committed to, unless ``keep_content`` is off (``--no-content``).
+   Neither enters the bundle.
 
 The run directory holds secrets until the end and is created 0700.
 """
@@ -138,6 +140,7 @@ class RecordedRun:
         runs_dir: pathlib.Path,
         model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
         cmcp_config: pathlib.Path | None = None,
+        keep_content: bool = True,
     ) -> None:
         self.upstreams = _upstreams(model_upstream)
         self.cmcp_config = cmcp_config
@@ -156,7 +159,7 @@ class RecordedRun:
         self._finished = False
 
         directory = self.directory = _run_directory(runs_dir)
-        for sub in ("blocks", "edges", "logs", "tips"):
+        for sub in ("blocks", "edges", "logs", "tips", *(("content",) if keep_content else ())):
             (directory / sub).mkdir(mode=0o700)
         _write(directory / "contract.json", json.dumps(self.contract, indent=2) + "\n", 0o644)
         commitment_key = new_commitment_key()
@@ -187,6 +190,10 @@ class RecordedRun:
                     "blocks": str(directory / "blocks" / f"{edge.name}.jsonl"),
                     "heartbeat": {"every_seconds": every_seconds, "every_blocks": every_blocks},
                     "tips": str(directory / "tips"),
+                    # What the edge commits to, for the run's owner only: never
+                    # part of the bundle.
+                    **({"content": str(directory / "content" / f"{edge.name}.jsonl")}
+                       if keep_content else {}),
                 }), 0o600)
 
     def start(self) -> None:
@@ -249,12 +256,14 @@ def run_agent(
     runs_dir: pathlib.Path,
     model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
     cmcp_config: pathlib.Path | None = None,
+    keep_content: bool = True,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module docstring."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
-                           model_upstream=model_upstream, cmcp_config=cmcp_config)
+                           model_upstream=model_upstream, cmcp_config=cmcp_config,
+                           keep_content=keep_content)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -277,6 +286,7 @@ def recorded_run(
     runs_dir: str | os.PathLike[str] = "agentrust-runs",
     model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
     cmcp_config: str | os.PathLike[str] | None = None,
+    keep_content: bool = True,
 ) -> Iterator[RecordedRun]:
     """Record the code inside the block, in this process, as one run::
 
@@ -305,6 +315,7 @@ def recorded_run(
     recorded = RecordedRun(
         template, requester, runs_dir=pathlib.Path(runs_dir), model_upstream=model_upstream,
         cmcp_config=pathlib.Path(cmcp_config) if cmcp_config is not None else None,
+        keep_content=keep_content,
     )
     recorded.start()
     saved = {name: os.environ.get(name) for name in recorded.env}

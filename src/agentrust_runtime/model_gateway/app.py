@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
@@ -131,6 +132,7 @@ def create_app(
             logger.exception("model gateway: could not close the edge")
 
     async def proxy(request: Request) -> Response:
+        started = time.monotonic()
         route = _route(routes, request.method, request.url.path)
         if route is None:
             return _error(404, "no upstream is configured for this path")
@@ -154,7 +156,7 @@ def create_app(
             )
         if upstream_response.headers.get("content-type", "").startswith("text/event-stream"):
             return StreamingResponse(
-                _stream(edge, adapter, body, upstream_response),
+                _stream(edge, adapter, body, upstream_response, started),
                 status_code=status,
                 headers=headers,
             )
@@ -168,7 +170,7 @@ def create_app(
         seen = adapter.response(data)
         seen.model = seen.model or adapter.request_model(body)
         try:
-            await asyncio.to_thread(edge.record, body, data, seen)
+            await asyncio.to_thread(edge.record, body, data, seen, _since(started))
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             return _error(502, _UNRECORDED, retry=False)
@@ -186,8 +188,13 @@ async def _relay(response: httpx.Response) -> AsyncIterator[bytes]:
         await response.aclose()
 
 
+def _since(started: float) -> int:
+    """Whole milliseconds since *started* (a time.monotonic() reading)."""
+    return int((time.monotonic() - started) * 1000)
+
+
 async def _stream(
-    edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response
+    edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float
 ) -> AsyncIterator[bytes]:
     """Pass a stream on event by event, holding back what the adapter says to,
     and release it only once the call is recorded."""
@@ -200,7 +207,7 @@ async def _stream(
     def record() -> None:
         seen = observer.finish()
         seen.model = seen.model or adapter.request_model(request)
-        edge.record(request, bytes(received), seen)
+        edge.record(request, bytes(received), seen, _since(started))
 
     try:
         try:

@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
-from agentrust_trace.edge import Committer, RunContext, Sink, identifier, open_edge
+from agentrust_trace.edge import RunContext, Sink, committer_for, identifier, open_edge
 
 from agentrust_runtime.model_gateway.observe import Observation
 
@@ -28,7 +28,8 @@ class ModelEdge:
         timer: bool = True,
     ) -> None:
         self.run_id = run.run_id
-        self._commit = Committer(run.commitment_key)
+        # Keeps what it commits to when the run file names a content file.
+        self._commit = committer_for(run)
         # Heartbeats on the run's settings, and tips shared with the run's other edges.
         self._live = open_edge(run, "model-gateway", sink=sink, timer=timer)
 
@@ -36,10 +37,13 @@ class ModelEdge:
         """Stop heartbeats and write the last one. Call once no call is in flight."""
         self._live.close()
 
-    def record(self, request: bytes, response: bytes, seen: Observation) -> str:
+    def record(
+        self, request: bytes, response: bytes, seen: Observation, duration_ms: int | None = None
+    ) -> str:
         """Sign one call: the request as sent upstream, the response as the
-        upstream sent it, and what the adapter read from them. Returns the block
-        digest."""
+        upstream sent it, what the adapter read from them, and how long the call
+        took (from receiving the request to the end of the response). Returns
+        the block digest."""
         body: dict[str, Any] = {
             "model": "",
             "request": self._commit.bytes(request),
@@ -63,7 +67,9 @@ class ModelEdge:
         }
         if usage:
             body["usage"] = usage
-        block = self._live.append("model_call", body, provenance=provenance or None)
+        block = self._live.append(
+            "model_call", body, provenance=provenance or None, duration_ms=duration_ms
+        )
         return block_digest(block)
 
     def _args(self, args: Any) -> str:

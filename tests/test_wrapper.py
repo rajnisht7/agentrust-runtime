@@ -493,3 +493,69 @@ def test_verify_refuses_what_is_not_a_bundle(tmp_path: pathlib.Path, content: st
     path.write_text(content)
     assert cli(["verify", str(path)]) == 2
     assert cli(["verify", str(tmp_path / "missing.json")]) == 2
+
+
+# ── Kept content ─────────────────────────────────────────────────────────────
+
+
+def _content(result: Any) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for path in sorted((result.directory / "content").glob("*.jsonl")):
+        for line in path.read_text().splitlines():
+            item = json.loads(line)
+            out[item["commitment"]] = base64.urlsafe_b64decode(
+                item["data"] + "=" * (-len(item["data"]) % 4))
+    return out
+
+
+def test_each_edge_keeps_what_it_committed_to_for_the_owner_only(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-tool"], ["tool", "weather.get", WEATHER]])
+    directory = result.directory
+    assert (directory / "content").stat().st_mode & 0o777 == 0o700
+    files = sorted(p.name for p in (directory / "content").iterdir())
+    assert files == ["cmcp.jsonl", "model-gateway.jsonl"]
+    assert all((directory / "content" / f).stat().st_mode & 0o777 == 0o600 for f in files)
+    kept = _content(result)
+    key = base64.urlsafe_b64decode((directory / "commitment.key").read_text().strip() + "==")
+    committer = Committer(key)
+    assert all(committer.bytes(data) == commitment for commitment, data in kept.items())
+    bundle = _bundle(result)
+    signed = {v for b in bundle["blocks"] for v in json.dumps(b["body"]).split('"')
+              if v.startswith("hmac-sha256:")}
+    assert set(kept) <= signed  # every kept value stands for a signed commitment
+    [call] = _of(bundle, "cmcp", "tool_call")
+    assert json.loads(kept[call["body"]["args"]]) == WEATHER
+    [model] = _of(bundle, "model-gateway", "model_call")
+    assert json.loads(kept[model["body"]["request"]])["model"] == "fake-tool"
+    assert kept[model["body"]["requested_tools"][0]["args"]] == kept[call["body"]["args"]]
+    # Nothing readable reaches the bundle.
+    assert "Paris" not in result.bundle.read_text()
+
+
+def test_no_content_keeps_only_commitments(setup: dict[str, Any]) -> None:
+    plan = [["model", "fake-tool"], ["tool", "weather.get", WEATHER]]
+    os.environ["AGENT_PLAN"] = json.dumps(plan)
+    result = run(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+                 model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"],
+                 keep_content=False)
+    assert not (result.directory / "content").exists()
+    assert result.report["verification"]["classification"] == "verified"
+    assert "Paris" not in "".join(p.read_text() for p in result.directory.rglob("*")
+                                  if p.is_file() and p.name != "cmcp-config.yaml")
+
+
+def test_the_cli_takes_no_content(setup: dict[str, Any]) -> None:
+    proc = _cli_run(setup, [["model", "fake-text"]], "--model-upstream", setup["upstream"],
+                    "--no-content")
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0
+    [directory] = (setup["tmp"] / "runs").iterdir()
+    assert not (directory / "content").exists()
+
+
+def test_a_model_call_carries_how_long_it_took(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-text"], ["model", "fake-tool", "stream"]], cmcp=False)
+    calls = _of(_bundle(result), "model-gateway", "model_call")
+    assert len(calls) == 2
+    assert all(isinstance(c["t"].get("duration_ms"), int) and c["t"]["duration_ms"] >= 0
+               for c in calls)

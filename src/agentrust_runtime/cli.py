@@ -30,6 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     start.add_argument("--cmcp-config", type=pathlib.Path, help="record tool calls through cMCP")
     start.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
+    start.add_argument(
+        "--no-content", action="store_true",
+        help="keep only commitments: the run directory then holds no prompts, tool "
+             "arguments or results (they are never in the bundle either way)",
+    )
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
     view = sub.add_parser("dashboard", help="view the runs in a runs directory, on 127.0.0.1")
@@ -69,7 +74,8 @@ def _run(args: argparse.Namespace) -> int:
         template = json.loads(args.contract.read_text(encoding="utf-8"))
         requester = load_key(args.requester_key.read_text(encoding="utf-8"))
         result = run_agent(template, requester, agent, runs_dir=args.runs_dir,
-                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config)
+                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
+                           keep_content=not args.no_content)
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
