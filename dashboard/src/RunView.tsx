@@ -4,6 +4,7 @@ import { contractSections } from "./contract";
 import { Graph } from "./Graph";
 import { claimChecks, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
+import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -26,7 +27,7 @@ import {
   type Verified,
 } from "./model";
 
-type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit";
+type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -41,7 +42,9 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
   const [verified, setVerified] = useState<Verified | null>(null);
   // What cMCP loaded, as the wrapper kept it: checked below against the bundle
   // hash cMCP signed, before any policy text is shown.
-  const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown } | null>(null);
+  const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown;
+                                          manifest?: string | null; trust_anchor?: unknown } | null>(null);
+  const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [audit, setAudit] = useState<AuditView | null>(null);
@@ -85,6 +88,17 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
       current = false;
     };
   }, [verified, inputs]);
+  // The claim counts only once its signature verified (the audit tab says if not).
+  const claim = audit?.signature === "valid" ? audit.claim : null;
+  useEffect(() => {
+    if (!verified) return;
+    let current = true;
+    void manifestView(inputs?.manifest ?? null, inputs?.trust_anchor ?? null, verified.blocks, claim)
+      .then((v) => current && setManifest(v));
+    return () => {
+      current = false;
+    };
+  }, [verified, inputs, claim]);
 
   // Verifying is the costly part: only when the blocks change, for a live run
   // once a burst of new blocks settles, and in a worker. A newer version of the
@@ -185,7 +199,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
             <TabButton id="catalog" tab={tab} setTab={setTab}>Catalog</TabButton>
             <TabButton id="audit" tab={tab} setTab={setTab}>cMCP audit</TabButton>
-            {tab === "contract" || tab === "policies" || tab === "catalog" || tab === "audit" ? null : tab === "steps" ? (
+            <TabButton id="manifest" tab={tab} setTab={setTab}>Manifest</TabButton>
+            {tab === "contract" || tab === "policies" || tab === "catalog" || tab === "audit" || tab === "manifest" ? null : tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
                 <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                 heartbeats
@@ -197,6 +212,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
               <ContractPanel run={run} verified={analysis} />
+            ) : tab === "manifest" ? (
+              <ManifestPanel view={manifest} served={served} />
             ) : tab === "audit" ? (
               <AuditPanel view={audit} served={served} finished={run.finished} onSelect={setSelected} />
             ) : tab === "catalog" ? (
@@ -329,6 +346,54 @@ function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
        data-testid="details-note">
       {text} Hover over a block to see what it did.
     </p>
+  );
+}
+
+function ManifestPanel({ view, served }: { view: ManifestView | null; served: boolean }) {
+  if (!view) return <p className="p-3 text-xs text-neutral-500">Checking the manifest…</p>;
+  const lines: Line[] = [
+    view.stated.length
+      ? { label: "cMCP bound", value: `${view.stated.join(", then ")} (it verified this manifest at startup)`, source: "signed" }
+      : { label: "cMCP bound", value: "no Agent Manifest stated in this run's record", source: null },
+    !served ? { label: "copy kept", value: "not available: opened from a file", source: null }
+    : view.kept === null ? { label: "copy kept", value: "none for this run", source: null }
+    : view.matches ? { label: "copy kept", value: `${view.kept}: the exact bytes cMCP bound`, source: "derived" }
+    : { label: "copy kept", value: `${view.kept}: matches no manifest cMCP stated, so it is not shown`, source: "derived" },
+  ];
+  const m = view.read?.manifest;
+  if (view.matches && !view.read) lines.push({ label: "manifest", value: view.why, source: null });
+  if (view.read && m) {
+    lines.push({ label: "format", value: view.read.format, source: "derived" });
+    lines.push({ label: "signature", source: view.signature === "not checked here" ? null : "derived",
+                 value: `${view.signature === "valid" ? "verifies here" : view.signature === "invalid" ? "DOES NOT VERIFY" : "not checked here"}: ${view.why}` +
+                        (view.key ? ` (key ${view.key.keyId.slice(0, 16)}…)` : "") });
+    for (const c of view.checks) lines.push({ label: c.label, source: "derived", value: `${c.ok ? "agrees" : "DOES NOT AGREE"}: ${c.detail}` });
+  }
+  const a = m?.artifacts ?? {};
+  const rows: [string, unknown][] = m ? [
+    ["manifest id", m.manifest_id], ["agent", m.agent_id], ["issuer", m.issuer], ["version", m.version],
+    ["crypto profile", m.crypto_profile], ["issued", m.issued_at], ["expires", m.expires_at],
+    ["system prompt", a.system_prompt?.hash], ["model", a.model_identity ? `${a.model_identity.version ?? ""} (${a.model_identity.deployment_type ?? ""})` : undefined],
+    ["policy bundle", a.policy_bundle ? `${a.policy_bundle.hash} (${a.policy_bundle.policy_language}, ${a.policy_bundle.enforcement_mode})` : undefined],
+    ["tool catalog", a.tool_manifest ? `${a.tool_manifest.catalog_hash}; dynamic registration ${a.tool_manifest.allow_dynamic_registration ? "allowed" : "not allowed"}; rug pull: ${a.tool_manifest.rug_pull_policy}` : undefined],
+    ["delegation", Array.isArray(m.delegation_chain) ? (m.delegation_chain.length ? `${m.delegation_chain.length} links` : "none") : undefined],
+    ["intent", m.intent ? JSON.stringify(m.intent) : undefined],
+  ] : [];
+  return (
+    <div className="h-full overflow-y-auto p-3 text-xs" data-testid="manifest">
+      <section className="mb-3">
+        <h4 className="mb-1 font-semibold">Agent Manifest</h4>
+        {lines.map((l, i) => <LineRow key={i} line={l} />)}
+      </section>
+      {m && (
+        <section className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
+          <h4 className="mb-1 font-semibold">What it declares{view.signature === "valid" ? " (signed)" : " (signature not established)"}</h4>
+          {rows.filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => (
+            <LineRow key={k} line={{ label: k, value: String(v), source: view.signature === "valid" ? "derived" : null }} />
+          ))}
+        </section>
+      )}
+    </div>
   );
 }
 

@@ -333,10 +333,24 @@ def test_the_kept_policies_and_catalog_are_served_without_following_links(dashbo
     secret.write_text("secret policy")
     (directory / "policies" / "linked.cedar").symlink_to(secret)
     (directory / "catalog.json").write_text('{"version": "1"}')
+    (directory / "agent-manifest").write_bytes(b"\xd2\x84\x40\xa0\x42{}\x40")  # binary: COSE
+    (directory / "agent-manifest-trust-anchor.json").write_text('{"keys": []}')
     got = httpx.get(url + f"/api/runs/{NAME}/inputs").json()
     assert got == {"policies": {"allow.cedar": "permit (principal, action, resource);\n",
                                 "sub/more.cedar": "forbid (principal, action, resource);\n"},
-                   "catalog": {"version": "1"}}
+                   "catalog": {"version": "1"},
+                   "manifest": base64.urlsafe_b64encode(b"\xd2\x84\x40\xa0\x42{}\x40")
+                   .rstrip(b"=").decode(),
+                   "trust_anchor": {"keys": []}}
+
+
+def test_a_symlinked_manifest_is_not_read(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"secret")
+    (directory / "agent-manifest").symlink_to(secret)
+    assert httpx.get(url + f"/api/runs/{NAME}/inputs").json()["manifest"] is None
 
 
 def test_a_symlinked_policy_folder_is_not_read(dashboard, tmp_path) -> None:
@@ -346,4 +360,5 @@ def test_a_symlinked_policy_folder_is_not_read(dashboard, tmp_path) -> None:
     elsewhere.mkdir()
     (elsewhere / "x.cedar").write_text("secret policy")
     (directory / "policies").symlink_to(elsewhere)
-    assert httpx.get(url + f"/api/runs/{NAME}/inputs").json() == {"policies": {}, "catalog": None}
+    assert httpx.get(url + f"/api/runs/{NAME}/inputs").json() == {
+        "policies": {}, "catalog": None, "manifest": None, "trust_anchor": None}

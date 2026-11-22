@@ -195,7 +195,12 @@ class Runs:
                         policies[relative] = data.decode("utf-8", "replace")
         except OSError:
             pass
-        return {"policies": policies, "catalog": _json(directory / "catalog.json")}
+        manifest = _read(directory / "agent-manifest")
+        return {"policies": policies, "catalog": _json(directory / "catalog.json"),
+                # base64url: a v0.2 manifest is a COSE envelope, not text
+                "manifest": (base64.urlsafe_b64encode(manifest).rstrip(b"=").decode()
+                             if manifest is not None else None),
+                "trust_anchor": _json(directory / "agent-manifest-trust-anchor.json")}
 
     def audit(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)

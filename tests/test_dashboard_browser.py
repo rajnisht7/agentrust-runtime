@@ -616,3 +616,54 @@ def test_a_crashed_cmcp_leaves_its_chain_and_says_there_is_no_claim(page: Any,
         assert "BROKEN" not in text
     finally:
         stop()
+
+
+# ── Manifest tab ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("version", ["0.2", "0.1"])
+def test_the_manifest_tab_checks_the_manifest_cmcp_bound(page: Any, setup: dict[str, Any],
+                                                         version: str) -> None:
+    from tests import tool_server
+
+    manifest = tool_server.add_agent_manifest(setup["cmcp_config"], version)
+    directory = _go(setup, [["tool", "weather.get", WEATHER]], model=False).directory
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("tab-manifest").click()
+        panel = page.get_by_test_id("manifest")
+        sync_api.expect(panel).to_contain_text("What it declares (signed)")
+        text = panel.inner_text()
+        assert "the exact bytes cMCP bound" in text
+        assert ("COSE_Sign1" if version == "0.2"
+                else "json (v0.1 signature)") in text
+        assert "verifies here: Ed25519, by a key in the kept trust anchor" in text
+        for check in ("issuer", "policy bundle", "tool catalog", "in force", "TRACE claim"):
+            assert f"{check}\nagrees:" in text, check
+        assert "DOES NOT" not in text
+        assert manifest["manifest_id"] in text and tool_server.MANIFEST_AGENT in text
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_changed_manifest_copy_is_not_shown(page: Any, setup: dict[str, Any]) -> None:
+    from tests import tool_server
+
+    tool_server.add_agent_manifest(setup["cmcp_config"], "0.1")
+    directory = _go(setup, [["tool", "weather.get", WEATHER]], model=False).directory
+    kept = directory / "agent-manifest"
+    kept.write_bytes(kept.read_bytes().replace(b"weather/dev", b"weather/prd"))
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("tab-manifest").click()
+        panel = page.get_by_test_id("manifest")
+        sync_api.expect(panel).to_contain_text(
+            "matches no manifest cMCP stated, so it is not shown")
+        assert "weather/prd" not in panel.inner_text()
+    finally:
+        stop()

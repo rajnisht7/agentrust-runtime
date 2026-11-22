@@ -454,9 +454,10 @@ KEEP_MAX_BYTES = 16 * 1024 * 1024
 def _keep_cmcp_inputs(
     settings: dict[str, Any], base: pathlib.Path, directory: pathlib.Path
 ) -> None:
-    """Copy the policy bundle and the tool catalog cMCP is about to load into
-    the run directory (``policies/``, ``catalog.json``), so the dashboard can
-    show them. cMCP states the bundle's hash in its signed heartbeats; the page
+    """Copy the policy bundle, the tool catalog and the Agent Manifest (with its
+    trust anchor) cMCP is about to load into the run directory (``policies/``,
+    ``catalog.json``, ``agent-manifest``, ``agent-manifest-trust-anchor.json``),
+    so the dashboard can show them. cMCP states the bundle's hash in its signed heartbeats; the page
     recomputes it from this copy and shows the policies only if they match.
     Regular files only, never symlinks. Defaults as cMCP's config loader has
     them. Best effort: a copy that cannot be made is logged, never fatal."""
@@ -484,6 +485,20 @@ def _keep_cmcp_inputs(
             _write(directory / "catalog.json", catalog.read_text(encoding="utf-8"), 0o600)
     except (OSError, UnicodeDecodeError) as exc:
         logger.warning("could not keep a copy of the tool catalog: %s", exc)
+    manifest = settings.get("agent_manifest")
+    if isinstance(manifest, dict):
+        # The manifest as bytes: a v0.2 one is a COSE envelope (CBOR), and cMCP
+        # states the hash of the file's exact bytes.
+        for key, name in (("path", MANIFEST), ("trust_anchor_path", MANIFEST_TRUST_ANCHOR)):
+            if not manifest.get(key):
+                continue
+            source = base / str(manifest[key])
+            try:
+                if source.is_file() and not source.is_symlink() and \
+                        source.stat().st_size <= KEEP_MAX_BYTES:
+                    _write(directory / name, source.read_bytes(), 0o600)
+            except OSError as exc:
+                logger.warning("could not keep a copy of %s: %s", key, exc)
 
 
 def _spawn(
@@ -511,6 +526,8 @@ def _wait_until(edge: Edge, ready: Any) -> None:
         time.sleep(0.05)
 
 
+MANIFEST = "agent-manifest"
+MANIFEST_TRUST_ANCHOR = "agent-manifest-trust-anchor.json"
 CMCP_AUDIT = "cmcp-audit.db"
 CMCP_CLAIM = "cmcp-trace-claim.json"
 CMCP_AUDIT_BUNDLE = "cmcp-audit-bundle.json"
@@ -595,12 +612,12 @@ def _run_directory(runs_dir: pathlib.Path) -> pathlib.Path:
     return directory
 
 
-def _write(path: pathlib.Path, text: str, mode: int) -> None:
+def _write(path: pathlib.Path, text: str | bytes, mode: int) -> None:
     """Write a whole file with *mode* from the start, replacing it atomically."""
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8") if isinstance(text, str) else text)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)

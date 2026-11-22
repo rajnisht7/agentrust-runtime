@@ -596,3 +596,31 @@ def test_the_run_keeps_the_policies_and_catalog_cmcp_loaded(setup: dict[str, Any
     assert stated == {bundle_hash_of_files(copy)}
     [call] = _of(_bundle(result), "cmcp", "tool_call")
     assert call["body"]["rule"] == "weather-permitted"  # the policy that decided, by its @id
+
+
+@pytest.mark.parametrize("version", ["0.2", "0.1"])
+def test_the_run_keeps_the_agent_manifest_cmcp_bound(setup: dict[str, Any], version: str) -> None:
+    """cMCP states the hash of the manifest file it verified and bound; the kept
+    copy has exactly those bytes, and the claim names the same manifest."""
+    import hashlib
+
+    from tests import tool_server
+
+    manifest = tool_server.add_agent_manifest(setup["cmcp_config"], version)
+    result = _go(setup, [["tool", "weather.get", WEATHER]], model=False)
+    kept = (result.directory / "agent-manifest").read_bytes()
+    assert (result.directory / "agent-manifest").stat().st_mode & 0o777 == 0o600
+    stated = {b["body"]["ext"].get("agent_manifest")
+              for b in _of(_bundle(result), "cmcp", "heartbeat")}
+    assert stated == {"sha256:" + hashlib.sha256(kept).hexdigest()}
+    anchor = json.loads((result.directory / "agent-manifest-trust-anchor.json").read_text())
+    assert anchor["keys"][0]["issuers"] == [tool_server.MANIFEST_ISSUER]
+    claim = json.loads((result.directory / "cmcp-trace-claim.json").read_text())
+    assert claim["gateway"]["agent_identity"]["manifest_id"] == manifest["manifest_id"]
+
+
+def test_a_run_without_a_manifest_states_none(setup: dict[str, Any]) -> None:
+    result = _go(setup, [["tool", "weather.get", WEATHER]], model=False)
+    assert not (result.directory / "agent-manifest").exists()
+    assert all("agent_manifest" not in b["body"]["ext"]
+               for b in _of(_bundle(result), "cmcp", "heartbeat"))
