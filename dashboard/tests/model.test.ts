@@ -187,7 +187,10 @@ group("layout", () => {
   it("orders a real run by its links", async () => {
     const a = await analyse(run());
     const rank = new Map(a.nodes.map((n) => [n.digest, n.rank]));
-    for (const l of a.links) expect(rank.get(l.from)!).toBeLessThan(rank.get(l.to)!);
+    // Only signed links order the layout; a derived one (asked for this) does not.
+    for (const l of a.links.filter((l) => l.type === "chain" || l.type === "parent")) {
+      expect(rank.get(l.from)!).toBeLessThan(rank.get(l.to)!);
+    }
     const kinds = a.nodes.map((n) => n.block.kind);
     expect(kinds[0]).toBe("run_start");
     expect(kinds.indexOf("tool_call")).toBeLessThan(kinds.indexOf("tool_result"));
@@ -202,6 +205,17 @@ group("layout", () => {
                    mk("c", "cmcp", 1, "b", [], 7), mk("d", "wrapper", 1, "a", ["c"], 1)].reverse();
     const { nodes } = layout(given.map(([d]) => d), given.map(([, b]) => b));
     expect(nodes.map((n) => [n.digest, n.rank])).toEqual([["a", 0], ["b", 1], ["c", 2], ["d", 3]]);
+  });
+
+  it("follows the edges' clocks only where links leave steps unordered", () => {
+    // b and c both come right after a; c's edge clock is earlier, so c is listed
+    // first; ranks (the graph's columns) do not change.
+    const mk = (d: string, edge: string, at: number) =>
+      [d, { edge, seq: d === "a" ? 0 : 1, kind: "x", prev: d === "a" ? null : "a", parents: [],
+            t: { observed_at: at }, body: {} } as Block] as const;
+    const given = [mk("a", "wrapper", 0), mk("b", "model-gateway", 50), mk("c", "cmcp", 20)];
+    const { nodes } = layout(given.map(([d]) => d), given.map(([, b]) => b));
+    expect(nodes.map((n) => [n.digest, n.rank])).toEqual([["a", 0], ["c", 1], ["b", 1]]);
   });
 
   it("gives each edge its own lane, wrapper first", async () => {

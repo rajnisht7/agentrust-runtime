@@ -119,8 +119,33 @@ def test_no_secret_in_a_run_directory_is_reachable(dashboard) -> None:
         got = httpx.get(url + path)
         assert got.status_code in (404, 405, 503), path
         assert b"secret" not in got.content and b"c2VjcmV0" not in got.content, path
-    every = httpx.get(url + f"/api/runs/{NAME}").content + httpx.get(url + "/api/runs").content
+    every = (httpx.get(url + f"/api/runs/{NAME}").content + httpx.get(url + "/api/runs").content
+             + httpx.get(url + f"/api/runs/{NAME}/content").content)
     assert b"secret" not in every and b"c2VjcmV0" not in every
+    # A run that kept no content gets no key either.
+    assert httpx.get(url + f"/api/runs/{NAME}/content").json() == {"key": None, "items": []}
+
+
+# ── Kept content, for the Details view ───────────────────────────────────────
+
+ITEM = {"commitment": "hmac-sha256:" + "a" * 64, "data": "UGFyaXM"}
+
+
+def test_kept_content_is_served_with_the_key_and_nothing_else(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "content").mkdir()
+    (directory / "content" / "cmcp.jsonl").write_text(
+        json.dumps(ITEM) + "\n" + "not json\n" + json.dumps({"other": 1}) + "\n")
+    private = tmp_path / "private.jsonl"
+    private.write_text(json.dumps({"commitment": "x", "data": "a2V5"}) + "\n")
+    (directory / "content" / "model-gateway.jsonl").symlink_to(private)
+    got = httpx.get(url + f"/api/runs/{NAME}/content").json()
+    assert got == {"key": "c2VjcmV0", "items": [ITEM]}
+    assert b"edge_key" not in httpx.get(url + f"/api/runs/{NAME}/content").content
+    assert httpx.get(url + "/api/runs/20991231T000000Z-00000000/content").status_code == 404
+    assert httpx.get(url + f"/api/runs/{NAME}/content",
+                     headers={"host": "evil.example"}).status_code == 400
 
 
 def test_symlinks_planted_by_the_agent_are_not_followed(dashboard, tmp_path) -> None:

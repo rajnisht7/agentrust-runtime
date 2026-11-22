@@ -90,13 +90,15 @@ const KIND_COLOUR: Record<string, string> = {
 
 /** Blocks in one lane per edge, left to right in happens-before order. Every
  * link drawn here is a signed hash link, so every line is solid. */
-export function Graph({ analysis, selected, highlight, onSelect, fitKey }: {
+export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover }: {
   analysis: Analysis;
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
    * New blocks arriving in a live run must not refit it: that would undo the
    * viewer's own zoom and pan. */
   fitKey: string;
+  /** Called with the block under the pointer (and where), or null on leaving. */
+  onHover?: (digest: string | null, x: number, y: number) => void;
   /** Bring out the blocks with incidents and fade the rest. */
   highlight: boolean;
   onSelect: (digest: string) => void;
@@ -166,7 +168,18 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey }: {
       };
     });
     const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) =>
-      l.type === "gap"
+      l.type === "derived"
+        ? {
+            // Derived, not signed: dashed, as the proposal draws derived links.
+            id: `derived:${l.from}>${l.to}`,
+            source: l.from,
+            target: l.to,
+            label: "asked for this",
+            labelStyle: { fontSize: 10, fill: "#7c3aed" },
+            labelBgStyle: { fillOpacity: 0.85 },
+            style: { stroke: "#7c3aed", strokeWidth: 1.5, strokeDasharray: "6 4" },
+          }
+        : l.type === "gap"
         ? {
             // Not a link: a hole in the record, drawn dotted and labelled so it is
             // never mistaken for one.
@@ -207,6 +220,9 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey }: {
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
+        onNodeMouseEnter={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
+        onNodeMouseMove={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
+        onNodeMouseLeave={() => onHover?.(null, 0, 0)}
         proOptions={{ hideAttribution: true }}>
         <Background />
         <Controls showInteractive={false} />

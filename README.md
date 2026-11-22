@@ -38,6 +38,12 @@ agentrust run ... --model-upstream anthropic=https://api.anthropic.com \
    and the run report (verification and deviation signals);
 5. deletes the edge keys, so no one can add blocks to the run later.
 
+Each edge also keeps what it committed to (prompts, replies, tool arguments and
+results) in `content/` in the run directory (0600), for the run's owner: the
+blocks hold only keyed commitments, so this is what lets the dashboard show what
+a run actually did. It never enters the bundle or an export. `--no-content` (or
+`keep_content=False` from Python) keeps only the commitments.
+
 Edges heartbeat on the contract's settings and name each other's latest blocks,
 shared through the run directory. The run directory is 0700; `commitment.key` (0600)
 stays in it, to show later what a commitment stands for, and never enters the bundle.
@@ -70,6 +76,17 @@ run refers to but does not hold gets a dashed placeholder (with how many blocks
 are missing from that chain), and a missed heartbeat or a silence is a dotted,
 labelled marker between the blocks on either side. Blocks at a gap or with an
 incident are drawn even when heartbeats are hidden.
+
+**Details** (the toggle in a run's header): hover over a block to see what it
+did: the question sent and the answer, the tool and its arguments, the result
+and how long it took. Every line is tagged with where it comes from: *signed*
+(read from the block), *matches record* (kept content whose commitment the page
+recomputed with the run's key and found equal to the signed one; content that
+does not match is never shown), or *derived* (computed from signed facts by the
+rule the line states). A dashed "asked for this" line joins a model call to the
+tool call it asked for, when the two hold the same argument commitment (so the
+arguments are identical) and the tool names correspond. A bundle opened from a
+file has no kept content, and Details says so.
 
 The Incidents tab lists what deserves attention, in the order the run happened:
 problems with the record, every signal, and every action not simply allowed (a

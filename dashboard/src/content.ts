@@ -1,0 +1,381 @@
+// What a run's blocks stand for, for its owner: the content the edges kept,
+// checked here against the signed commitments, and read into plain lines.
+//
+// Every line says where it comes from:
+//   "signed"  read from a signed block;
+//   "kept"    content whose keyed commitment this page recomputed and found
+//             equal to the one in the signed block;
+//   "derived" computed from signed facts by the rule its text states.
+// Nothing is guessed: content that was not kept, or does not match, is shown
+// as not kept.
+
+import type { Block } from "./model";
+
+export type Source = "signed" | "kept" | "derived";
+
+export interface Line {
+  label: string;
+  value: string;
+  source: Source | null; // null: nothing to show ("not kept")
+}
+
+/** Kept content, only the values that matched their commitment. */
+export interface Kept {
+  values: Map<string, Uint8Array>;
+  /** Items whose data did not match their commitment (not shown). */
+  rejected: number;
+  /** Whether the run kept content at all. */
+  any: boolean;
+}
+
+export const NOTHING_KEPT: Kept = { values: new Map(), rejected: 0, any: false };
+
+function fromBase64url(text: string): Uint8Array {
+  const b64 = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
+  const raw = atob(b64);
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+function hex(buffer: ArrayBuffer): string {
+  return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Check each kept item against its commitment under the run's key. */
+export async function checkKept(served: { key: string | null; items: unknown[] }): Promise<Kept> {
+  if (!served.key || !Array.isArray(served.items) || served.items.length === 0) return NOTHING_KEPT;
+  const key = await crypto.subtle.importKey("raw", fromBase64url(served.key) as BufferSource,
+                                            { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const values = new Map<string, Uint8Array>();
+  let rejected = 0;
+  for (const item of served.items) {
+    const { commitment, data } = (item ?? {}) as { commitment?: unknown; data?: unknown };
+    if (typeof commitment !== "string" || typeof data !== "string") {
+      rejected++;
+      continue;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = fromBase64url(data);
+    } catch {
+      rejected++;
+      continue;
+    }
+    const mac = "hmac-sha256:" + hex(await crypto.subtle.sign("HMAC", key, bytes as BufferSource));
+    if (mac === commitment) values.set(commitment, bytes);
+    else rejected++;
+  }
+  return { values, rejected, any: true };
+}
+
+// ── Reading kept bytes ───────────────────────────────────────────────────────
+
+const decoder = new TextDecoder("utf-8", { fatal: false });
+const text = (bytes: Uint8Array) => decoder.decode(bytes);
+
+function parse(bytes: Uint8Array): any {
+  try {
+    return JSON.parse(text(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A JSON value as a short, exact, readable line. */
+export function compact(value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.entries(value).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(", ");
+  }
+  return JSON.stringify(value);
+}
+
+function blockText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((c: any) => (c?.type === "text" ? String(c.text ?? "") : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+const REMINDER = /^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/;
+
+/** The request's last turn: what was asked, the tool results handed back, and
+ * any text parts the agent wrapped whole in <system-reminder> tags (Claude Code
+ * adds its own context to the user's turn that way), kept apart from the ask. */
+export function readRequest(bytes: Uint8Array): { asked?: string; returned?: string[]; context?: string[] } {
+  const body = parse(bytes);
+  // System messages (Claude Code ends with one) are instructions, not the turn.
+  const messages = (Array.isArray(body?.messages) ? body.messages : [])
+    .filter((m: any) => m?.role !== "system" && m?.role !== "developer");
+  const last = messages.at(-1);
+  if (!last) return {};
+  // OpenAI: tool results are messages of their own, after the assistant's.
+  if (last.role === "tool") {
+    const trailing = [];
+    for (let i = messages.length - 1; i >= 0 && messages[i]?.role === "tool"; i--) {
+      trailing.unshift(blockText(messages[i].content));
+    }
+    return { returned: trailing };
+  }
+  if (last.role !== "user") return {};
+  if (Array.isArray(last.content)) {
+    const returned = last.content
+      .filter((c: any) => c?.type === "tool_result")
+      .map((c: any) => blockText(c.content) || (typeof c.content === "string" ? c.content : ""));
+    const parts = last.content.filter((c: any) => c?.type === "text").map((c: any) => String(c.text ?? ""));
+    const context = parts.filter((t: string) => REMINDER.test(t));
+    const asked = parts.filter((t: string) => !REMINDER.test(t)).filter(Boolean).join("\n");
+    return { ...(asked ? { asked } : {}), ...(returned.length ? { returned } : {}),
+             ...(context.length ? { context } : {}) };
+  }
+  return { asked: blockText(last.content) };
+}
+
+export interface Answer {
+  text: string;
+  tools: { name: string; input: string }[];
+  /** Input tokens served from the provider's cache, as its reply reports them. */
+  cached?: number;
+}
+
+function cachedOf(usage: any): number | undefined {
+  const n = usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens;
+  return typeof n === "number" ? n : undefined;
+}
+
+/** The model's reply, from a response body or a stream, Anthropic or OpenAI. */
+export function readResponse(bytes: Uint8Array): Answer | null {
+  const raw = text(bytes);
+  if (/^(event|data):/m.test(raw.slice(0, 200))) return readStream(raw);
+  const body = parse(bytes);
+  if (body?.type === "message" && Array.isArray(body.content)) {
+    return {
+      cached: cachedOf(body.usage),
+      text: blockText(body.content),
+      tools: body.content.filter((c: any) => c?.type === "tool_use")
+        .map((c: any) => ({ name: String(c.name), input: compact(c.input) })),
+    };
+  }
+  const message = body?.choices?.[0]?.message;
+  if (message) {
+    return {
+      cached: cachedOf(body.usage),
+      text: typeof message.content === "string" ? message.content : "",
+      tools: (message.tool_calls ?? []).map((c: any) => ({
+        name: String(c?.function?.name), input: argumentsOf(c?.function?.arguments) })),
+    };
+  }
+  return null;
+}
+
+function argumentsOf(raw: unknown): string {
+  if (typeof raw !== "string") return compact(raw ?? {});
+  try {
+    return compact(JSON.parse(raw));
+  } catch {
+    return raw;
+  }
+}
+
+function readStream(raw: string): Answer | null {
+  let words = "";
+  let cached: number | undefined;
+  const anthropic = new Map<number, { name: string; json: string }>();
+  const openai = new Map<number, { name: string; json: string }>();
+  let any = false;
+  for (const event of raw.split(/\r\n\r\n|\n\n|\r\r/)) {
+    const data = event.split(/\r\n|\r|\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+    if (!data || data === "[DONE]") continue;
+    let e: any;
+    try {
+      e = JSON.parse(data);
+    } catch {
+      continue;
+    }
+    any = true;
+    cached = cachedOf(e.message?.usage ?? e.usage) ?? cached;
+    if (e.type === "content_block_start" && e.content_block?.type === "tool_use") {
+      anthropic.set(e.index, { name: String(e.content_block.name), json: "" });
+    } else if (e.type === "content_block_delta" && e.delta?.type === "text_delta") {
+      words += e.delta.text ?? "";
+    } else if (e.type === "content_block_delta" && e.delta?.type === "input_json_delta") {
+      const call = anthropic.get(e.index);
+      if (call) call.json += e.delta.partial_json ?? "";
+    }
+    for (const choice of e.choices ?? []) {
+      if (typeof choice?.delta?.content === "string") words += choice.delta.content;
+      for (const c of choice?.delta?.tool_calls ?? []) {
+        const call = openai.get(c.index ?? 0) ?? { name: "", json: "" };
+        if (c.function?.name) call.name = c.function.name;
+        if (typeof c.function?.arguments === "string") call.json += c.function.arguments;
+        openai.set(c.index ?? 0, call);
+      }
+    }
+  }
+  if (!any) return null;
+  const tools = [...anthropic.values(), ...openai.values()]
+    .map((c) => ({ name: c.name, input: argumentsOf(c.json || "{}") }));
+  return { text: words, tools, ...(cached === undefined ? {} : { cached }) };
+}
+
+// ── The lines for one block ──────────────────────────────────────────────────
+
+export interface Context {
+  kept: Kept;
+  /** Whether content could be loaded at all (no service: opened from a file). */
+  available: boolean;
+  /** Blocks by digest, for a block's call or the run's start. */
+  byDigest: Map<string, Block>;
+  /** tool_call digest -> the model_call digest that asked for it (derived). */
+  askedBy: Map<string, string>;
+  /** Whether the run has a model-gateway edge at all. */
+  modelEdge: boolean;
+}
+
+export function clock(ms: unknown): string {
+  if (typeof ms !== "number") return "unknown";
+  const d = new Date(ms);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  const offset = -d.getTimezoneOffset();
+  const zone = `UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)} ${zone}`;
+}
+
+function seconds(ms: number): string {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(3)} s`;
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+
+/** Every line about the block *digest*; *full* keeps long values whole. */
+export function lines(digest: string, block: Block, ctx: Context, full = false): Line[] {
+  const body = block.body ?? {};
+  const out: Line[] = [];
+  const max = full ? Infinity : 280;
+  const signed = (label: string, value: string) => out.push({ label, value, source: "signed" });
+  const derived = (label: string, value: string) => out.push({ label, value, source: "derived" });
+  const kept = (label: string, commitment: unknown, show: (b: Uint8Array) => string | null) => {
+    const bytes = typeof commitment === "string" ? ctx.kept.values.get(commitment) : undefined;
+    if (!bytes) {
+      out.push({ label, value: ctx.available ? "not kept" : "not available: opened from a file", source: null });
+      return;
+    }
+    const value = show(bytes);
+    out.push(value === null ? { label, value: "kept, but not in a form this page reads", source: null }
+                            : { label, value: clip(value, max), source: "kept" });
+  };
+
+  signed("time", `${clock(block.t?.observed_at)} (${block.edge}'s clock)`);
+  switch (block.kind) {
+    case "run_start":
+      signed("what", "the run started");
+      break;
+    case "run_end": {
+      signed("outcome", String(body.outcome));
+      const start = [...ctx.byDigest.values()].find((b) => b.kind === "run_start");
+      if (start && typeof start.t?.observed_at === "number" && typeof block.t?.observed_at === "number") {
+        derived("run length", `${seconds(block.t.observed_at - start.t.observed_at)} from run_start (wrapper's clock)`);
+      }
+      break;
+    }
+    case "model_call": {
+      signed("model", String(body.model));
+      if (typeof block.t?.duration_ms === "number") signed("took", seconds(block.t.duration_ms));
+      const usage = body.usage as Record<string, unknown> | undefined;
+      if (usage) {
+        signed("tokens", `input ${usage.input_tokens ?? "not recorded"}, output ` +
+               `${usage.output_tokens ?? "not recorded"}, as the provider reported them`);
+      }
+      const reply = typeof body.response === "string" ? ctx.kept.values.get(body.response) : undefined;
+      const cached = reply ? readResponse(reply)?.cached : undefined;
+      if (cached !== undefined) {
+        out.push({ label: "cached input", value: `${cached} tokens read from the provider's cache`, source: "kept" });
+      }
+      kept("sent", body.request, (b) => {
+        const r = readRequest(b);
+        const added = r.context?.length
+          ? ` (plus ${r.context.length} context part${r.context.length === 1 ? "" : "s"} the agent added in <system-reminder> tags)`
+          : "";
+        if (r.returned?.length) return `tool result handed back: ${r.returned.join(" | ")}${added}`;
+        return r.asked === undefined ? null : `${r.asked}${added}`;
+      });
+      if (full) {
+        kept("agent context", body.request, (b) => {
+          const context = readRequest(b).context;
+          return context?.length ? context.join("\n\n") : "none";
+        });
+      }
+      const asked = Array.isArray(body.requested_tools) ? body.requested_tools : [];
+      for (const t of asked as { tool?: unknown; args?: unknown }[]) {
+        kept(`asked for ${String(t.tool)}`, t.args, (b) => {
+          const value = parse(b);
+          return value === undefined ? text(b) : compact(value);
+        });
+      }
+      kept("answered", body.response, (b) => {
+        const a = readResponse(b);
+        if (!a) return null;
+        return a.text || (a.tools.length ? "(no text: it asked for a tool)" : "(no text)");
+      });
+      break;
+    }
+    case "tool_call": {
+      signed("tool", String(body.tool));
+      signed("decision", String(body.decision));
+      kept("arguments", body.args, (b) => {
+        const value = parse(b);
+        return value === undefined ? text(b) : compact(value);
+      });
+      const model = ctx.askedBy.get(digest);
+      if (model) {
+        const asker = ctx.byDigest.get(model);
+        derived("asked for by", `the model call at ${clock(asker?.t?.observed_at)}: its requested arguments ` +
+                "have the same commitment, so they are identical");
+      } else if (ctx.modelEdge) {
+        derived("asked for by", "no recorded model call asked for these exact arguments");
+      }
+      break;
+    }
+    case "tool_result": {
+      signed("tool", String(body.tool));
+      signed("status", String(body.status));
+      kept("result", body.result, (b) => text(b));
+      const call = (block.parents ?? []).map((p) => ctx.byDigest.get(p)).find((b) => b?.kind === "tool_call");
+      if (call && typeof call.t?.observed_at === "number" && typeof block.t?.observed_at === "number") {
+        derived("came", `${seconds(block.t.observed_at - call.t.observed_at)} after its call (${block.edge}'s clock)`);
+      }
+      break;
+    }
+    case "heartbeat":
+      signed("what", `heartbeat; it names the latest block of ${Object.keys((body.peers as object) ?? {}).length} other edge(s)`);
+      break;
+    default:
+      if (typeof body.decision === "string") signed("decision", body.decision);
+  }
+  return out;
+}
+
+/** One line for the step list, from the content when it is kept. */
+export function summary(block: Block, ctx: Context): string | null {
+  const body = block.body ?? {};
+  const value = (c: unknown) => (typeof c === "string" ? ctx.kept.values.get(c) : undefined);
+  if (block.kind === "tool_call") {
+    const args = value(body.args);
+    if (args) return `${String(body.tool)}(${compact(parse(args) ?? text(args))}): ${String(body.decision)}`;
+  }
+  if (block.kind === "tool_result") {
+    const result = value(body.result);
+    if (result) return `${String(body.status)}: ${clip(text(result).replace(/\s+/g, " "), 160)}`;
+  }
+  if (block.kind === "model_call") {
+    const asked = (Array.isArray(body.requested_tools) ? body.requested_tools : []) as { tool?: unknown; args?: unknown }[];
+    const first = asked[0];
+    const args = first ? value(first.args) : undefined;
+    if (first && args) return `${String(body.model)} asks for ${String(first.tool)}(${compact(parse(args) ?? text(args))})`;
+    const response = value(body.response);
+    const answer = response ? readResponse(response) : null;
+    if (answer?.text) return `${String(body.model)} answers: ${clip(answer.text.replace(/\s+/g, " "), 160)}`;
+  }
+  return null;
+}

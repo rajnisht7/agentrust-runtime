@@ -2,10 +2,12 @@
 
     agentrust dashboard --runs-dir agentrust-runs      # http://127.0.0.1:8700
 
-The service only hands over what a run's bundle would hold: each run's
-``contract.json``, its block files and, once it has ended, ``bundle.json``. A
-run directory also holds secrets while the run is live (edge keys, the
-commitment key, the cMCP config); nothing else in it is ever read. Files are
+The service hands over what a run's bundle would hold: each run's
+``contract.json``, its block files and, once it has ended, ``bundle.json``; and,
+for the Details view, what the edges kept in ``content/`` with the run's
+commitment key, so the page can check each value against its signed
+commitment itself. A run directory also holds the edge keys while the run is
+live and the cMCP config; those are never read. Files are
 opened without following symlinks, since the agent knows its run directory and
 could plant one.
 
@@ -157,6 +159,23 @@ class Runs:
                 sent[path.name] = start + end
         return new
 
+    def content(self, name: str) -> dict[str, Any] | None:
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        items: list[Any] = []
+        try:
+            files = sorted(
+                p for p in (directory / "content").iterdir() if _BLOCK_FILE.match(p.name)
+            )
+        except OSError:
+            files = []
+        for path in files:
+            items.extend(i for i in _lines(_read(path) or b"")[0]
+                         if isinstance(i, dict) and set(i) == {"commitment", "data"})
+        key = _read(directory / "commitment.key") if items else None
+        return {"key": key.decode("ascii", "replace").strip() if key else None, "items": items}
+
     def run(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
         return self.snapshot(directory)[0] if directory is not None else None
@@ -193,6 +212,13 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
     async def one_run(request: Request) -> Response:
         found = await asyncio.to_thread(runs.run, request.path_params["name"])
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
+    async def run_content(request: Request) -> Response:
+        """{"key": the run's commitment key or null, "items": [{"commitment",
+        "data"}]}: what the edges kept, unchecked. The page checks each item
+        against the signed blocks; the key is sent only when there is content."""
+        found = await asyncio.to_thread(runs.content, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_events(request: Request) -> Response:
@@ -243,6 +269,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs", list_runs),
         Route("/api/runs/{name}", one_run),
         Route("/api/runs/{name}/events", run_events),
+        Route("/api/runs/{name}/content", run_content),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

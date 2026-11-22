@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { Graph } from "./Graph";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -6,7 +7,9 @@ import {
   exportIncidents,
   fields,
   verify,
+  askedBy,
   view,
+  type Block,
   type Coverage,
   type Incident,
   type Node,
@@ -20,7 +23,12 @@ import {
 type Tab = "steps" | "incidents";
 const ROW = 26;
 
-export function RunView({ run }: { run: RunData }) {
+/** *served*: the run came from `agentrust dashboard`, which can hand over its
+ * kept content; a file opened in the page has none. */
+export function RunView({ run, served }: { run: RunData; served: boolean }) {
+  const [details, setDetails] = useState(false);
+  const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
+  const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
   const [tab, setTab] = useState<Tab>("steps");
   const [selected, setSelected] = useState<string | null>(null);
@@ -51,6 +59,33 @@ export function RunView({ run }: { run: RunData }) {
   const hide = useMemo(() => new Set(heartbeats ? [] : ["heartbeat"]), [heartbeats]);
   const analysis = useMemo(() => (verified ? view(verified, hide) : null), [verified, hide]);
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
+  const available = served;
+  // Details: the run's kept content, each value checked against its signed
+  // commitment here; loaded when Details is turned on, and again as a live
+  // run grows.
+  useEffect(() => {
+    if (!details || !available) return;
+    let current = true;
+    void fetch(`api/runs/${encodeURIComponent(run.name)}/content`)
+      .then((r) => (r.ok ? r.json() : { key: null, items: [] }))
+      .then(checkKept)
+      .then((k) => current && setKept(k))
+      .catch(() => current && setKept(NOTHING_KEPT));
+    return () => {
+      current = false;
+    };
+  }, [details, available, run]);
+  const context = useMemo((): Context | null => {
+    if (!verified) return null;
+    const blocks = new Map<string, Block>(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
+    return {
+      kept: details ? kept : NOTHING_KEPT,
+      available,
+      byDigest: blocks,
+      askedBy: askedBy(verified.digests, verified.blocks),
+      modelEdge: verified.blocks.some((b) => b.edge === "model-gateway"),
+    };
+  }, [verified, kept, details, available]);
 
   if (!analysis) {
     return (
@@ -67,17 +102,29 @@ export function RunView({ run }: { run: RunData }) {
           <h2 className="truncate font-mono text-sm">{run.name}</h2>
           <CoverageBar coverage={analysis.coverage} />
         </div>
+        <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
+          title="Hover over a block to see what it did, from the signed record and the content kept with it"
+          className={`shrink-0 self-center rounded border px-2 py-1 text-xs ${details
+            ? "border-violet-600 bg-violet-600 text-white" : "border-neutral-300 dark:border-neutral-700"}`}>
+          Details {details ? "on" : "off"}
+        </button>
         <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
       </header>
+      {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
-               fitKey={heartbeats ? "all" : "no-heartbeats"} />
+               fitKey={heartbeats ? "all" : "no-heartbeats"}
+               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
         <section className="flex w-1/2 flex-col border-r border-neutral-200 dark:border-neutral-800">
           <div className="flex items-center gap-1 border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
                role="tablist">
             <TabButton id="steps" tab={tab} setTab={setTab}>Steps ({analysis.nodes.length})</TabButton>
+            <span className="hidden text-neutral-500 xl:inline"
+                  title="Signed links fix the order; steps they leave unordered follow the edges' clocks">
+              in signed-link order
+            </span>
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             {tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
@@ -91,7 +138,12 @@ export function RunView({ run }: { run: RunData }) {
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "steps" ? (
               <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
-                render={(n) => <StepRow node={n} selected={selected === n.digest} onSelect={setSelected} />} />
+                render={(n) => (
+                  <StepRow node={n} selected={selected === n.digest} onSelect={setSelected}
+                    text={details && context ? summary(n.block, context) : null}
+                    onHover={(x, y) => setHovered(details ? { digest: n.digest, x, y } : null)}
+                    onLeave={() => setHovered(null)} />
+                )} />
             ) : analysis.incidents.length ? (
               <VirtualList testId="incidents" items={analysis.incidents} selected={selected}
                 keyOf={(i) => i.block ?? "run"}
@@ -110,10 +162,67 @@ export function RunView({ run }: { run: RunData }) {
           )}
         </section>
         <section className="w-1/2 overflow-y-auto p-3 text-xs" aria-label="Block">
-          {node ? <Detail node={node} /> : <Findings run={run} verified={analysis} />}
+          {node ? <Detail node={node} context={details ? context : null} />
+                : <Findings run={run} verified={analysis} />}
         </section>
       </div>
+      {hovered && context && byDigest.get(hovered.digest) && !byDigest.get(hovered.digest)?.missing && (
+        <InfoBox at={hovered} node={byDigest.get(hovered.digest) as Node} context={context} />
+      )}
     </div>
+  );
+}
+
+const SOURCE_TAG: Record<string, [string, string]> = {
+  signed: ["signed", "Read from the signed block"],
+  kept: ["matches record", "Kept content whose commitment this page recomputed and found equal to the signed one"],
+  derived: ["derived", "Computed from signed facts by the rule the text states"],
+};
+
+function LineRow({ line }: { line: Line }) {
+  const [tag, why] = line.source ? (SOURCE_TAG[line.source] as [string, string]) : ["", ""];
+  return (
+    <div className="grid grid-cols-[6.5rem_1fr] gap-x-2 py-0.5">
+      <span className="text-neutral-500">{line.label}</span>
+      <span className={line.source ? "" : "italic text-neutral-500"}>
+        <span className="whitespace-pre-wrap break-words">{line.value}</span>
+        {line.source && (
+          <span title={why} className={`ml-1 rounded px-1 text-[10px] ${line.source === "kept"
+            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
+            : line.source === "derived" ? "bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200"
+            : "bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"}`}>{tag}</span>
+        )}
+      </span>
+    </div>
+  );
+}
+
+/** What a block did, beside the pointer. */
+function InfoBox({ at, node, context }: { at: { x: number; y: number }; node: Node; context: Context }) {
+  const width = 440;
+  const left = Math.min(at.x + 16, window.innerWidth - width - 8);
+  const top = Math.min(at.y + 16, window.innerHeight - 260);
+  return (
+    <div role="tooltip" data-testid="info-box" style={{ left, top, width }}
+      className="pointer-events-none fixed z-50 rounded border border-neutral-300 bg-white p-3 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
+      <div className="mb-1 font-semibold">{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
+      {lines(node.digest, node.block, context).map((l, i) => <LineRow key={i} line={l} />)}
+    </div>
+  );
+}
+
+function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
+  const text = !available
+    ? "Details: opened from a file, so only the signed record is shown; content is kept in the run directory, for its owner."
+    : !kept.any
+    ? "Details: this run kept no content (it ran with --no-content, or before content was kept); only the signed record is shown."
+    : `Details: ${kept.values.size} kept values match their signed commitments` +
+      (kept.rejected ? `; ${kept.rejected} did not match and are not shown.` : ".");
+  return (
+    <p className="border-b border-neutral-200 bg-violet-50 px-3 py-1 text-xs text-violet-900 dark:border-neutral-800 dark:bg-violet-950 dark:text-violet-200"
+       data-testid="details-note">
+      {text} Hover over a block to see what it did.
+    </p>
   );
 }
 
@@ -168,13 +277,17 @@ function VirtualList<T>({ items, render, keyOf, selected, testId }: {
   );
 }
 
-function StepRow({ node, selected, onSelect }: { node: Node; selected: boolean; onSelect: (d: string) => void }) {
+function StepRow({ node, selected, onSelect, text, onHover, onLeave }: {
+  node: Node; selected: boolean; onSelect: (d: string) => void; text: string | null;
+  onHover: (x: number, y: number) => void; onLeave: () => void;
+}) {
   return (
     <button onClick={() => onSelect(node.digest)} aria-current={selected || undefined}
+      onMouseMove={(e) => onHover(e.clientX, e.clientY)} onMouseLeave={onLeave}
       className={`flex h-full w-full items-center gap-2 px-3 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${
         selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
       <span className="w-24 shrink-0 truncate text-neutral-500">{node.block.edge}</span>
-      <span className="min-w-0 flex-1 truncate">{describe(node.block)}</span>
+      <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
       {node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}
     </button>
   );
@@ -295,7 +408,7 @@ function CoverageBar({ coverage }: { coverage: Coverage }) {
   );
 }
 
-function Detail({ node }: { node: Node }) {
+function Detail({ node, context }: { node: Node; context: Context | null }) {
   const b = node.block;
   if (node.missing) {
     return (
@@ -315,6 +428,12 @@ function Detail({ node }: { node: Node }) {
       <h3 className="mb-1 font-semibold">{b.kind} · {b.edge} #{b.seq}</h3>
       {node.reasons.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1">{node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}</div>
+      )}
+      {context && (
+        <section className="mb-3 rounded border border-violet-200 p-2 dark:border-violet-900" data-testid="what-it-did">
+          <h4 className="mb-1 font-semibold">What it did</h4>
+          {lines(node.digest, b, context, true).map((l, i) => <LineRow key={i} line={l} />)}
+        </section>
       )}
       <dl className="mb-2 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
         <dt className="text-neutral-500">digest</dt><dd className="break-all">{node.digest}</dd>

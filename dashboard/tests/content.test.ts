@@ -1,0 +1,252 @@
+import { describe as group, expect, it } from "vitest";
+import { checkKept, clock, compact, lines, NOTHING_KEPT, readRequest, readResponse, summary, type Context } from "../src/content";
+import { askedBy, sameTool, type Block } from "../src/model";
+import anthropicRun from "./fixtures/content-anthropic.json";
+import openaiRun from "./fixtures/content-openai.json";
+import denyRun from "./fixtures/deny.json";
+
+// Two real recorded runs that kept their content (test data only): the
+// Anthropic SDK with a streamed call then a tool loop, and the OpenAI SDK's loop.
+type Fixture = { bundle: { blocks: Block[] }; key: string; items: { commitment: string; data: string }[] };
+const ANTHROPIC = anthropicRun as unknown as Fixture;
+const OPENAI = openaiRun as unknown as Fixture;
+
+async function context(f: Fixture, kept = true): Promise<{ ctx: Context; at: (kind: string, n?: number) => [string, Block] }> {
+  const { blockDigest } = await import("@agentrust-io/trust-record-verify");
+  const digests = await Promise.all(f.bundle.blocks.map((b) => blockDigest(b)));
+  const blocks = f.bundle.blocks;
+  const ctx: Context = {
+    kept: kept ? await checkKept({ key: f.key, items: f.items }) : NOTHING_KEPT,
+    available: true,
+    byDigest: new Map(digests.map((d, i) => [d, blocks[i] as Block])),
+    askedBy: askedBy(digests, blocks),
+    modelEdge: true,
+  };
+  const at = (kind: string, n = 0): [string, Block] => {
+    const found = blocks.map((b, i) => [digests[i] as string, b] as [string, Block])
+      .filter(([, b]) => b.kind === kind).sort(([, a], [, b]) => a.seq - b.seq)[n];
+    if (!found) throw new Error(`no ${kind} #${n}`);
+    return found;
+  };
+  return { ctx, at };
+}
+
+const line = (all: ReturnType<typeof lines>, label: string) => all.find((l) => l.label === label);
+
+group("checking kept content", () => {
+  it("accepts every kept value of a real run", async () => {
+    const kept = await checkKept({ key: ANTHROPIC.key, items: ANTHROPIC.items });
+    const distinct = new Set(ANTHROPIC.items.map((i) => i.commitment));
+    expect(kept.values.size).toBe(distinct.size);
+    expect(kept.rejected).toBe(0);
+    // The model gateway and cMCP each kept the tool's arguments, under the same
+    // commitment: the equality the "asked for" link rests on.
+    expect(ANTHROPIC.items.length - distinct.size).toBe(1);
+  });
+
+  it("rejects data that was changed, a commitment that was swapped, and the wrong key", async () => {
+    const [a, b] = ANTHROPIC.items as [Fixture["items"][0], Fixture["items"][0]];
+    const changed = { ...a, data: a.data.slice(0, -2) + (a.data.endsWith("AA") ? "AB" : "AA") };
+    const swapped = { commitment: b.commitment, data: a.data };
+    const kept = await checkKept({ key: ANTHROPIC.key, items: [changed, swapped, { commitment: 3 }, b] });
+    expect([...kept.values.keys()]).toEqual([b.commitment]);
+    expect(kept.rejected).toBe(3);
+    const wrong = await checkKept({ key: OPENAI.key, items: ANTHROPIC.items });
+    expect(wrong.values.size).toBe(0);
+    expect(wrong.rejected).toBe(ANTHROPIC.items.length);
+  });
+
+  it("knows when nothing was kept", async () => {
+    expect(await checkKept({ key: null, items: [] })).toEqual(NOTHING_KEPT);
+  });
+});
+
+group("what each block did, Anthropic", () => {
+  it("a tool call: its arguments, and the model call that asked for it", async () => {
+    const { ctx, at } = await context(ANTHROPIC);
+    const [digest, call] = at("tool_call");
+    const all = lines(digest, call, ctx);
+    expect(line(all, "tool")).toEqual({ label: "tool", value: "weather.get", source: "signed" });
+    expect(line(all, "decision")).toEqual({ label: "decision", value: "allow", source: "signed" });
+    expect(line(all, "arguments")).toEqual({ label: "arguments", value: 'city: "Paris", days: 3', source: "kept" });
+    const asker = ctx.byDigest.get(ctx.askedBy.get(digest)!)!;
+    expect(asker.kind).toBe("model_call");
+    expect(line(all, "asked for by")?.source).toBe("derived");
+    expect(line(all, "time")?.source).toBe("signed");
+  });
+
+  it("a tool result: what came back, and how long after its call", async () => {
+    const { ctx, at } = await context(ANTHROPIC);
+    const [digest, result] = at("tool_result");
+    const [, call] = at("tool_call");
+    const all = lines(digest, result, ctx);
+    expect(line(all, "status")?.value).toBe("ok");
+    expect(line(all, "result")?.source).toBe("kept");
+    expect(line(all, "result")?.value).toMatch(/Paris/);
+    const gap = result.t.observed_at - call.t.observed_at;
+    expect(line(all, "came")).toEqual({ label: "came", value: `${gap} ms after its call (cmcp's clock)`, source: "derived" });
+  });
+
+  it("model calls: what was sent, what it asked for, what it answered, signed duration", async () => {
+    const { ctx, at } = await context(ANTHROPIC);
+    // #0 streamed (fake-tool), #1 the loop's tool request, #2 the loop's answer.
+    const [d0, streamed] = at("model_call", 0);
+    const first = lines(d0, streamed, ctx);
+    expect(line(first, "sent")?.value).toBe("hi");
+    expect(line(first, "answered")?.value).toBe("Let me look.");
+    expect(line(first, "took")?.source).toBe("signed");
+    const [d1, asking] = at("model_call", 1);
+    const second = lines(d1, asking, ctx);
+    expect(line(second, "sent")?.value).toBe("Weather in Paris?");
+    expect(line(second, "asked for weather_get")).toEqual(
+      { label: "asked for weather_get", value: 'city: "Paris", days: 3', source: "kept" });
+    const [d2, answering] = at("model_call", 2);
+    const third = lines(d2, answering, ctx);
+    expect(line(third, "sent")?.value).toMatch(/^tool result handed back: /);
+    expect(line(third, "answered")?.value).toMatch(/^Done\. The tool said: /);
+  });
+
+  it("the step list reads the content", async () => {
+    const { ctx, at } = await context(ANTHROPIC);
+    expect(summary(at("tool_call")[1], ctx)).toBe('weather.get(city: "Paris", days: 3): allow');
+    expect(summary(at("model_call", 1)[1], ctx)).toBe('fake-agent asks for weather_get(city: "Paris", days: 3)');
+    expect(summary(at("model_call", 2)[1], ctx)).toMatch(/^fake-agent answers: Done\. The tool said: /);
+  });
+
+  it("without kept content, says so and still shows the signed facts", async () => {
+    const { ctx, at } = await context(ANTHROPIC, false);
+    const [digest, call] = at("tool_call");
+    const all = lines(digest, call, ctx);
+    expect(line(all, "arguments")).toEqual({ label: "arguments", value: "not kept", source: null });
+    expect(line(all, "tool")?.source).toBe("signed");
+    expect(summary(call, ctx)).toBeNull();
+    expect(lines(digest, call, { ...ctx, available: false }).find((l) => l.label === "arguments")?.value)
+      .toBe("not available: opened from a file");
+  });
+});
+
+group("a tool call no model asked for", () => {
+  it("says so, rather than naming a model call", async () => {
+    // The deny run's agent called admin.delete itself; the model never asked.
+    const deny = { bundle: denyRun, key: "", items: [] } as unknown as Fixture;
+    const { ctx, at } = await context(deny, false);
+    const [digest, call] = at("tool_call", 1);
+    expect(call.body.tool).toBe("admin.delete");
+    expect(ctx.askedBy.has(digest)).toBe(false);
+    expect(line(lines(digest, call, ctx), "asked for by")).toEqual({
+      label: "asked for by", value: "no recorded model call asked for these exact arguments", source: "derived" });
+    expect(line(lines(digest, call, { ...ctx, modelEdge: false }), "asked for by")).toBeUndefined();
+  });
+});
+
+group("what each block did, OpenAI", () => {
+  it("reads Chat Completions requests and replies, and links the tool call", async () => {
+    const { ctx, at } = await context(OPENAI);
+    const [d0, asking] = at("model_call", 0);
+    expect(line(lines(d0, asking, ctx), "sent")?.value).toBe("Weather in Paris?");
+    const [digest] = at("tool_call");
+    expect(ctx.askedBy.get(digest)).toBe(d0);
+    const [d1, answering] = at("model_call", 1);
+    const last = lines(d1, answering, ctx);
+    expect(line(last, "sent")?.value).toMatch(/^tool result handed back: /);
+    expect(line(last, "answered")?.value).toMatch(/^Done\. The tool said: /);
+  });
+});
+
+group("pieces", () => {
+  it("matches tool names as MCP clients spell them, and nothing looser", () => {
+    expect(sameTool("mcp__cmcp__weather_current", "weather.current")).toBe(true);
+    expect(sameTool("weather_get", "weather.get")).toBe(true);
+    expect(sameTool("weather.get", "weather.get")).toBe(true);
+    expect(sameTool("mcp__other__weather_get", "weather.current")).toBe(false);
+    expect(sameTool("get_weather", "weather.get")).toBe(false);
+    expect(sameTool("evil__weather_get", "weather.get")).toBe(false); // only the MCP prefix is dropped
+  });
+
+  it("pairs repeated identical requests with calls in chain order, one each", () => {
+    const b = (kind: string, edge: string, seq: number, body: object) =>
+      ({ kind, edge, seq, prev: null, parents: [], t: { observed_at: 0 }, body }) as unknown as Block;
+    const ask = { requested_tools: [{ tool: "t_x", args: "hmac-sha256:a" }] };
+    const call = { tool: "t.x", args: "hmac-sha256:a", decision: "allow" };
+    const blocks = [b("model_call", "model-gateway", 1, ask), b("tool_call", "cmcp", 2, call),
+                    b("model_call", "model-gateway", 0, ask), b("tool_call", "cmcp", 1, call),
+                    b("tool_call", "cmcp", 3, call)];
+    expect([...askedBy(["m1", "c2", "m0", "c1", "c3"], blocks)]).toEqual([["c1", "m0"], ["c2", "m1"]]);
+    // The same tool with other arguments is not linked.
+    const other = [b("model_call", "model-gateway", 0, ask),
+                   b("tool_call", "cmcp", 0, { ...call, args: "hmac-sha256:b" })];
+    expect(askedBy(["m", "c"], other).size).toBe(0);
+  });
+
+  it("reads requests and replies it cannot parse as unreadable, not as something else", () => {
+    const bytes = (s: string) => new TextEncoder().encode(s);
+    expect(readRequest(bytes("not json"))).toEqual({});
+    expect(readResponse(bytes("not json"))).toBeNull();
+    expect(readResponse(bytes('{"type": "error"}'))).toBeNull();
+    expect(compact({ a: 1, b: "x" })).toBe('a: 1, b: "x"');
+  });
+});
+
+group("details from Claude Code's real request shapes", () => {
+  const bytes = (v: unknown) => new TextEncoder().encode(typeof v === "string" ? v : JSON.stringify(v));
+
+  it("reads the user's question even when a system message comes after it", () => {
+    const request = { messages: [
+      { role: "user", content: [{ type: "text", text: "What is the current weather in Paris?" }] },
+      { role: "system", content: [{ type: "text", text: "# Environment ..." }] },
+    ] };
+    expect(readRequest(bytes(request))).toEqual({ asked: "What is the current weather in Paris?" });
+  });
+
+  it("keeps the agent's <system-reminder> context apart from the question, without dropping it", () => {
+    const reminder = "<system-reminder>\nContext the agent adds.\n</system-reminder>";
+    const request = bytes({ messages: [{ role: "user", content: [
+      { type: "text", text: reminder }, { type: "text", text: "What is the current weather in Paris?" },
+    ] }] });
+    expect(readRequest(request)).toEqual({ asked: "What is the current weather in Paris?", context: [reminder] });
+    const block = { kind: "model_call", edge: "model-gateway", seq: 1, prev: null, parents: [],
+                    t: { observed_at: 0 }, body: { model: "m", request: "c0", response: "c1" } } as unknown as Block;
+    const ctx: Context = { kept: { values: new Map([["c0", request]]), rejected: 0, any: true }, available: true,
+                           byDigest: new Map(), askedBy: new Map(), modelEdge: true };
+    expect(line(lines("d", block, ctx), "sent")?.value).toBe(
+      "What is the current weather in Paris? (plus 1 context part the agent added in <system-reminder> tags)");
+    expect(line(lines("d", block, ctx), "agent context")).toBeUndefined(); // the box stays short
+    expect(line(lines("d", block, ctx, true), "agent context")).toEqual(
+      { label: "agent context", value: reminder, source: "kept" }); // the panel shows it whole
+  });
+
+  it("reads cached input tokens from a streamed or a whole reply", () => {
+    const stream = [
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":2,"cache_read_input_tokens":3307}}}',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}',
+    ].join("\n\n") + "\n\n";
+    expect(readResponse(bytes(stream))).toEqual({ text: "Hi", tools: [], cached: 3307 });
+    const whole = { type: "message", content: [{ type: "text", text: "Hi" }],
+                    usage: { input_tokens: 2, cache_read_input_tokens: 12 } };
+    expect(readResponse(bytes(whole))?.cached).toBe(12);
+    const openai = { choices: [{ message: { content: "Hi" } }], usage: { prompt_tokens_details: { cached_tokens: 7 } } };
+    expect(readResponse(bytes(openai))?.cached).toBe(7);
+    expect(readResponse(bytes({ type: "message", content: [] }))?.cached).toBeUndefined();
+  });
+
+  it("shows the signed token counts as reported, and the cached count from the kept reply", () => {
+    const reply = bytes({ type: "message", content: [{ type: "text", text: "Hi" }],
+                          usage: { input_tokens: 2, output_tokens: 59, cache_read_input_tokens: 3307 } });
+    const block = { kind: "model_call", edge: "model-gateway", seq: 1, prev: null, parents: [],
+                    t: { observed_at: 0 }, body: { model: "m", request: "c0", response: "c1",
+                                                   usage: { input_tokens: 2, output_tokens: 59 } } } as unknown as Block;
+    const ctx: Context = { kept: { values: new Map([["c1", reply]]), rejected: 0, any: true }, available: true,
+                           byDigest: new Map(), askedBy: new Map(), modelEdge: true };
+    const all = lines("d", block, ctx);
+    expect(line(all, "tokens")).toEqual({ label: "tokens", source: "signed",
+                                          value: "input 2, output 59, as the provider reported them" });
+    expect(line(all, "cached input")).toEqual({ label: "cached input", source: "kept",
+                                                value: "3307 tokens read from the provider's cache" });
+  });
+
+  it("gives times to the millisecond with the viewer's offset from UTC", () => {
+    expect(clock(Date.UTC(2026, 10, 22, 8, 5, 29, 250))).toMatch(
+      /^2026-11-2[12] \d\d:\d\d:29\.250 UTC[+-]\d\d:\d\d$/);
+    expect(clock("x")).toBe("unknown");
+  });
+});

@@ -8,6 +8,7 @@ instead of Playwright's own.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -360,3 +361,59 @@ def test_a_missing_block_is_drawn_as_a_placeholder(page: Any, recorded: pathlib.
     page.get_by_test_id("steps").get_by_text("a block the run refers to, not in it").click()
     assert "A block that is not in the run" in page.get_by_test_id("detail").inner_text()
     assert page.problems == []
+
+
+# ── Details ──────────────────────────────────────────────────────────────────
+
+
+def _hover_box(page: Any, has_text: str) -> str:
+    page.locator(".react-flow__node").filter(has_text=has_text).first.hover()
+    box = page.get_by_test_id("info-box")
+    sync_api.expect(box).to_be_visible(timeout=5000)
+    return box.inner_text()
+
+
+def test_details_show_what_each_block_did_from_checked_content(page: Any,
+                                                              setup: dict[str, Any]) -> None:
+    directory = _go(setup, [["loop", "fake-agent"]]).directory
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("details").click()
+        note = page.get_by_test_id("details-note")
+        sync_api.expect(note).to_contain_text("kept values match their signed commitments")
+        call = _hover_box(page, "tool_call")
+        assert 'city: "Paris", days: 3' in call and "matches record" in call
+        assert "asked for by" in call and "have the same commitment, so they are identical" in call
+        result = _hover_box(page, "tool_result")
+        assert "after its call (cmcp's clock)" in result
+        steps = page.get_by_test_id("steps").inner_text()
+        assert 'weather.get(city: "Paris", days: 3): allow' in steps
+        assert page.locator(".react-flow__edge-text", has_text="asked for this").count() == 1
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_details_never_show_content_that_does_not_match(page: Any, setup: dict[str, Any]) -> None:
+    directory = _go(setup, [["loop", "fake-agent"]]).directory
+    kept = directory / "content" / "cmcp.jsonl"
+    lines = [json.loads(line) for line in kept.read_text().splitlines()]
+    forged = base64.urlsafe_b64encode(b'{"city":"London","days":3}').decode().rstrip("=")
+    lines[0]["data"] = forged  # the tool call's arguments, rewritten on disk
+    kept.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("details").click()
+        sync_api.expect(page.get_by_test_id("details-note")).to_contain_text(
+            "1 did not match and are not shown")
+        box = _hover_box(page, "tool_call")
+        assert "London" not in box and "London" not in page.locator("body").inner_text()
+        # The model gateway kept the same arguments under the same commitment, so
+        # they still show, from its copy.
+        assert 'city: "Paris", days: 3' in box
+    finally:
+        stop()

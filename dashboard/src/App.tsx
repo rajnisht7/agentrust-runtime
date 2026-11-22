@@ -95,7 +95,7 @@ export function App() {
       </aside>
       <main className="min-w-0 flex-1">
         {run ? (
-          <RunView key={opened ? `file:${openCount}` : `run:${selected}`} run={run} />
+          <RunView key={opened ? `file:${openCount}` : `run:${selected}`} run={run} served={SERVED && !opened} />
         ) : (
           <p className="p-6 text-sm text-neutral-500">
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.

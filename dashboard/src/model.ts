@@ -27,7 +27,7 @@ export interface Block {
   kind: string;
   prev: string | null;
   parents: string[];
-  t: { observed_at: number };
+  t: { observed_at: number; duration_ms?: number };
   body: Record<string, unknown>;
   provenance?: Record<string, string>;
   sig?: { kid?: string };
@@ -75,7 +75,7 @@ export interface Link {
   /** "chain": the edge's own previous block; "parent": a block of another edge
    * (both signed). "gap": not a link at all, but where the record has a hole:
    * missing blocks, a missed heartbeat, a silence. */
-  type: "chain" | "parent" | "gap";
+  type: "chain" | "parent" | "gap" | "derived";
   label?: string;
   severity?: Severity;
 }
@@ -317,8 +317,11 @@ export function layout(
     rank.set(d, Math.max(0, Math.min(...children) - 1));
   }
   const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(laneCompare);
-  // Ties (same rank and lane) keep a stable order: by seq, then as given.
+  // Blocks the links leave unordered (the same rank) follow the edges' clocks,
+  // then lane, seq and input order, so the list reads as the run went; the
+  // ranks themselves never use a clock.
   const given = new Map([...all.keys()].map((d, i) => [d, i]));
+  const at = (b: Block) => (typeof b.t?.observed_at === "number" ? b.t.observed_at : 0);
   const nodes = order
     .filter((d) => visible(d))
     .map((d) => {
@@ -327,7 +330,7 @@ export function layout(
       const m = missing.get(d);
       return m ? { ...node, missing: m.kind } : node;
     })
-    .sort((a, b) => a.rank - b.rank || a.lane - b.lane || a.block.seq - b.block.seq
+    .sort((a, b) => a.rank - b.rank || at(a.block) - at(b.block) || a.lane - b.lane || a.block.seq - b.block.seq
                     || (given.get(a.digest) as number) - (given.get(b.digest) as number));
   return { lanes, nodes, links };
 }
@@ -362,6 +365,47 @@ export function quietGaps(report: RunReport | null, digests: string[], blocks: B
   // heartbeat says more; drawing both would put one label over the other.
   const hard = new Set(gaps.filter((g) => g.severity === "hard").map((g) => `${g.from}>${g.to}`));
   return gaps.filter((g) => g.severity === "hard" || !hard.has(`${g.from}>${g.to}`));
+}
+
+/** A tool name as the model and as cMCP spell it, compared: an MCP client
+ * prefix ("mcp__<server>__") dropped and dots read as underscores, so Claude
+ * Code's "mcp__cmcp__weather_current" is cMCP's "weather.current". */
+export function sameTool(requested: string, called: string): boolean {
+  const plain = (name: string) => name.replace(/^mcp__.+?__/, "").replaceAll(".", "_");
+  return plain(requested) === plain(called);
+}
+
+/**
+ * Which model call asked for each tool call, derived: the model call's
+ * requested arguments and the tool call's arguments have the same keyed
+ * commitment (so they are identical) and the tool names correspond. When the
+ * same arguments are asked for more than once, the k-th request is paired with
+ * the k-th call, each in its own edge's signed chain order.
+ */
+export function askedBy(digests: string[], blocks: Block[]): Map<string, string> {
+  const requests: { digest: string; tool: string; args: string }[] = [];
+  const calls: { digest: string; tool: string; args: string }[] = [];
+  const order = blocks.map((b, i) => [b, digests[i] as string] as const)
+    .sort(([a], [b]) => a.seq - b.seq);
+  for (const [b, d] of order) {
+    if (b.kind === "model_call" && Array.isArray(b.body?.requested_tools)) {
+      for (const t of b.body.requested_tools as { tool?: unknown; args?: unknown }[]) {
+        if (typeof t.tool === "string" && typeof t.args === "string") requests.push({ digest: d, tool: t.tool, args: t.args });
+      }
+    } else if (b.kind === "tool_call" && typeof b.body?.tool === "string" && typeof b.body?.args === "string") {
+      calls.push({ digest: d, tool: b.body.tool, args: b.body.args });
+    }
+  }
+  const pairs = new Map<string, string>();
+  const used = new Set<number>();
+  for (const call of calls) {
+    const i = requests.findIndex((r, j) => !used.has(j) && r.args === call.args && sameTool(r.tool, call.tool));
+    if (i >= 0) {
+      used.add(i);
+      pairs.set(call.digest, (requests[i] as { digest: string }).digest);
+    }
+  }
+  return pairs;
 }
 
 /** Verify a run: once per change to its blocks. */
@@ -422,6 +466,8 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
   const keep = new Set([...verified.incidents.flatMap((i) => (i.block ? [i.block] : [])),
                         ...gaps.flatMap((g) => [g.from, g.to])]);
   const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep);
+  const asked = [...askedBy(verified.digests, verified.blocks)].map(([call, model]): Link => (
+    { from: model, to: call, type: "derived", label: "asked for this (same arguments)" }));
   const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
   const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
   return {
@@ -429,7 +475,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
     lanes,
     nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest),
                                 reasons: reasons.get(n.digest) ?? [] })),
-    links: [...links, ...gaps],
+    links: [...links, ...gaps, ...asked],
   };
 }
 
