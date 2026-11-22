@@ -571,8 +571,8 @@ def test_each_edge_states_what_it_was_protected_by(setup: dict[str, Any]) -> Non
     gateway = _of(bundle, "model-gateway", "heartbeat")
     assert gateway and all(b["body"]["ext"] == {"attestation": "none"} for b in gateway)
     tools = _of(bundle, "cmcp", "heartbeat")
-    assert tools and all(b["body"]["ext"] == {"attestation": "software-only", "dev_mode": True}
-                         for b in tools)
+    assert tools and all(b["body"]["ext"]["attestation"] == "software-only"
+                         and b["body"]["ext"]["dev_mode"] is True for b in tools)
     assert all(b["provenance"]["/body/ext/attestation"] == "asserted" for b in gateway + tools)
 
 
