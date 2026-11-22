@@ -61,6 +61,9 @@ export interface Node {
   block: Block;
   lane: number;
   rank: number;
+  /** A block the run refers to but does not hold: "prev" (its edge's chain has a
+   * gap) or "parent" (another edge's block that is not there). */
+  missing?: "prev" | "parent";
   signals: Signal[];
   /** Signals and decisions on this block, as in the incident list. */
   reasons: Reason[];
@@ -69,8 +72,12 @@ export interface Node {
 export interface Link {
   from: string;
   to: string;
-  /** "chain": the edge's own previous block; "parent": a block of another edge. */
-  type: "chain" | "parent";
+  /** "chain": the edge's own previous block; "parent": a block of another edge
+   * (both signed). "gap": not a link at all, but where the record has a hole:
+   * missing blocks, a missed heartbeat, a silence. */
+  type: "chain" | "parent" | "gap";
+  label?: string;
+  severity?: Severity;
 }
 
 export type Severity = "failure" | "hard" | "info";
@@ -211,30 +218,65 @@ export function layout(
   digests: string[],
   blocks: Block[],
   hide: ReadonlySet<string> = new Set(),
+  keep: ReadonlySet<string> = new Set(),
 ): { lanes: string[]; nodes: Omit<Node, "signals" | "reasons">[]; links: Link[] } {
   const byDigest = new Map<string, Block>();
   digests.forEach((d, i) => {
     if (!byDigest.has(d)) byDigest.set(d, blocks[i] as Block);
   });
-  const visible = (d: string) => !hide.has((byDigest.get(d) as Block).kind);
+  // A block the run refers to but does not hold gets a placeholder: in the
+  // chain's place for a missing prev (after the edge's last block present
+  // before it), beside the block naming it for a missing parent.
+  const missing = new Map<string, { block: Block; kind: "prev" | "parent"; after: string | null; label: string }>();
+  const bySeq = new Map<string, [number, string][]>();
+  for (const [d, b] of byDigest) bySeq.set(b.edge, [...(bySeq.get(b.edge) ?? []), [b.seq, d]]);
+  for (const list of bySeq.values()) list.sort((x, y) => x[0] - y[0]);
+  for (const [, b] of byDigest) {
+    if (b.prev && !byDigest.has(b.prev) && !missing.has(b.prev)) {
+      const earlier = (bySeq.get(b.edge) ?? []).filter(([seq]) => seq < b.seq).at(-1);
+      const count = b.seq - (earlier ? earlier[0] + 1 : 0);
+      missing.set(b.prev, {
+        block: { edge: b.edge, seq: b.seq - 0.5, kind: "missing", prev: null, parents: [], t: { observed_at: 0 }, body: {} },
+        kind: "prev",
+        after: earlier?.[1] ?? null,
+        label: count > 0 ? `${count} block${count === 1 ? "" : "s"} missing from ${b.edge}` : "its previous block is not in the run",
+      });
+    }
+    for (const p of b.parents ?? []) {
+      if (!byDigest.has(p) && !missing.has(p)) {
+        missing.set(p, {
+          block: { edge: b.edge, seq: b.seq - 0.5, kind: "missing", prev: null, parents: [], t: { observed_at: 0 }, body: {} },
+          kind: "parent", after: null, label: "",
+        });
+      }
+    }
+  }
+  const all = new Map<string, Block>([...byDigest, ...[...missing].map(([d, m]) => [d, m.block] as const)]);
+  const visible = (d: string) => missing.has(d) || keep.has(d) || !hide.has((all.get(d) as Block).kind);
   const outgoing = (d: string): [string, Link["type"]][] => {
-    const b = byDigest.get(d) as Block;
+    const gap = missing.get(d);
+    if (gap) return gap.after ? [[gap.after, "gap"]] : [];
+    const b = all.get(d) as Block;
     const out: [string, Link["type"]][] = [];
-    if (b.prev && b.prev !== d && byDigest.has(b.prev)) out.push([b.prev, "chain"]);
-    for (const p of b.parents ?? []) if (byDigest.has(p) && p !== d) out.push([p, "parent"]);
+    if (b.prev && b.prev !== d && all.has(b.prev)) out.push([b.prev, "chain"]);
+    for (const p of b.parents ?? []) if (all.has(p) && p !== d) out.push([p, "parent"]);
     return out;
   };
   // Order every block so a block comes after all it links to (Kahn's algorithm,
   // iterative: a chain can be 100,000 blocks long).
   const waiting = new Map<string, number>();
   const dependents = new Map<string, string[]>();
-  for (const d of byDigest.keys()) {
+  for (const d of all.keys()) {
     const out = outgoing(d);
     waiting.set(d, out.length);
-    for (const [to] of out) dependents.set(to, [...(dependents.get(to) ?? []), d]);
+    for (const [to] of out) {
+      const list = dependents.get(to);
+      if (list) list.push(d);
+      else dependents.set(to, [d]);
+    }
   }
   const order: string[] = [];
-  const ready = [...byDigest.keys()].filter((d) => waiting.get(d) === 0);
+  const ready = [...all.keys()].filter((d) => waiting.get(d) === 0);
   while (ready.length) {
     const d = ready.pop() as string;
     order.push(d);
@@ -245,7 +287,7 @@ export function layout(
     }
   }
   const placed = new Set(order);
-  for (const d of byDigest.keys()) if (!placed.has(d)) order.push(d); // only a malformed run
+  for (const d of all.keys()) if (!placed.has(d)) order.push(d); // only a malformed run
   // Links between visible blocks, passing through hidden ones.
   const reach = new Map<string, [string, Link["type"]][]>();
   const rank = new Map<string, number>();
@@ -255,7 +297,7 @@ export function layout(
     for (const [to, type] of outgoing(d)) {
       const through = visible(to) ? [[to, type] as [string, Link["type"]]] : (reach.get(to) ?? []);
       for (const [t, ty] of through) {
-        const kind = type === "parent" || ty === "parent" ? "parent" : "chain";
+        const kind = type === "gap" ? "gap" : type === "parent" || ty === "parent" ? "parent" : "chain";
         if (targets.get(t) !== "chain") targets.set(t, kind);
       }
     }
@@ -263,20 +305,63 @@ export function layout(
     reach.set(d, list);
     if (!visible(d)) continue;
     rank.set(d, Math.max(-1, ...list.map(([t]) => rank.get(t) ?? -1)) + 1);
-    for (const [t, type] of list) links.push({ from: t, to: d, type });
+    const gap = missing.get(d);
+    for (const [t, type] of list) {
+      links.push(type === "gap" ? { from: t, to: d, type, label: gap?.label, severity: "failure" } : { from: t, to: d, type });
+    }
+  }
+  // A missing parent sits just before the first block that names it.
+  for (const [d, m] of missing) {
+    if (m.kind !== "parent") continue;
+    const children = (dependents.get(d) ?? []).map((c) => rank.get(c) ?? 1);
+    rank.set(d, Math.max(0, Math.min(...children) - 1));
   }
   const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(laneCompare);
   // Ties (same rank and lane) keep a stable order: by seq, then as given.
-  const given = new Map([...byDigest.keys()].map((d, i) => [d, i]));
+  const given = new Map([...all.keys()].map((d, i) => [d, i]));
   const nodes = order
     .filter((d) => visible(d))
     .map((d) => {
-      const block = byDigest.get(d) as Block;
-      return { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
+      const block = all.get(d) as Block;
+      const node = { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
+      const m = missing.get(d);
+      return m ? { ...node, missing: m.kind } : node;
     })
     .sort((a, b) => a.rank - b.rank || a.lane - b.lane || a.block.seq - b.block.seq
                     || (given.get(a.digest) as number) - (given.get(b.digest) as number));
   return { lanes, nodes, links };
+}
+
+/**
+ * Where the record goes quiet, from the signal facts: a missed heartbeat runs
+ * from the edge's block before the gap to the block after it (or, for an edge
+ * silent at the end, from its last block to run_end); a silence from the block
+ * before to the block after.
+ */
+export function quietGaps(report: RunReport | null, digests: string[], blocks: Block[]): Link[] {
+  const at = new Map(digests.map((d, i) => [d, blocks[i] as Block]));
+  const last = new Map<string, [number, string]>();
+  for (const [d, b] of at) if (!last.has(b.edge) || b.seq > (last.get(b.edge) as [number, string])[0]) last.set(b.edge, [b.seq, d]);
+  const seconds = (ms: unknown) => (typeof ms === "number" ? `${Math.round(ms / 1000)} s` : "a while");
+  const gaps: Link[] = [];
+  for (const s of (report?.signals ?? []) as Signal[]) {
+    const to = s.block;
+    const block = typeof to === "string" ? at.get(to) : undefined;
+    if (!block || typeof to !== "string") continue;
+    if (s.signal === "heartbeat_missed") {
+      const edge = typeof s.edge === "string" ? s.edge : block.edge;
+      const from = edge === block.edge ? block.prev : last.get(edge)?.[1];
+      if (from && at.has(from)) {
+        gaps.push({ from, to, type: "gap", severity: "hard", label: `no heartbeat from ${edge} for ${seconds(s.gap_ms)}` });
+      }
+    } else if (s.signal === "silence" && typeof s.after === "string" && at.has(s.after)) {
+      gaps.push({ from: s.after, to, type: "gap", severity: "info", label: `silence for ${seconds(s.gap_ms)}` });
+    }
+  }
+  // Where a missed heartbeat and a silence span the same two blocks, the missed
+  // heartbeat says more; drawing both would put one label over the other.
+  const hard = new Set(gaps.filter((g) => g.severity === "hard").map((g) => `${g.from}>${g.to}`));
+  return gaps.filter((g) => g.severity === "hard" || !hard.has(`${g.from}>${g.to}`));
 }
 
 /** Verify a run: once per change to its blocks. */
@@ -331,7 +416,12 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 /** The graph and step list of a verified run, with some kinds hidden. */
 export function view(verified: Verified, hide: ReadonlySet<string> = new Set()): Analysis {
-  const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide);
+  // Blocks with incidents, and the ends of each gap, are drawn even when their
+  // kind is hidden: a missed heartbeat is often found on a heartbeat.
+  const gaps = quietGaps(verified.report, verified.digests, verified.blocks);
+  const keep = new Set([...verified.incidents.flatMap((i) => (i.block ? [i.block] : [])),
+                        ...gaps.flatMap((g) => [g.from, g.to])]);
+  const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep);
   const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
   const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
   return {
@@ -339,7 +429,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
     lanes,
     nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest),
                                 reasons: reasons.get(n.digest) ?? [] })),
-    links,
+    links: [...links, ...gaps],
   };
 }
 
@@ -400,6 +490,8 @@ export function describe(block: Block): string {
       return `result: ${str(body.status)}`;
     case "heartbeat":
       return "heartbeat";
+    case "missing":
+      return "a block the run refers to, not in it";
     default:
       return block.kind.replaceAll("_", " ");
   }

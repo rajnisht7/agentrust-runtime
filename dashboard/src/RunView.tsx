@@ -296,6 +296,19 @@ function CoverageBar({ coverage }: { coverage: Coverage }) {
 
 function Detail({ node }: { node: Node }) {
   const b = node.block;
+  if (node.missing) {
+    return (
+      <div data-testid="detail">
+        <h3 className="mb-1 font-semibold text-red-700 dark:text-red-400">A block that is not in the run</h3>
+        <p>
+          {node.missing === "prev" ? `The next block on ${b.edge} names it as its previous block`
+                                   : "A block names it as a parent"}, but the run does not hold it: it was
+          lost, removed, or never written. Only its digest is known.
+        </p>
+        <p className="mt-1 break-all font-mono text-[11px]">{node.digest}</p>
+      </div>
+    );
+  }
   return (
     <div data-testid="detail">
       <h3 className="mb-1 font-semibold">{b.kind} · {b.edge} #{b.seq}</h3>

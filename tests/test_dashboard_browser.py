@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -255,8 +256,10 @@ def test_export_waits_for_the_end_of_a_live_run(page: Any, recorded: pathlib.Pat
 # ── A long run ───────────────────────────────────────────────────────────────
 
 
-def _long_run(path: pathlib.Path, calls: int) -> None:
-    """A valid signed run of *calls* model calls, written as a bundle."""
+def _long_run(path: pathlib.Path, calls: int, *, pause_after: int | None = None,
+              heartbeat: dict[str, int] | None = None) -> None:
+    """A valid signed run of *calls* model calls, written as a bundle; with
+    *pause_after*, the edge goes quiet for 1.3 s after that many calls."""
     from agentrust_trace.contract import contract_digest
     from agentrust_trace.edge import RunContext, new_commitment_key, start_run
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -266,9 +269,12 @@ def _long_run(path: pathlib.Path, calls: int) -> None:
     from agentrust_runtime.run import prepare_contract
 
     wrapper, edge_key, requester = (Ed25519PrivateKey.generate() for _ in range(3))
-    contract = prepare_contract({"requester": {"id": "workload:test"},
-                                 "task": {"statement_commitment": "sha256:" + "1" * 64}},
-                                requester, {"wrapper": wrapper, "model-gateway": edge_key})
+    template: dict[str, Any] = {"requester": {"id": "workload:test"},
+                                "task": {"statement_commitment": "sha256:" + "1" * 64}}
+    if heartbeat:
+        template["heartbeat"] = heartbeat
+    keys = {"wrapper": wrapper, "model-gateway": edge_key}
+    contract = prepare_contract(template, requester, keys)
     blocks: list[dict[str, Any]] = []
     chain = start_run(wrapper, contract=contract_digest(contract), sink=blocks.append)
     context = RunContext(run_id=chain.run_id, edge_key=edge_key,
@@ -276,6 +282,8 @@ def _long_run(path: pathlib.Path, calls: int) -> None:
                          every_seconds=3600, every_blocks=10**9)
     edge = ModelEdge(context, sink=blocks.append, timer=False)
     for i in range(calls):
+        if i == pause_after:
+            time.sleep(1.3)
         edge.record(b"q%d" % i, b"r", Observation(model="m"))
     chain.append("run_end", {"outcome": "completed"})
     path.write_text(json.dumps({"contract": contract, "blocks": blocks}))
@@ -301,4 +309,46 @@ def test_a_long_run_draws_a_window_and_renders_only_rows_in_view(page: Any,
     window = page.get_by_test_id("graph-window")
     sync_api.expect(window).not_to_contain_text("positions 0 to", timeout=5000)
     assert page.get_by_test_id("steps").locator("li").count() < 60
+    assert page.problems == []
+
+
+# ── Gaps drawn on the graph ──────────────────────────────────────────────────
+
+
+def _gap_labels(page: Any) -> list[str]:
+    return [t.strip() for t in page.locator(".react-flow__edge-text").all_text_contents()]
+
+
+def test_a_missed_heartbeat_is_drawn_where_the_edge_went_quiet(page: Any,
+                                                              tmp_path: pathlib.Path) -> None:
+    """A real pause: the verifier in the page finds it from the blocks alone."""
+    bundle = tmp_path / "quiet.json"
+    _long_run(bundle, 3, pause_after=2, heartbeat={"every_seconds": 1, "missed_after": 1})
+    page.goto((STATIC / "index.html").as_uri())
+    page.get_by_test_id("open-bundle").set_input_files(str(bundle))
+    state, text = _status(page)
+    assert state == "hard" and text.startswith("Hard rule fired")
+    labels = _gap_labels(page)
+    quiet = re.compile(r"no heartbeat from model-gateway for \d+ s")
+    assert any(quiet.fullmatch(label) for label in labels), labels
+    # The silence over the same two blocks is folded into the missed heartbeat.
+    assert not any(label.startswith("silence") for label in labels), labels
+    assert page.problems == []
+
+
+def test_a_missing_block_is_drawn_as_a_placeholder(page: Any, recorded: pathlib.Path,
+                                                   tmp_path: pathlib.Path) -> None:
+    bundle = json.loads((recorded / "bundle.json").read_text())
+    bundle["blocks"] = [b for b in bundle["blocks"] if not (b["edge"] == "cmcp" and b["seq"] == 1)]
+    bundle["report"] = None
+    cut = tmp_path / "cut.json"
+    cut.write_text(json.dumps(bundle))
+    page.goto((STATIC / "index.html").as_uri())
+    page.get_by_test_id("open-bundle").set_input_files(str(cut))
+    assert _status(page)[0] == "failed"
+    assert "1 block missing from cmcp" in _gap_labels(page)
+    hole = page.locator(".react-flow__node", has_text="missing block")
+    assert hole.count() == 1
+    page.get_by_test_id("steps").get_by_text("a block the run refers to, not in it").click()
+    assert "A block that is not in the run" in page.get_by_test_id("detail").inner_text()
     assert page.problems == []

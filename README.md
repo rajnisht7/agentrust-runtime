@@ -65,6 +65,12 @@ never says a run is safe. The coverage bar shows the tier and which pinned edges
 wrote blocks; in the quick tier, the agent's own tools (shell, files, web) are
 not observed.
 
+Holes in the record are drawn on the graph itself, never as links: a block the
+run refers to but does not hold gets a dashed placeholder (with how many blocks
+are missing from that chain), and a missed heartbeat or a silence is a dotted,
+labelled marker between the blocks on either side. Blocks at a gap or with an
+incident are drawn even when heartbeats are hidden.
+
 The Incidents tab lists what deserves attention, in the order the run happened:
 problems with the record, every signal, and every action not simply allowed (a
 policy `deny` is a hard rule; `step_up`, `defer`, `redact`, `advisory_deny` and a

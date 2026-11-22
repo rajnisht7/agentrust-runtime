@@ -12,6 +12,29 @@ import {
 import { useEffect, useMemo, useRef } from "react";
 import { describe, type Analysis } from "./model";
 
+const GAP_ROOM = 270;
+const GAP_COLOUR = { failure: "#b91c1c", hard: "#dc2626", info: "#d97706" } as const;
+
+/** A block the run refers to but does not hold. */
+function placeholder(digest: string, x: number, y: number, missing: "prev" | "parent"): FlowNode {
+  return {
+    id: digest,
+    position: { x, y },
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    draggable: false,
+    data: {
+      label: (
+        <div className="text-left text-[11px] leading-tight text-red-700 dark:text-red-400">
+          <div className="font-semibold">missing {missing === "parent" ? "parent" : "block"}</div>
+          <div className="truncate font-mono">{digest.slice(0, 19)}…</div>
+        </div>
+      ),
+    },
+    style: { width: 170, borderStyle: "dashed", borderWidth: 2, borderColor: "#b91c1c" },
+  };
+}
+
 /** Pans to a block chosen elsewhere (the step or incident list) when it is out of view. */
 function Follow({ selected, focus }: { selected: string | null; focus: { id: string }[] }) {
   const flow = useReactFlow();
@@ -86,21 +109,35 @@ export function Graph({ analysis, selected, highlight, onSelect }: {
     }
     const inWindow = new Set(within.map((n) => n.digest));
     const offset = shown?.[0] ?? 0; // positions start at the window's first step
+    // Room for a gap's label: each step a gap leads into moves right by GAP_ROOM,
+    // and so does everything after it.
+    const rankOf = new Map(within.map((n) => [n.digest, n.rank]));
+    const gapRanks = [...new Set(analysis.links.flatMap((l) => {
+      const from = rankOf.get(l.from);
+      const to = rankOf.get(l.to);
+      return l.type === "gap" && from !== undefined && to !== undefined && to > from ? [to] : [];
+    }))].sort((a, b) => a - b);
+    const xOf = (rank: number) => {
+      let room = 0;
+      for (const r of gapRanks) if (r <= rank) room += GAP_ROOM;
+      return (rank - offset) * X + room;
+    };
     const end = analysis.open
       ? [{
           id: "open-end",
-          position: { x: ((within.at(-1)?.rank ?? 0) + 1 - offset) * X, y: 0 },
+          position: { x: xOf((within.at(-1)?.rank ?? 0) + 1), y: 0 },
           data: { label: "no run_end" },
           draggable: false,
           style: { border: "2px dashed #b91c1c", color: "#b91c1c", fontSize: 11, width: 150 },
         }]
       : [];
     const blocks: FlowNode[] = within.map((n) => {
+      if (n.missing) return placeholder(n.digest, xOf(n.rank), n.lane * Y + (n.missing === "parent" ? Y / 2 : 0), n.missing);
       const signalled = n.reasons.length > 0;
       const hard = n.reasons.some((r) => r.severity !== "info");
       return {
         id: n.digest,
-        position: { x: (n.rank - offset) * X, y: n.lane * Y },
+        position: { x: xOf(n.rank), y: n.lane * Y },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         data: {
@@ -124,12 +161,25 @@ export function Graph({ analysis, selected, highlight, onSelect }: {
         },
       };
     });
-    const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) => ({
-      id: `${l.from}>${l.to}`,
-      source: l.from,
-      target: l.to,
-      style: { stroke: l.type === "chain" ? "#a3a3a3" : "#2563eb", strokeWidth: l.type === "chain" ? 1 : 1.5 },
-    }));
+    const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) =>
+      l.type === "gap"
+        ? {
+            // Not a link: a hole in the record, drawn dotted and labelled so it is
+            // never mistaken for one.
+            id: `gap:${l.from}>${l.to}:${l.label}`,
+            source: l.from,
+            target: l.to,
+            label: l.label,
+            labelStyle: { fontSize: 11, fill: GAP_COLOUR[l.severity ?? "info"] },
+            labelBgStyle: { fillOpacity: 0.9 },
+            style: { stroke: GAP_COLOUR[l.severity ?? "info"], strokeWidth: 2, strokeDasharray: "2 5" },
+          }
+        : {
+            id: `${l.from}>${l.to}`,
+            source: l.from,
+            target: l.to,
+            style: { stroke: l.type === "chain" ? "#a3a3a3" : "#2563eb", strokeWidth: l.type === "chain" ? 1 : 1.5 },
+          });
     // A short run is fitted whole; a longer one opens on the chosen step.
     const near = within.length <= 40 ? within : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
     const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
@@ -152,7 +202,7 @@ export function Graph({ analysis, selected, highlight, onSelect }: {
       <ReactFlow key={`${nodes.length}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
-        onNodeClick={(_e, n) => n.id.startsWith("sha256:") && onSelect(n.id)}
+        onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
         proOptions={{ hideAttribution: false }}>
         <Background />
         <Controls showInteractive={false} />

@@ -8,6 +8,7 @@ import {
   fields,
   incidentsOf,
   layout,
+  quietGaps,
   readFile,
   statusOf,
   verify,
@@ -296,5 +297,77 @@ group("pieces", () => {
     expect(describe(b("tool_call", { tool: "t", decision: "deny" }))).toBe("t: deny");
     expect(describe(b("run_end", { outcome: "killed" }))).toBe("run ended: killed");
     expect(describe(b("policy_decision", {}))).toBe("policy decision");
+  });
+});
+
+group("gaps drawn on the graph", () => {
+  const without = (pick: (b: any) => boolean) => run({ report: null, blocks: bundle.blocks.filter((b: any) => !pick(b)) });
+
+  it("puts a placeholder where a chain has a gap, linked to the block that names it", async () => {
+    const a = view(await verify(without((b) => b.edge === "cmcp" && b.seq === 1)));
+    const hole = a.nodes.find((n) => n.missing)!;
+    expect(hole).toMatchObject({ missing: "prev", block: { edge: "cmcp", kind: "missing" } });
+    const before = a.nodes.find((n) => n.block.edge === "cmcp" && n.block.seq === 0)!;
+    const after = a.nodes.find((n) => n.block.edge === "cmcp" && n.block.seq === 2)!;
+    expect(a.links).toContainEqual({ from: before.digest, to: hole.digest, type: "gap",
+                                     label: "1 block missing from cmcp", severity: "failure" });
+    expect(a.links).toContainEqual({ from: hole.digest, to: after.digest, type: "chain" }); // a signed reference
+    expect(before.rank).toBeLessThan(hole.rank);
+    expect(hole.rank).toBeLessThan(after.rank);
+  });
+
+  it("counts every block missing in a row", async () => {
+    const a = view(await verify(without((b) => b.edge === "cmcp" && (b.seq === 1 || b.seq === 2))));
+    expect(a.links.filter((l) => l.type === "gap").map((l) => l.label)).toEqual(["2 blocks missing from cmcp"]);
+  });
+
+  it("puts a missing parent just before the block that names it", async () => {
+    const last = Math.max(...bundle.blocks.filter((b: any) => b.edge === "model-gateway").map((b: any) => b.seq));
+    const a = view(await verify(without((b) => b.edge === "model-gateway" && b.seq === last)));
+    const hole = a.nodes.find((n) => n.missing === "parent")!;
+    const end = a.nodes.find((n) => n.block.kind === "run_end")!;
+    expect(hole.lane).toBe(end.lane);
+    expect(hole.rank).toBe(end.rank - 1);
+    expect(a.links).toContainEqual({ from: hole.digest, to: end.digest, type: "parent" });
+    expect(describe(hole.block)).toBe("a block the run refers to, not in it");
+  });
+
+  it("draws a missed heartbeat from the block before the gap to the block after it", async () => {
+    const v = await verify(run());
+    const result = v.digests[v.blocks.findIndex((b) => b.kind === "tool_result")]!;
+    const call = v.digests[v.blocks.findIndex((b) => b.kind === "tool_call")]!;
+    const end = v.digests[v.blocks.findIndex((b) => b.kind === "run_end")]!;
+    const lastModel = v.blocks.filter((b) => b.edge === "model-gateway").sort((x, y) => y.seq - x.seq)[0]!;
+    const report = { ...v.report!, signals: [
+      { signal: "heartbeat_missed", severity: "hard", block: result, edge: "cmcp", gap_ms: 31000 },
+      { signal: "heartbeat_missed", severity: "hard", block: end, edge: "model-gateway", gap_ms: 64400 },
+      { signal: "silence", severity: "info", block: result, after: call, gap_ms: 12000 },
+      { signal: "heartbeat_missed", severity: "hard", block: "sha256:nothing", edge: "cmcp" },
+    ] } as any;
+    expect(quietGaps(report, v.digests, v.blocks)).toEqual([
+      { from: call, to: result, type: "gap", severity: "hard", label: "no heartbeat from cmcp for 31 s" },
+      { from: v.digests[v.blocks.indexOf(lastModel)], to: end, type: "gap", severity: "hard",
+        label: "no heartbeat from model-gateway for 64 s" },
+    ]); // the silence over the same two blocks is folded into the missed heartbeat
+    const alone = { ...report, signals: [report.signals[2]] };
+    expect(quietGaps(alone, v.digests, v.blocks)).toEqual([
+      { from: call, to: result, type: "gap", severity: "info", label: "silence for 12 s" }]);
+  });
+
+  it("draws blocks at a gap or with an incident even when their kind is hidden", async () => {
+    const v = await verify(run());
+    const beats = v.blocks.map((b, i) => [b, v.digests[i]!] as const).filter(([b]) => b.kind === "heartbeat");
+    const [beat, digest] = beats[1]!;
+    const report = { ...v.report!, signals: [
+      { signal: "heartbeat_missed", severity: "hard", block: digest, edge: beat.edge, gap_ms: 5000 }] } as any;
+    const shown = view({ ...v, report, incidents: [] }, new Set(["heartbeat"]));
+    expect(shown.links).toContainEqual({ from: beat.prev, to: digest, type: "gap", severity: "hard",
+                                         label: `no heartbeat from ${beat.edge} for 5 s` });
+    const drawn = new Set(shown.nodes.map((n) => n.digest));
+    expect(drawn.has(digest) && drawn.has(beat.prev!)).toBe(true); // the gap and the block before it
+    const before = v.blocks[v.digests.indexOf(beat.prev!)]!;
+    const heartbeats = shown.nodes.filter((n) => n.block.kind === "heartbeat").length;
+    expect(heartbeats).toBe(before.kind === "heartbeat" ? 2 : 1); // the other heartbeats stay hidden
+    expect(beats.length).toBeGreaterThan(heartbeats);
   });
 });
