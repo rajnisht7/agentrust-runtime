@@ -107,6 +107,7 @@ export interface Verified {
   incidents: Incident[];
   status: Status;
   coverage: Coverage;
+  trust: Trust;
   /** The run has no run_end block. */
   open: boolean;
 }
@@ -477,6 +478,48 @@ export function askedBy(digests: string[], blocks: Block[]): Map<string, string>
   return pairs;
 }
 
+export interface EdgeTrust {
+  edge: string;
+  /** What the edge stated about its attestation, in order, without repeats;
+   * empty when it stated nothing. */
+  attestation: string[];
+  devMode: boolean;
+}
+
+export interface Trust {
+  tier: string;
+  edges: EdgeTrust[];
+  /** No edge claims more than "none" or "software-only", or one stated nothing. */
+  notAttested: boolean;
+}
+
+const SOFTWARE = new Set(["none", "software-only"]);
+
+/** What each edge said, in signed blocks, about what protected it: the
+ * wrapper in run_start, every other edge in its heartbeats (each labelled
+ * "asserted"). Nothing is inferred: an edge that said nothing "did not state". */
+export function trustOf(contract: unknown, blocks: Block[]): Trust {
+  const edges = new Map<string, EdgeTrust>();
+  const pinned = coverageOf(contract, blocks).pinned;
+  for (const e of [...pinned, ...blocks.map((b) => b.edge)]) {
+    if (!edges.has(e)) edges.set(e, { edge: e, attestation: [], devMode: false });
+  }
+  for (const b of [...blocks].sort((x, y) => x.seq - y.seq)) {
+    if (b.kind !== "heartbeat" && b.kind !== "run_start") continue;
+    const ext = (b.body as { ext?: Record<string, unknown> }).ext;
+    if (!ext || typeof ext.attestation !== "string") continue;
+    const e = edges.get(b.edge) as EdgeTrust;
+    if (!e.attestation.includes(ext.attestation)) e.attestation.push(ext.attestation);
+    if (ext.dev_mode === true) e.devMode = true;
+  }
+  const list = [...edges.values()].sort((a, b) => laneCompare(a.edge, b.edge));
+  return {
+    tier: coverageOf(contract, blocks).tier,
+    edges: list,
+    notAttested: list.some((e) => e.attestation.length === 0 || e.attestation.some((a) => SOFTWARE.has(a))),
+  };
+}
+
 /** Verify a run: once per change to its blocks. */
 export async function verify(run: RunData): Promise<Verified> {
   let report: RunReport | null = null;
@@ -515,6 +558,7 @@ export async function verify(run: RunData): Promise<Verified> {
     incidents,
     status: statusOf(report, error, mismatches, run.finished, incidents),
     coverage: coverageOf(run.contract, blocks),
+    trust: trustOf(run.contract, blocks),
     open: !blocks.some((b) => b.kind === "run_end"),
   };
 }

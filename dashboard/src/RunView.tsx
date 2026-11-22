@@ -17,6 +17,7 @@ import {
   type RunData,
   type Severity,
   type Status,
+  type Trust,
   type Verified,
 } from "./model";
 
@@ -110,6 +111,7 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
         </button>
         <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
       </header>
+      <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
@@ -207,6 +209,45 @@ function InfoBox({ at, node, context }: { at: { x: number; y: number }; node: No
       className="pointer-events-none fixed z-50 rounded border border-neutral-300 bg-white p-3 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
       <div className="mb-1 font-semibold">{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
       {lines(node.digest, node.block, context).map((l, i) => <LineRow key={i} line={l} />)}
+    </div>
+  );
+}
+
+/** What the edges said protected the run: signed statements, labelled as the
+ * edges' own claims, never upgraded into a verdict. */
+export function trustText(trust: Trust): { headline: string; explain: string } {
+  const quick = trust.tier === "quick";
+  const headline = trust.notAttested
+    ? "Not hardware-attested"
+    : "Hardware attestation asserted by every edge (not checked here)";
+  const explain = quick
+    ? "Quick tier: each edge's signing key was made on this machine for this run, so the record " +
+      "shows what the edges signed, not that the machine was what it claimed."
+    : `${trust.tier} tier: what each edge states below is its own claim, in a block it signed.`;
+  return { headline, explain };
+}
+
+function edgeClaim(e: Trust["edges"][number]): string {
+  if (!e.attestation.length) return "did not state";
+  return e.attestation.join(", then ") + (e.devMode ? " (development mode)" : "");
+}
+
+function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
+  const { headline, explain } = trustText(trust);
+  return (
+    <div data-testid="trust" data-attested={trust.notAttested ? "no" : "asserted"}
+      className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800 ${
+        trust.notAttested ? "bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-100"
+                          : "bg-neutral-50 text-neutral-800 dark:bg-neutral-900 dark:text-neutral-200"}`}>
+      <span className="font-semibold">{headline}</span>
+      {trust.edges.map((e) => (
+        <span key={e.edge} title="What this edge stated in its signed blocks (labelled asserted)">
+          {e.edge}: <span className={e.attestation.length ? "" : "italic"}>{edgeClaim(e)}</span>
+        </span>
+      ))}
+      <span className="w-full text-[11px] opacity-80">
+        {explain}{failed ? " These statements come from a record that failed verification." : ""}
+      </span>
     </div>
   );
 }

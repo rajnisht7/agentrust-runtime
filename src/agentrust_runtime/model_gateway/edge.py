@@ -6,7 +6,14 @@ import json
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
-from agentrust_trace.edge import RunContext, Sink, committer_for, identifier, open_edge
+from agentrust_trace.edge import (
+    ATTESTATION,
+    RunContext,
+    Sink,
+    committer_for,
+    identifier,
+    open_edge,
+)
 
 from agentrust_runtime.model_gateway.observe import Observation
 
@@ -31,7 +38,9 @@ class ModelEdge:
         # Keeps what it commits to when the run file names a content file.
         self._commit = committer_for(run)
         # Heartbeats on the run's settings, and tips shared with the run's other edges.
-        self._live = open_edge(run, "model-gateway", sink=sink, timer=timer)
+        # This gateway attests nothing: it says so in every heartbeat.
+        self._live = open_edge(run, "model-gateway", sink=sink, timer=timer,
+                               ext={ATTESTATION: "none"})
 
     def close(self) -> None:
         """Stop heartbeats and write the last one. Call once no call is in flight."""

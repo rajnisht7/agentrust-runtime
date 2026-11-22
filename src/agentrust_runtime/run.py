@@ -51,6 +51,7 @@ from typing import Any
 
 from agentrust_trace.contract import contract_digest, sign_contract, verify_contract
 from agentrust_trace.edge import (
+    ATTESTATION,
     HEARTBEAT_EVERY_BLOCKS,
     HEARTBEAT_EVERY_SECONDS,
     JsonlSink,
@@ -174,6 +175,8 @@ class RecordedRun:
             contract=contract_digest(self.contract),
             manifest=self.contract.get("manifest"),
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
+            # The quick tier attests nothing: its keys are made here, for this run.
+            ext={ATTESTATION: "none"},
         )
         self._wrapper = LiveEdge(
             chain, every_seconds=every_seconds, every_blocks=every_blocks, tips=self._tips

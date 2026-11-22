@@ -559,3 +559,18 @@ def test_a_model_call_carries_how_long_it_took(setup: dict[str, Any]) -> None:
     assert len(calls) == 2
     assert all(isinstance(c["t"].get("duration_ms"), int) and c["t"]["duration_ms"] >= 0
                for c in calls)
+
+
+def test_each_edge_states_what_it_was_protected_by(setup: dict[str, Any]) -> None:
+    """The quick tier attests nothing, and every edge says so in a signed block;
+    cMCP names the platform it attested on (software-only in dev mode)."""
+    bundle = _bundle(_go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER]]))
+    [start] = _of(bundle, "wrapper", "run_start")
+    assert start["body"]["ext"] == {"attestation": "none"}
+    assert start["provenance"] == {"/body/ext/attestation": "asserted"}
+    gateway = _of(bundle, "model-gateway", "heartbeat")
+    assert gateway and all(b["body"]["ext"] == {"attestation": "none"} for b in gateway)
+    tools = _of(bundle, "cmcp", "heartbeat")
+    assert tools and all(b["body"]["ext"] == {"attestation": "software-only", "dev_mode": True}
+                         for b in tools)
+    assert all(b["provenance"]["/body/ext/attestation"] == "asserted" for b in gateway + tools)

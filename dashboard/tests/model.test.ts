@@ -11,13 +11,14 @@ import {
   quietGaps,
   readFile,
   statusOf,
+  trustOf,
   verify,
   view,
   type Block,
   type RunData,
   type Status,
 } from "../src/model";
-import { statusText } from "../src/RunView";
+import { statusText, trustText } from "../src/RunView";
 import loop from "./fixtures/agent-loop.json";
 import denied from "./fixtures/deny.json";
 
@@ -402,5 +403,57 @@ group("gaps drawn on the graph", () => {
     const heartbeats = shown.nodes.filter((n) => n.block.kind === "heartbeat").length;
     expect(heartbeats).toBe(before.kind === "heartbeat" ? 2 : 1); // the other heartbeats stay hidden
     expect(beats.length).toBeGreaterThan(heartbeats);
+  });
+});
+
+group("trust banner", () => {
+  const blk = (edge: string, seq: number, kind: string, ext?: object) =>
+    ({ edge, seq, kind, prev: null, parents: [], t: { observed_at: seq }, body: ext ? { ext } : {} }) as unknown as Block;
+  const contract = { tier: "quick", edge_keys: { wrapper: [], "model-gateway": [], cmcp: [] } };
+
+  it("reports what each edge stated, and nothing it did not", () => {
+    const trust = trustOf(contract, [
+      blk("wrapper", 0, "run_start", { attestation: "none" }),
+      blk("model-gateway", 0, "heartbeat", { attestation: "none" }),
+      blk("cmcp", 0, "heartbeat", { attestation: "software-only", dev_mode: true }),
+      blk("cmcp", 3, "heartbeat", { attestation: "software-only", dev_mode: true }),
+    ]);
+    expect(trust.edges).toEqual([
+      { edge: "wrapper", attestation: ["none"], devMode: false },
+      { edge: "model-gateway", attestation: ["none"], devMode: false },
+      { edge: "cmcp", attestation: ["software-only"], devMode: true },
+    ]);
+    expect(trust.notAttested).toBe(true);
+    expect(trustText(trust).headline).toBe("Not hardware-attested");
+    expect(trustText(trust).explain).toMatch(/key was made on this machine for this run/);
+  });
+
+  it("calls an edge that stated nothing 'did not state', and never attested", async () => {
+    // A real run recorded before edges stated anything.
+    const trust = (await verify(run())).trust;
+    expect(trust.edges.map((e) => e.attestation)).toEqual([[], [], []]);
+    expect(trust.notAttested).toBe(true);
+  });
+
+  it("lists every value an edge stated, if it changed during the run", () => {
+    const trust = trustOf(contract, [
+      blk("cmcp", 0, "heartbeat", { attestation: "tpm2" }), blk("cmcp", 5, "heartbeat", { attestation: "software-only" }),
+    ]);
+    expect(trust.edges.find((e) => e.edge === "cmcp")?.attestation).toEqual(["tpm2", "software-only"]);
+  });
+
+  it("never says more than 'asserted' even when every edge claims hardware", () => {
+    const trust = trustOf({ tier: "confined", edge_keys: { wrapper: [], cmcp: [] } }, [
+      blk("wrapper", 0, "run_start", { attestation: "amd-sev-snp" }), blk("cmcp", 0, "heartbeat", { attestation: "tpm2" }),
+    ]);
+    expect(trust.notAttested).toBe(false);
+    const text = trustText(trust);
+    expect(text.headline).toBe("Hardware attestation asserted by every edge (not checked here)");
+    expect(`${text.headline} ${text.explain}`).not.toMatch(/\b(safe|trusted|secure|verified)\b/i);
+  });
+
+  it("ignores statements outside run_start and heartbeats", () => {
+    const trust = trustOf(contract, [blk("cmcp", 1, "tool_call", { attestation: "tpm2" })]);
+    expect(trust.edges.find((e) => e.edge === "cmcp")?.attestation).toEqual([]);
   });
 });

@@ -417,3 +417,34 @@ def test_details_never_show_content_that_does_not_match(page: Any, setup: dict[s
         assert 'city: "Paris", days: 3' in box
     finally:
         stop()
+
+
+# ── Trust banner ─────────────────────────────────────────────────────────────
+
+
+def test_the_banner_says_what_protected_the_run(page: Any, recorded: pathlib.Path) -> None:
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        banner = page.get_by_test_id("trust")
+        assert banner.get_attribute("data-attested") == "no"
+        text = banner.inner_text()
+        assert text.startswith("Not hardware-attested")
+        assert "wrapper: none" in text and "model-gateway: none" in text
+        assert "cmcp: software-only (development mode)" in text
+        assert "key was made on this machine for this run" in text
+        _no_claims(page)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_run_whose_edges_stated_nothing_says_so(page: Any) -> None:
+    """A bundle recorded before edges stated their attestation."""
+    page.goto((STATIC / "index.html").as_uri())
+    fixtures = pathlib.Path(__file__).parent.parent / "dashboard" / "tests" / "fixtures"
+    page.get_by_test_id("open-bundle").set_input_files(str(fixtures / "agent-loop.json"))
+    _status(page)
+    text = page.get_by_test_id("trust").inner_text()
+    assert text.startswith("Not hardware-attested") and text.count("did not state") == 3
