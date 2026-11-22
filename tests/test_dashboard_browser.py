@@ -483,3 +483,48 @@ def test_the_contract_tab_shows_what_the_run_was_signed_for(page: Any,
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Policies tab ─────────────────────────────────────────────────────────────
+
+
+def test_the_policies_tab_shows_the_policy_behind_each_decision(page: Any,
+                                                               denied: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-policies").click()
+        panel = page.get_by_test_id("policies")
+        sync_api.expect(panel).to_contain_text("matches the bundle cMCP signed it enforced")
+        text = panel.inner_text()
+        stated = {b["body"]["ext"]["policy_bundle"]
+                  for b in json.loads((denied / "bundle.json").read_text())["blocks"]
+                  if b["edge"] == "cmcp" and b["kind"] == "heartbeat"}
+        assert len(stated) == 1 and stated.pop() in text
+        assert "weather.get: allow" in text and "decided by\nweather-permitted" in text
+        policy = page.get_by_test_id("policy-text").first.inner_text()
+        assert 'permit (principal, action == Action::"Weather.get", resource);' in policy
+        assert "admin.delete: deny" in text and "none recorded: no policy matched" in text
+        _no_claims(page)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_an_edited_policy_copy_is_never_shown(page: Any, denied: pathlib.Path) -> None:
+    kept = next((denied / "policies").glob("*.cedar"))
+    kept.write_text(kept.read_text().replace("permit", "permit /* edited */"))
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-policies").click()
+        panel = page.get_by_test_id("policies")
+        sync_api.expect(panel).to_contain_text(
+            "matches no bundle cMCP stated, so its text is not shown")
+        assert page.get_by_test_id("policy-text").count() == 0
+        assert "edited" not in panel.inner_text()
+        assert "decided by\nweather-permitted" in panel.inner_text()  # the signed name still shows
+    finally:
+        stop()

@@ -53,6 +53,9 @@ MAX_BYTES = 512 * 1024 * 1024
 
 _RUN_NAME = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 _BLOCK_FILE = re.compile(r"^[a-z][a-z0-9-]{0,63}\.jsonl$")
+#: A kept policy file, by its path in the bundle: no "..", no hidden parts.
+_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
+_POLICY_FILE = re.compile(rf"^(?:{_PART}/){{0,8}}{_PART}$")
 _NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AgenTrust dashboard</title>
 <p>The dashboard page is not built. Run <code>npm ci && npm run build</code> in
 <code>agentrust-runtime/dashboard</code>, then restart <code>agentrust dashboard</code>.</p>"""
@@ -176,6 +179,23 @@ class Runs:
         key = _read(directory / "commitment.key") if items else None
         return {"key": key.decode("ascii", "replace").strip() if key else None, "items": items}
 
+    def inputs(self, name: str) -> dict[str, Any] | None:
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        policies: dict[str, str] = {}
+        root = directory / "policies"
+        try:
+            if stat.S_ISDIR(root.lstat().st_mode):
+                for path in sorted(root.rglob("*"))[:1000]:
+                    relative = path.relative_to(root).as_posix()
+                    data = _read(path)  # no symlinks, regular files only
+                    if data is not None and _POLICY_FILE.match(relative):
+                        policies[relative] = data.decode("utf-8", "replace")
+        except OSError:
+            pass
+        return {"policies": policies, "catalog": _json(directory / "catalog.json")}
+
     def run(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
         return self.snapshot(directory)[0] if directory is not None else None
@@ -219,6 +239,13 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         "data"}]}: what the edges kept, unchecked. The page checks each item
         against the signed blocks; the key is sent only when there is content."""
         found = await asyncio.to_thread(runs.content, request.path_params["name"])
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
+    async def run_inputs(request: Request) -> Response:
+        """{"policies": {path: text}, "catalog": <JSON> or null}: the copies of
+        what cMCP loaded, kept by the wrapper. Unchecked here: the page checks
+        the policies against the bundle hash cMCP signed."""
+        found = await asyncio.to_thread(runs.inputs, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_events(request: Request) -> Response:
@@ -270,6 +297,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}", one_run),
         Route("/api/runs/{name}/events", run_events),
         Route("/api/runs/{name}/content", run_content),
+        Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

@@ -1,0 +1,24 @@
+{
+ "files": {
+  "b.cedar": "// permit (principal, action, resource);  a comment, not a policy\n@id(\"no-wipe\")\nforbid (principal, action == Action::\"Wipe\", resource);\n",
+  "a.cedar": "@id(\"lookup-permitted\")\n@reason(\"read only\")\npermit (principal, action == Action::\"Lookup\", resource);\n\npermit (principal, action == Action::\"Lookup\", resource) when { \"//\" == \"//\" };\n"
+ },
+ "annotations": {
+  "policy0": {
+   "id": "lookup-permitted",
+   "reason": "read only"
+  },
+  "policy2": {
+   "id": "no-wipe"
+  }
+ },
+ "decided": {
+  "lookup": [
+   "policy0",
+   "policy1"
+  ],
+  "wipe": [
+   "policy2"
+  ]
+ }
+}

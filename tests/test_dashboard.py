@@ -319,3 +319,31 @@ def test_the_cli_serves_a_runs_directory(tmp_path) -> None:
         proc.terminate()
         _, err = proc.communicate(timeout=10)
     assert f"http://127.0.0.1:{port}" in err
+
+
+def test_the_kept_policies_and_catalog_are_served_without_following_links(dashboard,
+                                                                        tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "policies" / "sub").mkdir(parents=True)
+    (directory / "policies" / "allow.cedar").write_text("permit (principal, action, resource);\n")
+    more = directory / "policies" / "sub" / "more.cedar"
+    more.write_text("forbid (principal, action, resource);\n")
+    secret = tmp_path / "secret.cedar"
+    secret.write_text("secret policy")
+    (directory / "policies" / "linked.cedar").symlink_to(secret)
+    (directory / "catalog.json").write_text('{"version": "1"}')
+    got = httpx.get(url + f"/api/runs/{NAME}/inputs").json()
+    assert got == {"policies": {"allow.cedar": "permit (principal, action, resource);\n",
+                                "sub/more.cedar": "forbid (principal, action, resource);\n"},
+                   "catalog": {"version": "1"}}
+
+
+def test_a_symlinked_policy_folder_is_not_read(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "x.cedar").write_text("secret policy")
+    (directory / "policies").symlink_to(elsewhere)
+    assert httpx.get(url + f"/api/runs/{NAME}/inputs").json() == {"policies": {}, "catalog": None}

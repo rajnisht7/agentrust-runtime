@@ -429,12 +429,52 @@ def _start_cmcp(edge: Edge, config: pathlib.Path, directory: pathlib.Path) -> No
     settings["behavior_trace"] = {"run_file": str(edge.run_file)}
     derived = directory / "cmcp-config.yaml"
     _write(derived, yaml.safe_dump(settings, sort_keys=True), 0o600)
+    _keep_cmcp_inputs(settings, config.resolve().parent, directory)
     # cMCP resolves relative paths in its config from its working directory.
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
         "start", "--config", str(derived),
     ], cwd=config.resolve().parent)
     _wait_until(edge, lambda: _healthy(f"{edge.url}/health"))
+
+
+#: Kept copies are bounded: a policy bundle or catalog larger than this is not kept.
+KEEP_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _keep_cmcp_inputs(
+    settings: dict[str, Any], base: pathlib.Path, directory: pathlib.Path
+) -> None:
+    """Copy the policy bundle and the tool catalog cMCP is about to load into
+    the run directory (``policies/``, ``catalog.json``), so the dashboard can
+    show them. cMCP states the bundle's hash in its signed heartbeats; the page
+    recomputes it from this copy and shows the policies only if they match.
+    Regular files only, never symlinks. Defaults as cMCP's config loader has
+    them. Best effort: a copy that cannot be made is logged, never fatal."""
+    policy = base / str(settings.get("policy_bundle_path", "policy/"))
+    catalog = base / str(settings.get("catalog_path", "catalog.json"))
+    try:
+        files = ([policy] if policy.is_file() else
+                 sorted(p for p in policy.rglob("*") if p.is_file() and not p.is_symlink()))
+        if sum(p.stat().st_size for p in files) <= KEEP_MAX_BYTES:
+            kept = directory / "policies"
+            kept.mkdir(mode=0o700, exist_ok=True)
+            for source in files:
+                relative = (source.name if policy.is_file()
+                            else source.relative_to(policy).as_posix())
+                target = kept / relative
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _write(target, source.read_text(encoding="utf-8"), 0o600)
+        else:
+            logger.warning("policy bundle over %d bytes: no copy kept", KEEP_MAX_BYTES)
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("could not keep a copy of the policy bundle: %s", exc)
+    try:
+        small = catalog.is_file() and catalog.stat().st_size <= KEEP_MAX_BYTES
+        if small and not catalog.is_symlink():
+            _write(directory / "catalog.json", catalog.read_text(encoding="utf-8"), 0o600)
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("could not keep a copy of the tool catalog: %s", exc)
 
 
 def _spawn(

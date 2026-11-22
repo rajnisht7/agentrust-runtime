@@ -574,3 +574,23 @@ def test_each_edge_states_what_it_was_protected_by(setup: dict[str, Any]) -> Non
     assert tools and all(b["body"]["ext"] == {"attestation": "software-only", "dev_mode": True}
                          for b in tools)
     assert all(b["provenance"]["/body/ext/attestation"] == "asserted" for b in gateway + tools)
+
+
+def test_the_run_keeps_the_policies_and_catalog_cmcp_loaded(setup: dict[str, Any]) -> None:
+    """The kept copy hashes, by cMCP's own rule, to the bundle cMCP signed it enforced."""
+    from cmcp_runtime.policy.bundle import bundle_hash_of_files
+
+    result = _go(setup, [["tool", "weather.get", WEATHER]], model=False)
+    source = setup["cmcp_config"].parent
+    kept = result.directory / "policies"
+    names = sorted(p.relative_to(kept).as_posix() for p in kept.rglob("*") if p.is_file())
+    assert names == sorted(p.relative_to(source / "policies").as_posix()
+                           for p in (source / "policies").rglob("*") if p.is_file())
+    assert all(kept.joinpath(n).stat().st_mode & 0o777 == 0o600 for n in names)
+    assert json.loads((result.directory / "catalog.json").read_text()) == \
+        json.loads((source / "catalog.json").read_text())
+    stated = {b["body"]["ext"]["policy_bundle"] for b in _of(_bundle(result), "cmcp", "heartbeat")}
+    copy = {n: kept.joinpath(n).read_bytes() for n in names}
+    assert stated == {bundle_hash_of_files(copy)}
+    [call] = _of(_bundle(result), "cmcp", "tool_call")
+    assert call["body"]["rule"] == "weather-permitted"  # the policy that decided, by its @id

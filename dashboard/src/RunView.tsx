@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { contractSections } from "./contract";
 import { Graph } from "./Graph";
+import { policiesFor, policyView, type PolicyView } from "./policy";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
@@ -18,11 +19,12 @@ import {
   type RunData,
   type Severity,
   type Status,
+  type Analysis,
   type Trust,
   type Verified,
 } from "./model";
 
-type Tab = "steps" | "incidents" | "contract";
+type Tab = "steps" | "incidents" | "contract" | "policies";
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -35,6 +37,29 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
   const [tab, setTab] = useState<Tab>("steps");
   const [selected, setSelected] = useState<string | null>(null);
   const [verified, setVerified] = useState<Verified | null>(null);
+  // What cMCP loaded, as the wrapper kept it: checked below against the bundle
+  // hash cMCP signed, before any policy text is shown.
+  const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown } | null>(null);
+  const [policies, setPolicies] = useState<PolicyView | null>(null);
+  useEffect(() => {
+    if (!served) return;
+    let current = true;
+    void fetch(`api/runs/${encodeURIComponent(run.name)}/inputs`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((i) => current && setInputs(i))
+      .catch(() => current && setInputs(null));
+    return () => {
+      current = false;
+    };
+  }, [served, run.name, run.finished]);
+  useEffect(() => {
+    if (!verified) return;
+    let current = true;
+    void policyView(inputs?.policies ?? {}, verified.blocks).then((v) => current && setPolicies(v));
+    return () => {
+      current = false;
+    };
+  }, [verified, inputs]);
 
   // Verifying is the costly part: only when the blocks change, for a live run
   // once a burst of new blocks settles, and in a worker. A newer version of the
@@ -132,7 +157,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             )}
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
-            {tab === "contract" ? null : tab === "steps" ? (
+            <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
+            {tab === "contract" || tab === "policies" ? null : tab === "steps" ? (
               <label className="ml-auto py-1 text-neutral-500">
                 <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                 heartbeats
@@ -144,6 +170,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
               <ContractPanel run={run} verified={analysis} />
+            ) : tab === "policies" ? (
+              <PoliciesPanel view={policies} verified={analysis} served={served} onSelect={setSelected} />
             ) : tab === "steps" ? (
               <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
                 render={(n) => (
@@ -270,6 +298,66 @@ function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
        data-testid="details-note">
       {text} Hover over a block to see what it did.
     </p>
+  );
+}
+
+function PoliciesPanel({ view, verified, served, onSelect }: {
+  view: PolicyView | null; verified: Analysis; served: boolean; onSelect: (d: string) => void;
+}) {
+  if (!view) return <p className="p-3 text-xs text-neutral-500">Checking the policies…</p>;
+  const decisions = verified.nodes.filter((n) => n.block.kind === "tool_call" || n.block.kind === "policy_decision");
+  const keptLine: Line = !served
+    ? { label: "copy kept", value: "not available: opened from a file", source: null }
+    : view.kept === null
+    ? { label: "copy kept", value: "none for this run", source: null }
+    : view.matches
+    ? { label: "copy kept", value: `${view.kept}: matches the bundle cMCP signed it enforced`, source: "derived" }
+    : { label: "copy kept", value: `${view.kept}: matches no bundle cMCP stated, so its text is not shown`, source: "derived" };
+  return (
+    <div className="h-full overflow-y-auto p-3 text-xs" data-testid="policies">
+      <section className="mb-3">
+        <h4 className="mb-1 font-semibold">Policy bundle</h4>
+        <LineRow line={view.stated.length
+          ? { label: "cMCP enforced", value: view.stated.join(", then "), source: "signed" }
+          : { label: "cMCP enforced", value: "not stated in this run's record", source: null }} />
+        <LineRow line={keptLine} />
+      </section>
+      <section className="mb-3">
+        <h4 className="mb-1 font-semibold">Decisions in this run</h4>
+        {decisions.length === 0 && <p className="text-neutral-500">No tool calls.</p>}
+        {decisions.map((n) => {
+          const rule = typeof n.block.body.rule === "string" ? n.block.body.rule : null;
+          const matched = rule && view.matches ? policiesFor(rule, view.policies) : [];
+          return (
+            <div key={n.digest} className="mb-2 rounded border border-neutral-200 p-2 dark:border-neutral-800">
+              <button className="font-semibold underline-offset-2 hover:underline" onClick={() => onSelect(n.digest)}>
+                {String(n.block.body.tool)}: {String(n.block.body.decision)}
+              </button>
+              <LineRow line={rule
+                ? { label: "decided by", value: rule, source: "signed" }
+                : { label: "decided by", value: "none recorded: no policy matched (Cedar's default deny)", source: "signed" }} />
+              {matched.map((p, i) => p ? (
+                <pre key={i} className="mt-1 whitespace-pre-wrap rounded bg-neutral-50 p-2 font-mono text-[11px] dark:bg-neutral-900"
+                     data-testid="policy-text">{p.source}<span className="ml-2 rounded bg-emerald-100 px-1 font-sans text-[10px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">matches the bundle cMCP signed</span></pre>
+              ) : (
+                <p key={i} className="italic text-neutral-500">no policy of that name in the kept bundle</p>
+              ))}
+              {rule && !view.matches && <p className="italic text-neutral-500">policy text not shown: no matching copy</p>}
+            </div>
+          );
+        })}
+      </section>
+      {view.matches && (
+        <section>
+          <h4 className="mb-1 font-semibold">Every policy in the bundle ({view.policies.length})</h4>
+          {view.policies.map((p) => (
+            <pre key={p.position} className="mb-1 whitespace-pre-wrap rounded bg-neutral-50 p-2 font-mono text-[11px] dark:bg-neutral-900">
+              <span className="font-sans text-neutral-500">{p.id ?? `${p.position} (no @id)`} · {p.effect}{"\n"}</span>{p.source}
+            </pre>
+          ))}
+        </section>
+      )}
+    </div>
   );
 }
 
