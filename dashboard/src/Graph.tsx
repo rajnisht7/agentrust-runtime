@@ -90,9 +90,13 @@ const KIND_COLOUR: Record<string, string> = {
 
 /** Blocks in one lane per edge, left to right in happens-before order. Every
  * link drawn here is a signed hash link, so every line is solid. */
-export function Graph({ analysis, selected, highlight, onSelect }: {
+export function Graph({ analysis, selected, highlight, onSelect, fitKey }: {
   analysis: Analysis;
   selected: string | null;
+  /** Changes when the view should be fitted again (heartbeats shown or hidden).
+   * New blocks arriving in a live run must not refit it: that would undo the
+   * viewer's own zoom and pan. */
+  fitKey: string;
   /** Bring out the blocks with incidents and fade the rest. */
   highlight: boolean;
   onSelect: (digest: string) => void;
@@ -198,12 +202,12 @@ export function Graph({ analysis, selected, highlight, onSelect }: {
           Choose a step in the list to move here.
         </p>
       )}
-      {/* A new set of blocks (heartbeats shown or hidden, the window moved) is fitted again. */}
-      <ReactFlow key={`${nodes.length}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges}
+      {/* Fitted when the run opens, heartbeats are shown or hidden, or the window moves. */}
+      <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
-        proOptions={{ hideAttribution: false }}>
+        proOptions={{ hideAttribution: true }}>
         <Background />
         <Controls showInteractive={false} />
         <Follow selected={selected} focus={focus} />

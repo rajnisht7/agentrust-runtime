@@ -158,10 +158,18 @@ def test_a_live_run_updates_then_verifies(page: Any, recorded: pathlib.Path,
         assert (state, text) == ("live", "Live, unverified")
         steps = page.get_by_test_id("steps").locator("li")
         before = steps.count()
+        page.wait_for_timeout(300)
+        for _ in range(3):
+            page.get_by_role("button", name="Zoom In").click()
+        view = page.locator(".react-flow__viewport")
+        zoomed = view.get_attribute("style")
         for name, lines in files.items():
             with (live / "blocks" / name).open("a") as handle:
                 handle.write("".join(lines[1:]))
         sync_api.expect(steps).not_to_have_count(before, timeout=10000)
+        page.wait_for_timeout(500)
+        assert view.get_attribute("style") == zoomed  # new blocks keep the viewer's zoom
+        assert page.locator(".react-flow__attribution").count() == 0
         assert _status(page)[0] == "live"  # still running: no bundle yet
         shutil.copy(recorded / "bundle.json", live / "bundle.json")
         sync_api.expect(page.get_by_test_id("status")).to_have_attribute("data-state", "info",

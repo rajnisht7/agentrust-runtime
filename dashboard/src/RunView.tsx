@@ -70,7 +70,8 @@ export function RunView({ run }: { run: RunData }) {
         <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
       </header>
       <div className="min-h-0 flex-1">
-        <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected} />
+        <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} />
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
         <section className="flex w-1/2 flex-col border-r border-neutral-200 dark:border-neutral-800">
