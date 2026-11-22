@@ -2,7 +2,13 @@
 // contract with the pinned verifier. Nothing the service says is taken on
 // trust: a recorded report is only compared with the one computed here.
 
-import { blockDigest, canonicalJson, runReport, type RunReport } from "@agentrust-io/trust-record-verify";
+import {
+  blockDigest,
+  canonicalJson,
+  runReport,
+  SIGNAL_RULESET,
+  type RunReport,
+} from "@agentrust-io/trust-record-verify";
 
 export interface RunData {
   name: string;
@@ -11,6 +17,8 @@ export interface RunData {
   blocks: unknown[];
   /** The report recorded in the bundle, if any; compared, never trusted. */
   report: unknown;
+  /** The incident list of an exported file, if any; compared, never trusted. */
+  incidents?: unknown;
 }
 
 export interface Block {
@@ -54,6 +62,8 @@ export interface Node {
   lane: number;
   rank: number;
   signals: Signal[];
+  /** Signals and decisions on this block, as in the incident list. */
+  reasons: Reason[];
 }
 
 export interface Link {
@@ -63,17 +73,41 @@ export interface Link {
   type: "chain" | "parent";
 }
 
-export interface Analysis {
+export type Severity = "failure" | "hard" | "info";
+
+export interface Reason {
+  /** "record": a problem with the record itself; "signal": a signal rule fired;
+   * "decision": an action refused, paused or changed. */
+  type: "record" | "signal" | "decision";
+  name: string;
+  severity: Severity;
+}
+
+export interface Incident {
+  /** The block it concerns, or null for the run as a whole. */
+  block: string | null;
+  reasons: Reason[];
+}
+
+/** The run verified once; views of it are cheap to rebuild. */
+export interface Verified {
   report: RunReport | null;
   error: string | null;
-  recordedMatches: boolean | null;
+  /** Mismatches between what a file claims and what was computed here. */
+  mismatches: string[];
+  digests: string[];
+  blocks: Block[];
+  incidents: Incident[];
   status: Status;
   coverage: Coverage;
+  /** The run has no run_end block. */
+  open: boolean;
+}
+
+export interface Analysis extends Verified {
   lanes: string[];
   nodes: Node[];
   links: Link[];
-  /** The run has no run_end block. */
-  open: boolean;
 }
 
 /** Lane order: the wrapper, then each edge as it appears in the proposal. */
@@ -85,25 +119,68 @@ export function isBlock(value: unknown): value is Block {
   return typeof b.edge === "string" && typeof b.seq === "number" && typeof b.kind === "string";
 }
 
+/** The status box: facts only, the worst first. */
 export function statusOf(
   report: RunReport | null,
   error: string | null,
-  recordedMatches: boolean | null,
+  mismatches: string[],
   finished: boolean,
+  incidents: Incident[] = [],
 ): Status {
   const reasons: string[] = [];
   if (error) reasons.push(error);
   if (report?.verification.classification === "rejected") reasons.push(...report.verification.codes);
-  if (recordedMatches === false) reasons.push("the recorded report differs from the one computed here");
+  reasons.push(...mismatches);
   if (reasons.length || !report) return { state: "failed", reasons: reasons.length ? reasons : ["not verified"] };
   if (!finished) return { state: "live" };
   if (report.verification.classification === "truncated") return { state: "truncated" };
-  const signals = (report.signals ?? []) as Signal[];
-  const hard = signals.filter((s) => s.severity === "hard").length;
+  const all = incidents.flatMap((i) => i.reasons);
+  const hard = all.filter((r) => r.severity === "hard").length;
   if (hard) return { state: "hard", count: hard };
-  if (signals.length) return { state: "info", count: signals.length };
+  if (all.length) return { state: "info", count: all.length };
   return { state: "none" };
 }
+
+/**
+ * What deserves attention, in happens-before order: problems with the record
+ * first (they concern the run as a whole), then each block with its signals and
+ * any decision other than allow. A policy deny is a hard rule (proposal 2a).
+ */
+export function incidentsOf(
+  report: RunReport | null,
+  error: string | null,
+  mismatches: string[],
+  digests: string[],
+  blocks: Block[],
+): Incident[] {
+  const run: Reason[] = [];
+  const record = (name: string) => run.push({ type: "record", name, severity: "failure" });
+  if (error) record(error);
+  for (const code of report?.verification.codes ?? []) record(code);
+  for (const m of mismatches) record(m);
+  const byBlock = new Map<string, Reason[]>();
+  const add = (digest: string | undefined, reason: Reason) => {
+    if (typeof digest !== "string") return void run.push(reason);
+    byBlock.set(digest, [...(byBlock.get(digest) ?? []), reason]);
+  };
+  for (const s of (report?.signals ?? []) as Signal[]) {
+    add(s.block, { type: "signal", name: s.signal, severity: s.severity === "hard" ? "hard" : "info" });
+  }
+  blocks.forEach((b, i) => {
+    const decision = b.body?.decision;
+    if ((b.kind === "tool_call" || b.kind === "policy_decision") && typeof decision === "string" && decision !== "allow") {
+      add(digests[i], { type: "decision", name: decision, severity: decision === "deny" ? "hard" : "info" });
+    } else if (b.kind === "approval" && decision === "rejected") {
+      add(digests[i], { type: "decision", name: "rejected", severity: "info" });
+    }
+  });
+  // Blocks in link order (the layout's), so the list reads as the run happened.
+  const order = new Map(layout(digests, blocks).nodes.map((n, i) => [n.digest, i]));
+  const listed = [...byBlock].sort(([a], [b]) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+  return [...(run.length ? [{ block: null, reasons: run }] : []),
+          ...listed.map(([block, reasons]) => ({ block, reasons }))];
+}
+
 
 export function coverageOf(contract: unknown, blocks: Block[]): Coverage {
   const c = (typeof contract === "object" && contract !== null ? contract : {}) as Record<string, unknown>;
@@ -134,7 +211,7 @@ export function layout(
   digests: string[],
   blocks: Block[],
   hide: ReadonlySet<string> = new Set(),
-): { lanes: string[]; nodes: Omit<Node, "signals">[]; links: Link[] } {
+): { lanes: string[]; nodes: Omit<Node, "signals" | "reasons">[]; links: Link[] } {
   const byDigest = new Map<string, Block>();
   digests.forEach((d, i) => {
     if (!byDigest.has(d)) byDigest.set(d, blocks[i] as Block);
@@ -189,17 +266,21 @@ export function layout(
     for (const [t, type] of list) links.push({ from: t, to: d, type });
   }
   const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(laneCompare);
+  // Ties (same rank and lane) keep a stable order: by seq, then as given.
+  const given = new Map([...byDigest.keys()].map((d, i) => [d, i]));
   const nodes = order
     .filter((d) => visible(d))
     .map((d) => {
       const block = byDigest.get(d) as Block;
       return { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
     })
-    .sort((a, b) => a.rank - b.rank || a.lane - b.lane);
+    .sort((a, b) => a.rank - b.rank || a.lane - b.lane || a.block.seq - b.block.seq
+                    || (given.get(a.digest) as number) - (given.get(b.digest) as number));
   return { lanes, nodes, links };
 }
 
-export async function analyse(run: RunData, hide: ReadonlySet<string> = new Set()): Promise<Analysis> {
+/** Verify a run: once per change to its blocks. */
+export async function verify(run: RunData): Promise<Verified> {
   let report: RunReport | null = null;
   let error: string | null = null;
   try {
@@ -207,13 +288,9 @@ export async function analyse(run: RunData, hide: ReadonlySet<string> = new Set(
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }
-  let recordedMatches: boolean | null = null;
-  if (report && run.report != null) {
-    try {
-      recordedMatches = canonicalJson(run.report) === canonicalJson(report);
-    } catch {
-      recordedMatches = false;
-    }
+  const mismatches: string[] = [];
+  if (report && run.report != null && !sameJson(run.report, report)) {
+    mismatches.push("the recorded report differs from the one computed here");
   }
   const blocks: Block[] = [];
   const digests: string[] = [];
@@ -226,19 +303,80 @@ export async function analyse(run: RunData, hide: ReadonlySet<string> = new Set(
       // Not a block at all; the verifier has already reported it.
     }
   }
-  const signals = ((report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
-  const { lanes, nodes, links } = layout(digests, blocks, hide);
+  let incidents = incidentsOf(report, error, mismatches, digests, blocks);
+  if (run.incidents !== undefined && !sameJson(run.incidents, incidents)) {
+    mismatches.push("the incident list differs from the one computed here");
+    incidents = incidentsOf(report, error, mismatches, digests, blocks);
+  }
   return {
     report,
     error,
-    recordedMatches,
-    status: statusOf(report, error, recordedMatches, run.finished),
+    mismatches,
+    digests,
+    blocks,
+    incidents,
+    status: statusOf(report, error, mismatches, run.finished, incidents),
     coverage: coverageOf(run.contract, blocks),
-    lanes,
-    nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest) })),
-    links,
     open: !blocks.some((b) => b.kind === "run_end"),
   };
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  try {
+    return canonicalJson(a) === canonicalJson(b);
+  } catch {
+    return false;
+  }
+}
+
+/** The graph and step list of a verified run, with some kinds hidden. */
+export function view(verified: Verified, hide: ReadonlySet<string> = new Set()): Analysis {
+  const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide);
+  const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
+  const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
+  return {
+    ...verified,
+    lanes,
+    nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest),
+                                reasons: reasons.get(n.digest) ?? [] })),
+    links,
+  };
+}
+
+export async function analyse(run: RunData, hide: ReadonlySet<string> = new Set()): Promise<Analysis> {
+  return view(await verify(run), hide);
+}
+
+/** The export format: the whole run, so whoever opens it re-verifies it and
+ * recomputes the incident list. Nothing in it needs trusting but the blocks'
+ * own signatures and the keys the contract pins. */
+export const EXPORT_FORMAT = "agentrust-incidents/experimental-v1";
+
+export function exportIncidents(run: RunData, verified: Verified): Record<string, unknown> {
+  return {
+    export: EXPORT_FORMAT,
+    ruleset: SIGNAL_RULESET,
+    run: run.name,
+    contract: run.contract,
+    blocks: run.blocks,
+    report: verified.report,
+    incidents: verified.incidents,
+  };
+}
+
+/** A file a person opened: a run bundle, or an incident export. */
+export function readFile(name: string, value: unknown): RunData {
+  if (typeof value !== "object" || value === null || !Array.isArray((value as { blocks?: unknown }).blocks)) {
+    throw new Error("not a run bundle or incident export: it has no blocks list");
+  }
+  const v = value as Record<string, unknown>;
+  const run: RunData = { name, finished: true, contract: v.contract, blocks: v.blocks as unknown[],
+                         report: v.report ?? null };
+  if (v.export !== undefined) {
+    if (v.export !== EXPORT_FORMAT) throw new Error(`unknown export format ${JSON.stringify(v.export)}`);
+    run.incidents = v.incidents ?? null;
+  }
+  return run;
 }
 
 /** One line for a block, in the step list. */

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { RunData } from "./model";
+import { readFile, type RunData } from "./model";
 import { RunView } from "./RunView";
 
 interface Summary {
@@ -31,12 +31,7 @@ export function App() {
 
   async function open(file: File) {
     try {
-      const bundle = JSON.parse(await file.text());
-      if (typeof bundle !== "object" || bundle === null || !Array.isArray(bundle.blocks)) {
-        throw new Error("not a run bundle: it has no blocks list");
-      }
-      setOpened({ name: file.name, finished: true, contract: bundle.contract, blocks: bundle.blocks,
-                  report: bundle.report ?? null });
+      setOpened(readFile(file.name, JSON.parse(await file.text())));
       setOpenCount((n) => n + 1);
       setProblem(null);
     } catch (e) {
@@ -59,7 +54,7 @@ export function App() {
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
           <h1 className="text-sm font-semibold">AgenTrust runs</h1>
           <label className="mt-2 block cursor-pointer rounded border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
-            Open a bundle file
+            Open a bundle or incident file
             <input
               type="file"
               accept=".json,application/json"
@@ -75,7 +70,9 @@ export function App() {
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
         </header>
         <nav className="flex-1 overflow-y-auto" aria-label="Runs">
-          {!SERVED && <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json.</p>}
+          {!SERVED && (
+            <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json or an incident export.</p>
+          )}
           {SERVED && runs?.length === 0 && <p className="p-3 text-xs text-neutral-500">No runs yet.</p>}
           {runs?.map((r) => (
             <button

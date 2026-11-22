@@ -1,29 +1,65 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Graph } from "./Graph";
-import { analyse, describe, fields, type Analysis, type Coverage, type Node, type RunData, type Status } from "./model";
+import VerifyWorker from "./verify.worker?worker&inline";
+import {
+  describe,
+  exportIncidents,
+  fields,
+  verify,
+  view,
+  type Coverage,
+  type Incident,
+  type Node,
+  type Reason,
+  type RunData,
+  type Severity,
+  type Status,
+  type Verified,
+} from "./model";
+
+type Tab = "steps" | "incidents";
+const ROW = 26;
 
 export function RunView({ run }: { run: RunData }) {
   const [heartbeats, setHeartbeats] = useState(false);
-  const [onlySignals, setOnlySignals] = useState(false);
+  const [tab, setTab] = useState<Tab>("steps");
   const [selected, setSelected] = useState<string | null>(null);
-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
-  const hide = useMemo(() => new Set(heartbeats ? [] : ["heartbeat"]), [heartbeats]);
+  const [verified, setVerified] = useState<Verified | null>(null);
 
+  // Verifying is the costly part: only when the blocks change, for a live run
+  // once a burst of new blocks settles, and in a worker. A newer version of the
+  // run cancels the verification of an older one.
   useEffect(() => {
+    let worker: Worker | null = null;
     let current = true;
-    // Live runs change often: verify once the blocks settle for a moment.
     const timer = setTimeout(() => {
-      void analyse(run, hide).then((a) => current && setAnalysis(a));
+      try {
+        worker = new VerifyWorker();
+        worker.onmessage = (e: MessageEvent<Verified>) => current && setVerified(e.data);
+        worker.onerror = () => void verify(run).then((v) => current && setVerified(v));
+        worker.postMessage(run);
+      } catch {
+        void verify(run).then((v) => current && setVerified(v)); // no workers here
+      }
     }, run.finished ? 0 : 150);
     return () => {
       current = false;
       clearTimeout(timer);
+      worker?.terminate();
     };
-  }, [run, hide]);
+  }, [run]);
+  const hide = useMemo(() => new Set(heartbeats ? [] : ["heartbeat"]), [heartbeats]);
+  const analysis = useMemo(() => (verified ? view(verified, hide) : null), [verified, hide]);
+  const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
 
-  if (!analysis) return <p className="p-6 text-sm text-neutral-500">Verifying {run.name}…</p>;
-  const steps = onlySignals ? analysis.nodes.filter((n) => n.signals.length) : analysis.nodes;
-  const node = analysis.nodes.find((n) => n.digest === selected) ?? null;
+  if (!analysis) {
+    return (
+      <p className="p-6 text-sm text-neutral-500" role="status">
+        Verifying {run.name}: {run.blocks.length.toLocaleString()} blocks, checked here in this browser…
+      </p>
+    );
+  }
+  const node = selected ? byDigest.get(selected) ?? null : null;
   return (
     <div className="flex h-full flex-col">
       <header className="flex items-start gap-4 border-b border-neutral-200 p-3 dark:border-neutral-800">
@@ -31,43 +67,170 @@ export function RunView({ run }: { run: RunData }) {
           <h2 className="truncate font-mono text-sm">{run.name}</h2>
           <CoverageBar coverage={analysis.coverage} />
         </div>
-        <StatusBox status={analysis.status} coverage={analysis.coverage}
-                   onClick={() => setOnlySignals((v) => !v)} pressed={onlySignals} />
+        <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
       </header>
       <div className="min-h-0 flex-1">
-        <Graph analysis={analysis} selected={selected} highlightSignals={onlySignals} onSelect={setSelected} />
+        <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected} />
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
-        <section className="w-1/2 overflow-y-auto border-r border-neutral-200 dark:border-neutral-800" aria-label="Steps">
-          <div className="sticky top-0 flex gap-3 bg-white px-3 py-1 text-xs text-neutral-500 dark:bg-neutral-950">
-            <span>{steps.length} steps, in happens-before order</span>
-            <label className="ml-auto"><input type="checkbox" checked={heartbeats}
-              onChange={(e) => setHeartbeats(e.target.checked)} /> heartbeats</label>
-            <label><input type="checkbox" checked={onlySignals}
-              onChange={(e) => setOnlySignals(e.target.checked)} /> signals only</label>
-          </div>
-          <ol data-testid="steps">
-            {steps.map((n) => (
-              <li key={n.digest}>
-                <button onClick={() => setSelected(n.digest)}
-                  className={`flex w-full gap-2 px-3 py-1 text-left text-xs ${
-                    selected === n.digest ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
-                  <span className="w-24 shrink-0 text-neutral-500">{n.block.edge}</span>
-                  <span className="flex-1">{describe(n.block)}</span>
-                  {n.signals.map((s, i) => <SignalBadge key={i} severity={s.severity} name={s.signal} />)}
-                </button>
-              </li>
-            ))}
-            {analysis.open && run.finished && (
-              <li className="px-3 py-1 text-xs text-red-700 dark:text-red-400">no run_end: the record stops here</li>
+        <section className="flex w-1/2 flex-col border-r border-neutral-200 dark:border-neutral-800">
+          <div className="flex items-center gap-1 border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
+               role="tablist">
+            <TabButton id="steps" tab={tab} setTab={setTab}>Steps ({analysis.nodes.length})</TabButton>
+            <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
+            {tab === "steps" ? (
+              <label className="ml-auto py-1 text-neutral-500">
+                <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
+                heartbeats
+              </label>
+            ) : (
+              <ExportButton run={run} verified={analysis} />
             )}
-          </ol>
+          </div>
+          <div className="min-h-0 flex-1" role="tabpanel">
+            {tab === "steps" ? (
+              <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
+                render={(n) => <StepRow node={n} selected={selected === n.digest} onSelect={setSelected} />} />
+            ) : analysis.incidents.length ? (
+              <VirtualList testId="incidents" items={analysis.incidents} selected={selected}
+                keyOf={(i) => i.block ?? "run"}
+                render={(i) => <IncidentRow incident={i} node={i.block ? byDigest.get(i.block) : undefined}
+                                            selected={selected === i.block} onSelect={setSelected} />} />
+            ) : (
+              <p className="p-3 text-xs text-neutral-500" data-testid="incidents">
+                No signals fired, no action was refused, and the record has no problems.
+              </p>
+            )}
+          </div>
+          {analysis.open && run.finished && tab === "steps" && (
+            <p className="border-t border-neutral-200 px-3 py-1 text-xs text-red-700 dark:border-neutral-800 dark:text-red-400">
+              No run_end: the record stops after the last step.
+            </p>
+          )}
         </section>
         <section className="w-1/2 overflow-y-auto p-3 text-xs" aria-label="Block">
-          {node ? <Detail node={node} /> : <Findings analysis={analysis} />}
+          {node ? <Detail node={node} /> : <Findings run={run} verified={analysis} />}
         </section>
       </div>
     </div>
+  );
+}
+
+function TabButton({ id, tab, setTab, children }: { id: Tab; tab: Tab; setTab: (t: Tab) => void; children: ReactNode }) {
+  return (
+    <button role="tab" aria-selected={tab === id} onClick={() => setTab(id)} data-testid={`tab-${id}`}
+      className={`border-b-2 px-2 py-1 ${tab === id ? "border-neutral-800 font-semibold dark:border-neutral-200"
+                                                    : "border-transparent text-neutral-500"}`}>
+      {children}
+    </button>
+  );
+}
+
+/** Renders only the rows in view, so a run of 100,000 blocks scrolls as fast as one of ten. */
+function VirtualList<T>({ items, render, keyOf, selected, testId }: {
+  items: T[];
+  render: (item: T) => ReactNode;
+  keyOf: (item: T) => string;
+  selected: string | null;
+  testId: string;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [top, setTop] = useState(0);
+  const [height, setHeight] = useState(300);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  // A block chosen in the graph scrolls into view here.
+  useEffect(() => {
+    const el = box.current;
+    const index = selected ? items.findIndex((i) => keyOf(i) === selected) : -1;
+    if (!el || index < 0) return;
+    const y = index * ROW;
+    if (y < el.scrollTop || y + ROW > el.scrollTop + el.clientHeight) el.scrollTop = y - el.clientHeight / 2;
+  }, [selected, items, keyOf]);
+  const first = Math.max(0, Math.floor(top / ROW) - 10);
+  const last = Math.min(items.length, Math.ceil((top + height) / ROW) + 10);
+  return (
+    <div ref={box} className="h-full overflow-y-auto" onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
+      <ol data-testid={testId} className="relative" style={{ height: items.length * ROW }}>
+        {items.slice(first, last).map((item, i) => (
+          <li key={keyOf(item)} className="absolute inset-x-0" style={{ top: (first + i) * ROW, height: ROW }}>
+            {render(item)}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function StepRow({ node, selected, onSelect }: { node: Node; selected: boolean; onSelect: (d: string) => void }) {
+  return (
+    <button onClick={() => onSelect(node.digest)} aria-current={selected || undefined}
+      className={`flex h-full w-full items-center gap-2 px-3 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${
+        selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
+      <span className="w-24 shrink-0 truncate text-neutral-500">{node.block.edge}</span>
+      <span className="min-w-0 flex-1 truncate">{describe(node.block)}</span>
+      {node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}
+    </button>
+  );
+}
+
+function IncidentRow({ incident, node, selected, onSelect }: {
+  incident: Incident; node: Node | undefined; selected: boolean; onSelect: (d: string) => void;
+}) {
+  const worst = worstOf(incident.reasons);
+  const where = incident.block === null ? "The record as a whole"
+    : node ? `${node.block.edge}: ${describe(node.block)}` : "A hidden step";
+  return (
+    <button onClick={() => incident.block && onSelect(incident.block)} disabled={incident.block === null}
+      aria-current={selected || undefined}
+      className={`flex h-full w-full items-center gap-2 px-3 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${
+        selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
+      <span className={`h-4 w-1 shrink-0 rounded ${SEVERITY_BAR[worst]}`} aria-hidden />
+      <span className="w-14 shrink-0 text-neutral-500">{SEVERITY_WORD[worst]}</span>
+      <span className="min-w-0 flex-1 truncate">{where}</span>
+      {incident.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}
+    </button>
+  );
+}
+
+const ORDER: Severity[] = ["failure", "hard", "info"];
+const worstOf = (reasons: Reason[]): Severity =>
+  ORDER.find((s) => reasons.some((r) => r.severity === s)) ?? "info";
+const SEVERITY_WORD: Record<Severity, string> = { failure: "record", hard: "hard", info: "info" };
+const SEVERITY_BAR: Record<Severity, string> = { failure: "bg-red-800", hard: "bg-red-600", info: "bg-amber-400" };
+const BADGE: Record<Severity, string> = {
+  failure: "bg-red-800 text-white",
+  hard: "bg-red-600 text-white",
+  info: "bg-amber-200 text-amber-900 dark:bg-amber-800 dark:text-amber-100",
+};
+
+function ReasonBadge({ reason }: { reason: Reason }) {
+  const label = reason.type === "decision" ? `decision: ${reason.name}` : reason.name;
+  return <span className={`shrink-0 truncate rounded px-1 ${BADGE[reason.severity]}`} title={label}>{label}</span>;
+}
+
+function ExportButton({ run, verified }: { run: RunData; verified: Verified }) {
+  const ready = run.finished;
+  return (
+    <button disabled={!ready} data-testid="export"
+      title={ready ? "Save the whole run with this incident list; whoever opens it verifies both again"
+                   : "Available once the run has ended"}
+      onClick={() => {
+        const data = JSON.stringify(exportIncidents(run, verified), null, 1);
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+        link.download = `${run.name.replace(/\.json$/, "")}-incidents.json`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 0);
+      }}
+      className="ml-auto my-0.5 rounded border border-neutral-300 px-2 py-0.5 disabled:opacity-40 dark:border-neutral-700">
+      Export
+    </button>
   );
 }
 
@@ -101,12 +264,9 @@ function coverageLabel(c: Coverage): string {
   return `${c.tier} tier, ${c.present.length} of ${c.pinned.length} edges`;
 }
 
-function StatusBox({ status, coverage, onClick, pressed }: {
-  status: Status; coverage: Coverage; onClick: () => void; pressed: boolean;
-}) {
+function StatusBox({ status, coverage, onClick }: { status: Status; coverage: Coverage; onClick: () => void }) {
   return (
-    <button onClick={onClick} aria-pressed={pressed} data-testid="status" data-state={status.state}
-      title="Show only the blocks with signals"
+    <button onClick={onClick} data-testid="status" data-state={status.state} title="Show the incidents"
       className={`max-w-sm shrink-0 rounded border px-3 py-2 text-left text-sm ${STATUS_STYLE[status.state]}`}>
       <div className="font-semibold">{statusText(status, coverage)}</div>
       {status.state === "failed" && (
@@ -134,26 +294,20 @@ function CoverageBar({ coverage }: { coverage: Coverage }) {
   );
 }
 
-function SignalBadge({ severity, name }: { severity: string; name: string }) {
-  return (
-    <span className={`rounded px-1 ${severity === "hard"
-      ? "bg-red-600 text-white" : "bg-amber-200 text-amber-900 dark:bg-amber-800 dark:text-amber-100"}`}>
-      {name}
-    </span>
-  );
-}
-
 function Detail({ node }: { node: Node }) {
   const b = node.block;
   return (
     <div data-testid="detail">
       <h3 className="mb-1 font-semibold">{b.kind} · {b.edge} #{b.seq}</h3>
+      {node.reasons.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-1">{node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}</div>
+      )}
       <dl className="mb-2 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
         <dt className="text-neutral-500">digest</dt><dd className="break-all">{node.digest}</dd>
         <dt className="text-neutral-500">prev</dt><dd className="break-all">{b.prev ?? "none"}</dd>
         <dt className="text-neutral-500">parents</dt><dd className="break-all">{b.parents?.join(" ") || "none"}</dd>
         <dt className="text-neutral-500">observed at</dt>
-        <dd>{new Date(b.t?.observed_at).toISOString()} (the edge's clock; only links fix order)</dd>
+        <dd>{timeOf(b.t?.observed_at)} (the edge's clock; only links fix order)</dd>
         <dt className="text-neutral-500">signed by</dt><dd className="break-all">{b.sig?.kid ?? "none"}</dd>
       </dl>
       <table className="w-full font-mono text-[11px]">
@@ -168,39 +322,38 @@ function Detail({ node }: { node: Node }) {
           ))}
         </tbody>
       </table>
-      {node.signals.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1">
-          {node.signals.map((s, i) => <SignalBadge key={i} severity={s.severity} name={s.signal} />)}
-        </div>
-      )}
     </div>
   );
 }
 
-function Findings({ analysis }: { analysis: Analysis }) {
-  const signals = (analysis.report?.signals ?? []) as { signal: string; severity: string }[];
+function timeOf(ms: unknown): string {
+  const d = new Date(typeof ms === "number" ? ms : NaN);
+  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString();
+}
+
+function Findings({ run, verified }: { run: RunData; verified: Verified }) {
+  const recorded = run.report != null;
+  const reportOk = recorded && !verified.mismatches.some((m) => m.startsWith("the recorded report"));
   return (
     <div data-testid="findings">
       <h3 className="mb-1 font-semibold">Verification</h3>
       <p>
-        Classification: {analysis.report?.verification.classification ?? "none"}
-        {analysis.recordedMatches === true && "; the recorded report matches the one computed here"}
-        {analysis.recordedMatches === false && "; the recorded report differs from the one computed here"}
+        Classification: {verified.report?.verification.classification ?? "none"}
+        {reportOk && "; the recorded report matches the one computed here"}
+        {run.incidents !== undefined && !verified.mismatches.some((m) => m.startsWith("the incident list"))
+          && "; the exported incident list matches the one computed here"}
       </p>
-      {analysis.error && <p className="text-red-700 dark:text-red-400">{analysis.error}</p>}
-      {(analysis.report?.verification.codes.length ?? 0) > 0 && (
-        <ul className="mt-1 list-disc pl-4">{analysis.report?.verification.codes.map((c) => <li key={c}>{c}</li>)}</ul>
+      {verified.status.state === "failed" && (
+        <ul className="mt-1 list-disc pl-4 text-red-700 dark:text-red-400">
+          {verified.status.reasons.map((r) => <li key={r}>{r}</li>)}
+        </ul>
       )}
-      <h3 className="mb-1 mt-3 font-semibold">Signals</h3>
-      {signals.length ? (
-        <ul className="flex flex-wrap gap-1">{signals.map((s, i) => <li key={i}><SignalBadge severity={s.severity} name={s.signal} /></li>)}</ul>
-      ) : <p>None fired.</p>}
       <p className="mt-3 text-neutral-500">
         Verified means: every block is signed by a key pinned in the contract, each edge's chain is
         complete from its first block to its last, and the run has one end. It does not show that the
         record is complete, that an edge is honest, or why the agent acted.
       </p>
-      <p className="mt-1 text-neutral-500">Choose a step to see its block.</p>
+      <p className="mt-1 text-neutral-500">Choose a step or an incident to see its block.</p>
     </div>
   );
 }

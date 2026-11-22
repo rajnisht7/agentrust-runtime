@@ -3,19 +3,56 @@ import {
   Controls,
   Position,
   ReactFlow,
+  ReactFlowProvider,
   type Edge,
   type Node as FlowNode,
-  type NodeProps,
+  useReactFlow,
+  useViewport,
 } from "@xyflow/react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { describe, type Analysis } from "./model";
 
-/** A lane's name: a label, not a block, so it has nothing to connect. */
-function LaneLabel({ data }: NodeProps) {
-  return <div className="w-36 text-right text-xs font-semibold">{String(data.label)}</div>;
+/** Pans to a block chosen elsewhere (the step or incident list) when it is out of view. */
+function Follow({ selected, focus }: { selected: string | null; focus: { id: string }[] }) {
+  const flow = useReactFlow();
+  const latest = useRef(focus);
+  latest.current = focus;
+  useEffect(() => {
+    const node = selected ? flow.getNode(selected) : undefined;
+    const pane = document.querySelector("[data-testid=graph]");
+    if (!node || !pane) return;
+    const { x, y, zoom } = flow.getViewport();
+    const left = node.position.x * zoom + x;
+    const top = node.position.y * zoom + y;
+    if (left < 0 || top < 0 || left > pane.clientWidth - 60 || top > pane.clientHeight - 40) {
+      void flow.fitView({ nodes: latest.current, padding: 0.15, maxZoom: 1, duration: 200 });
+    }
+  }, [selected, flow]);
+  return null;
 }
 
-const NODE_TYPES = { lane: LaneLabel };
+/** The lanes' names, in a column that stays on screen and follows the graph's
+ * vertical pan and zoom. */
+function LaneLabels({ lanes }: { lanes: string[] }) {
+  const { y, zoom } = useViewport();
+  return (
+    <div className="relative w-28 shrink-0 overflow-hidden border-r border-neutral-200 dark:border-neutral-800"
+         aria-label="Lanes">
+      {lanes.map((lane, i) => (
+        <div key={lane} className="absolute right-2 text-xs font-semibold"
+             style={{ top: (i * Y + 26) * zoom + y - 8 }}>
+          {lane}
+        </div>
+      ))}
+    </div>
+  );
+}
+/** Above this many blocks the graph shows a window of steps around the selected
+ * one, so it costs the same however long the run; the step list moves it. */
+export const GRAPH_LIMIT = 600;
+const WINDOW = 150;
+/** Steps either side of the chosen one that the view opens on, at a readable zoom. */
+const FOCUS = 3;
 const X = 200;
 const Y = 110;
 const KIND_COLOUR: Record<string, string> = {
@@ -30,36 +67,40 @@ const KIND_COLOUR: Record<string, string> = {
 
 /** Blocks in one lane per edge, left to right in happens-before order. Every
  * link drawn here is a signed hash link, so every line is solid. */
-export function Graph({ analysis, selected, highlightSignals, onSelect }: {
+export function Graph({ analysis, selected, highlight, onSelect }: {
   analysis: Analysis;
   selected: string | null;
-  highlightSignals: boolean;
+  /** Bring out the blocks with incidents and fade the rest. */
+  highlight: boolean;
   onSelect: (digest: string) => void;
 }) {
-  const { nodes, edges } = useMemo(() => {
-    const lanes: FlowNode[] = analysis.lanes.map((lane, i) => ({
-      id: `lane:${lane}`,
-      type: "lane",
-      position: { x: -170, y: i * Y + 18 },
-      data: { label: lane },
-      draggable: false,
-      selectable: false,
-    }));
+  const { nodes, edges, shown, focus } = useMemo(() => {
+    let within = analysis.nodes;
+    let shown: [number, number, number] | null = null;
+    const centre = analysis.nodes.find((n) => n.digest === selected)?.rank ?? 0;
+    if (within.length > GRAPH_LIMIT) {
+      // Windows move in whole chunks, so choosing a nearby step does not redraw.
+      const low = Math.max(0, (Math.floor(centre / WINDOW) - 1) * WINDOW);
+      within = analysis.nodes.filter((n) => n.rank >= low && n.rank < low + 3 * WINDOW);
+      shown = [low, low + 3 * WINDOW - 1, analysis.nodes.at(-1)?.rank ?? 0]; // nodes come sorted by rank
+    }
+    const inWindow = new Set(within.map((n) => n.digest));
+    const offset = shown?.[0] ?? 0; // positions start at the window's first step
     const end = analysis.open
       ? [{
           id: "open-end",
-          position: { x: (Math.max(0, ...analysis.nodes.map((n) => n.rank)) + 1) * X, y: 0 },
+          position: { x: ((within.at(-1)?.rank ?? 0) + 1 - offset) * X, y: 0 },
           data: { label: "no run_end" },
           draggable: false,
           style: { border: "2px dashed #b91c1c", color: "#b91c1c", fontSize: 11, width: 150 },
         }]
       : [];
-    const blocks: FlowNode[] = analysis.nodes.map((n) => {
-      const signalled = n.signals.length > 0;
-      const hard = n.signals.some((s) => s.severity === "hard");
+    const blocks: FlowNode[] = within.map((n) => {
+      const signalled = n.reasons.length > 0;
+      const hard = n.reasons.some((r) => r.severity !== "info");
       return {
         id: n.digest,
-        position: { x: n.rank * X, y: n.lane * Y },
+        position: { x: (n.rank - offset) * X, y: n.lane * Y },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         data: {
@@ -69,39 +110,56 @@ export function Graph({ analysis, selected, highlightSignals, onSelect }: {
                 {n.block.kind}
               </div>
               <div className="truncate">{describe(n.block)}</div>
-              {signalled && <div className={hard ? "text-red-700" : "text-amber-700"}>
-                {n.signals.map((s) => s.signal).join(", ")}</div>}
+              {signalled && <div className={`truncate ${hard ? "text-red-600" : "text-amber-600"}`}>
+                {n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", ")}</div>}
             </div>
           ),
         },
         draggable: false,
         style: {
           width: 170,
-          borderWidth: n.digest === selected ? 3 : signalled && highlightSignals ? 3 : 1,
+          borderWidth: n.digest === selected ? 3 : signalled && highlight ? 3 : 1,
           borderColor: hard ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
-          opacity: highlightSignals && !signalled ? 0.35 : 1,
+          opacity: highlight && !signalled ? 0.35 : 1,
         },
       };
     });
-    const edges: Edge[] = analysis.links.map((l) => ({
+    const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) => ({
       id: `${l.from}>${l.to}`,
       source: l.from,
       target: l.to,
       style: { stroke: l.type === "chain" ? "#a3a3a3" : "#2563eb", strokeWidth: l.type === "chain" ? 1 : 1.5 },
     }));
-    return { nodes: [...lanes, ...blocks, ...end], edges };
-  }, [analysis, selected, highlightSignals]);
+    // A short run is fitted whole; a longer one opens on the chosen step.
+    const near = within.length <= 40 ? within : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
+    const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
+    return { nodes: [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)], edges, shown, focus };
+  }, [analysis, selected, highlight]);
 
   return (
-    <div className="h-full" data-testid="graph">
-      {/* A new set of blocks (heartbeats shown or hidden) is fitted to the view again. */}
-      <ReactFlow key={nodes.length} nodes={nodes} edges={edges} nodeTypes={NODE_TYPES} colorMode="system"
-        fitView minZoom={0.05} nodesConnectable={false}
+    <ReactFlowProvider>
+    <div className="flex h-full">
+    <LaneLabels lanes={analysis.lanes} />
+    <div className="relative h-full min-w-0 flex-1" data-testid="graph">
+      {shown && (
+        <p className="absolute left-2 top-2 z-20 rounded bg-white/90 px-2 py-1 text-xs text-neutral-600 shadow dark:bg-neutral-900/90 dark:text-neutral-300"
+           data-testid="graph-window">
+          A long run: drawing steps at positions {shown[0]} to {Math.min(shown[1], shown[2])} of {shown[2]}.
+          Choose a step in the list to move here.
+        </p>
+      )}
+      {/* A new set of blocks (heartbeats shown or hidden, the window moved) is fitted again. */}
+      <ReactFlow key={`${nodes.length}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges}
+        colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
+        fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && onSelect(n.id)}
         proOptions={{ hideAttribution: false }}>
         <Background />
         <Controls showInteractive={false} />
+        <Follow selected={selected} focus={focus} />
       </ReactFlow>
     </div>
+    </div>
+    </ReactFlowProvider>
   );
 }

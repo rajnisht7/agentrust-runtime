@@ -1,79 +1,184 @@
 import { describe as group, expect, it } from "vitest";
-import { analyse, coverageOf, describe, fields, layout, statusOf, type Block, type RunData, type Status } from "../src/model";
+import {
+  analyse,
+  coverageOf,
+  describe,
+  EXPORT_FORMAT,
+  exportIncidents,
+  fields,
+  incidentsOf,
+  layout,
+  readFile,
+  statusOf,
+  verify,
+  view,
+  type Block,
+  type RunData,
+  type Status,
+} from "../src/model";
 import { statusText } from "../src/RunView";
-import fixture from "./fixtures/agent-loop.json";
+import loop from "./fixtures/agent-loop.json";
+import denied from "./fixtures/deny.json";
 
-const bundle = fixture as any;
+// Two real recorded runs: an agent loop (two first-touch signals), and a run
+// where cMCP denied an out-of-scope tool.
+const bundle = loop as any;
+const denyBundle = denied as any;
 
-function run(changes: Partial<RunData> = {}): RunData {
-  return { name: "r", finished: true, contract: bundle.contract, blocks: structuredClone(bundle.blocks),
-           report: bundle.report, ...changes };
+function run(changes: Partial<RunData> = {}, from: any = bundle): RunData {
+  return { name: "r", finished: true, contract: from.contract, blocks: structuredClone(from.blocks),
+           report: from.report, ...changes };
 }
 
 const report = (classification: string, signals: unknown[] = []) =>
   ({ ruleset: "x", verification: { classification, codes: classification === "rejected" ? ["fork"] : [] },
      signals }) as never;
+const reason = (severity: string) => ({ block: "d", reasons: [{ type: "signal", name: "s", severity }] }) as never;
 
 group("a real run", () => {
   it("verifies, and its recorded report matches the one computed here", async () => {
-    const a = await analyse(run());
-    expect(a.report?.verification).toEqual({ classification: "verified", codes: [] });
-    expect(a.recordedMatches).toBe(true);
-    expect(a.status).toEqual({ state: "info", count: 2 });
-    expect(a.open).toBe(false);
+    const v = await verify(run());
+    expect(v.report?.verification).toEqual({ classification: "verified", codes: [] });
+    expect(v.mismatches).toEqual([]);
+    expect(v.status).toEqual({ state: "info", count: 2 });
+    expect(v.open).toBe(false);
   });
 
   it("is shown as failed once any block is changed", async () => {
     const changed = run();
     const call = changed.blocks.find((b: any) => b.kind === "tool_call") as any;
     call.body.decision = "deny";
-    const a = await analyse(changed);
-    expect(a.status.state).toBe("failed");
-    expect(a.status).toMatchObject({ reasons: expect.arrayContaining(["signature_invalid"]) });
+    const v = await verify(changed);
+    expect(v.status.state).toBe("failed");
+    expect(v.status).toMatchObject({ reasons: expect.arrayContaining(["signature_invalid"]) });
   });
 
   it("is shown as failed when the recorded report was edited", async () => {
-    const a = await analyse(run({ report: { ...bundle.report, signals: [] } }));
-    expect(a.recordedMatches).toBe(false);
-    expect(a.status).toEqual({ state: "failed",
+    const v = await verify(run({ report: { ...bundle.report, signals: [] } }));
+    expect(v.status).toEqual({ state: "failed",
                                reasons: ["the recorded report differs from the one computed here"] });
   });
 
   it("is shown as failed when a block is removed from inside a chain", async () => {
     const changed = run({ report: null });
-    const i = changed.blocks.findIndex((b: any) => b.edge === "cmcp" && b.seq === 1);
-    changed.blocks.splice(i, 1);
-    expect((await analyse(changed)).status.state).toBe("failed");
+    changed.blocks.splice(changed.blocks.findIndex((b: any) => b.edge === "cmcp" && b.seq === 1), 1);
+    expect((await verify(changed)).status.state).toBe("failed");
   });
 
   it("is truncated without its run_end, and drawn as open", async () => {
-    const changed = run({ report: null, blocks: bundle.blocks.filter((b: any) => b.kind !== "run_end") });
-    const a = await analyse(changed);
-    expect(a.status).toEqual({ state: "truncated" });
-    expect(a.open).toBe(true);
+    const v = await verify(run({ report: null, blocks: bundle.blocks.filter((b: any) => b.kind !== "run_end") }));
+    expect(v.status).toEqual({ state: "truncated" });
+    expect(v.open).toBe(true);
   });
 
   it("is live and unverified while it runs", async () => {
     const live = run({ finished: false, report: null,
                        blocks: bundle.blocks.filter((b: any) => b.kind !== "run_end") });
-    expect((await analyse(live)).status).toEqual({ state: "live" });
+    expect((await verify(live)).status).toEqual({ state: "live" });
   });
 
   it("fails on a contract that pins no keys, without throwing", async () => {
-    const a = await analyse(run({ contract: null, report: null }));
-    expect(a.status.state).toBe("failed");
-  });
-
-  it("puts each signal on the block it names", async () => {
-    const a = await analyse(run());
-    const signalled = a.nodes.filter((n) => n.signals.length);
-    expect(signalled.map((n) => n.block.kind).sort()).toEqual(["model_call", "tool_call"]);
+    expect((await verify(run({ contract: null, report: null }))).status.state).toBe("failed");
   });
 
   it("skips values that are not blocks", async () => {
     const a = await analyse(run({ blocks: [...bundle.blocks, null, 3, "x"], report: null }));
     expect(a.status.state).toBe("failed");
     expect(a.nodes.length).toBe(bundle.blocks.length);
+  });
+});
+
+group("incidents", () => {
+  it("lists each block's signals in link order", async () => {
+    const v = await verify(run());
+    expect(v.incidents.map((i) => i.reasons.map((r) => r.name))).toEqual([["first_touch.model"], ["first_touch.tool"]]);
+    const kinds = v.incidents.map((i) => v.blocks[v.digests.indexOf(i.block!)]!.kind);
+    expect(kinds).toEqual(["model_call", "tool_call"]);
+  });
+
+  it("makes a policy deny a hard rule, with the signals on the same block", async () => {
+    const v = await verify(run({}, denyBundle));
+    expect(v.status).toEqual({ state: "hard", count: 1 });
+    const denial = v.incidents.find((i) => i.reasons.some((r) => r.type === "decision"))!;
+    expect(denial.reasons).toEqual([
+      { type: "signal", name: "first_touch.tool", severity: "info" },
+      { type: "signal", name: "out_of_scope.tool", severity: "info" },
+      { type: "decision", name: "deny", severity: "hard" },
+    ]);
+    const block = v.blocks[v.digests.indexOf(denial.block!)]!;
+    expect(block.body.tool).toBe("admin.delete");
+  });
+
+  it("puts problems with the record first, for the run as a whole", async () => {
+    const v = await verify(run({ report: { ...bundle.report, signals: [] } }));
+    expect(v.incidents[0]).toEqual({ block: null, reasons: [
+      { type: "record", name: "the recorded report differs from the one computed here", severity: "failure" }] });
+  });
+
+  it("orders blocks as the run happened, not as the report lists signals", async () => {
+    // The report lists the tool signals first; the model call came before them.
+    const v = await verify(run({}, denyBundle));
+    const lines = v.incidents.map((i) => describe(v.blocks[v.digests.indexOf(i.block!)]!));
+    expect(lines).toEqual(["model fake-tool, asks for get_weather", "weather.get: allow", "model fake-text",
+                           "admin.delete: deny"]);
+    expect((v.report!.signals as any[])[0].signal).toBe("first_touch.tool");
+  });
+
+  it("lists each verification failure for the run as a whole", async () => {
+    const changed = run({ report: null });
+    (changed.blocks.find((b: any) => b.kind === "tool_call") as any).body.decision = "deny";
+    const v = await verify(changed);
+    expect(v.incidents[0]).toEqual({ block: null, reasons: [
+      { type: "record", name: "signature_invalid", severity: "failure" }] });
+  });
+
+  it("counts other decisions as informational and a rejected approval too", () => {
+    const b = (kind: string, decision: string) => ({ kind, edge: "cmcp", seq: 0, prev: null, parents: [],
+                                                      t: { observed_at: 0 }, body: { decision } }) as Block;
+    const blocks = [b("tool_call", "step_up"), b("policy_decision", "redact"), b("approval", "rejected"),
+                    b("tool_call", "allow"), b("approval", "approved")];
+    const found = incidentsOf(null, null, [], ["a", "b", "c", "d", "e"], blocks);
+    expect(found.flatMap((i) => i.reasons.map((r) => [i.block, r.name, r.severity]))).toEqual([
+      ["a", "step_up", "info"], ["b", "redact", "info"], ["c", "rejected", "info"]]);
+  });
+
+  it("puts a signal that names no block on the run as a whole", () => {
+    const found = incidentsOf(report("verified", [{ signal: "budget", severity: "hard" }]), null, [], [], []);
+    expect(found).toEqual([{ block: null, reasons: [{ type: "signal", name: "budget", severity: "hard" }] }]);
+  });
+});
+
+group("export", () => {
+  it("round-trips: an export opens, verifies, and its incident list matches", async () => {
+    const original = run({}, denyBundle);
+    const exported = JSON.parse(JSON.stringify(exportIncidents(original, await verify(original))));
+    expect(exported.export).toBe(EXPORT_FORMAT);
+    const v = await verify(readFile("x.json", exported));
+    expect(v.mismatches).toEqual([]);
+    expect(v.status).toEqual({ state: "hard", count: 1 });
+  });
+
+  it("an edited incident list is shown as failed", async () => {
+    const original = run({}, denyBundle);
+    const exported = JSON.parse(JSON.stringify(exportIncidents(original, await verify(original))));
+    exported.incidents = exported.incidents.filter((i: any) => !i.reasons.some((r: any) => r.type === "decision"));
+    const v = await verify(readFile("x.json", exported));
+    expect(v.status).toEqual({ state: "failed", reasons: ["the incident list differs from the one computed here"] });
+    expect(v.incidents.some((i) => i.reasons.some((r) => r.name === "deny"))).toBe(true); // recomputed, not taken
+  });
+
+  it("a missing incident list is shown as failed, not taken as empty", async () => {
+    const original = run();
+    const exported = JSON.parse(JSON.stringify(exportIncidents(original, await verify(original))));
+    delete exported.incidents;
+    expect((await verify(readFile("x.json", exported))).status.state).toBe("failed");
+  });
+
+  it("refuses files that are neither a bundle nor a known export", () => {
+    expect(() => readFile("x", { not: "a bundle" })).toThrow(/no blocks list/);
+    expect(() => readFile("x", null)).toThrow(/no blocks list/);
+    expect(() => readFile("x", { export: "other/v9", blocks: [] })).toThrow(/unknown export format/);
+    expect(readFile("x", { blocks: [] }).incidents).toBeUndefined();
   });
 });
 
@@ -104,16 +209,15 @@ group("layout", () => {
     for (const n of a.nodes) expect(a.lanes[n.lane]).toBe(n.block.edge);
   });
 
-  it("passes links through hidden heartbeats", async () => {
-    const all = await analyse(run());
-    const hidden = await analyse(run(), new Set(["heartbeat"]));
+  it("passes links through hidden heartbeats, without verifying again", async () => {
+    const v = await verify(run());
+    const all = view(v);
+    const hidden = view(v, new Set(["heartbeat"]));
+    expect(hidden.report).toBe(all.report); // the same verification
     expect(hidden.nodes.some((n) => n.block.kind === "heartbeat")).toBe(false);
     expect(hidden.nodes.length).toBe(all.nodes.filter((n) => n.block.kind !== "heartbeat").length);
     const digests = new Set(hidden.nodes.map((n) => n.digest));
-    for (const l of hidden.links) {
-      expect(digests.has(l.from) && digests.has(l.to)).toBe(true);
-    }
-    // Every visible block except run_start still links back to something.
+    for (const l of hidden.links) expect(digests.has(l.from) && digests.has(l.to)).toBe(true);
     const targets = new Set(hidden.links.map((l) => l.to));
     for (const n of hidden.nodes) if (n.block.kind !== "run_start") expect(targets.has(n.digest)).toBe(true);
   });
@@ -127,6 +231,12 @@ group("layout", () => {
     expect(a.links.filter((l) => l.to === end.digest && l.type === "parent").length).toBeGreaterThan(0);
   });
 
+  it("puts each block's reasons on its node", async () => {
+    const a = await analyse(run({}, denyBundle));
+    const denial = a.nodes.find((n) => n.block.body.decision === "deny")!;
+    expect(denial.reasons.map((r) => r.name)).toEqual(["first_touch.tool", "out_of_scope.tool", "deny"]);
+  });
+
   it("handles a chain 20,000 blocks long without recursion", () => {
     const blocks: Block[] = [];
     const digests: string[] = [];
@@ -135,22 +245,22 @@ group("layout", () => {
       blocks.push({ edge: "wrapper", seq: i, kind: "heartbeat", prev: i ? `d${i - 1}` : null, parents: [],
                     t: { observed_at: 0 }, body: {} });
     }
-    const { nodes } = layout(digests, blocks);
-    expect(nodes.at(-1)?.rank).toBe(19999);
+    expect(layout(digests, blocks).nodes.at(-1)?.rank).toBe(19999);
   });
 });
 
 group("status box", () => {
   it("never claims more than the facts", () => {
-    expect(statusOf(report("verified"), null, true, true)).toEqual({ state: "none" });
-    expect(statusOf(report("verified", [{ severity: "info" }]), null, true, true)).toEqual({ state: "info", count: 1 });
-    expect(statusOf(report("verified", [{ severity: "info" }, { severity: "hard" }]), null, null, true))
+    expect(statusOf(report("verified"), null, [], true)).toEqual({ state: "none" });
+    expect(statusOf(report("verified"), null, [], true, [reason("info")])).toEqual({ state: "info", count: 1 });
+    expect(statusOf(report("verified"), null, [], true, [reason("info"), reason("hard")]))
       .toEqual({ state: "hard", count: 1 });
-    expect(statusOf(report("rejected"), null, null, true)).toEqual({ state: "failed", reasons: ["fork"] });
-    expect(statusOf(report("rejected"), null, null, false).state).toBe("failed"); // failure beats live
-    expect(statusOf(report("truncated"), null, null, false)).toEqual({ state: "live" });
-    expect(statusOf(null, "boom", null, true)).toEqual({ state: "failed", reasons: ["boom"] });
-    expect(statusOf(null, null, null, true)).toEqual({ state: "failed", reasons: ["not verified"] });
+    expect(statusOf(report("rejected"), null, [], true)).toEqual({ state: "failed", reasons: ["fork"] });
+    expect(statusOf(report("rejected"), null, [], false).state).toBe("failed"); // failure beats live
+    expect(statusOf(report("truncated"), null, [], false)).toEqual({ state: "live" });
+    expect(statusOf(report("verified"), null, ["m"], true)).toEqual({ state: "failed", reasons: ["m"] });
+    expect(statusOf(null, "boom", [], true)).toEqual({ state: "failed", reasons: ["boom"] });
+    expect(statusOf(null, null, [], true)).toEqual({ state: "failed", reasons: ["not verified"] });
   });
 
   it("uses none of the words that would claim the agent behaved", () => {

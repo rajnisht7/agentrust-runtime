@@ -255,7 +255,8 @@ _SCRIPT = re.compile(rb"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECAS
 
 def _page_headers(page: bytes) -> dict[str, str]:
     """The page is one self-contained file: nothing loads from anywhere else, and
-    only its own scripts run (allowed by hash). Inline styles are allowed, since
+    only its own scripts run (allowed by hash), plus the verifier's worker, which
+    the page starts from its own code as a blob. Inline styles are allowed, since
     the graph positions its nodes with them."""
     hashes = " ".join(
         f"'sha256-{base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode()}'"
@@ -264,7 +265,8 @@ def _page_headers(page: bytes) -> dict[str, str]:
     scripts = hashes or "'none'"
     return {
         "content-security-policy": f"default-src 'none'; script-src {scripts}; "
-        "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; "
+        "style-src 'unsafe-inline'; img-src data:; connect-src 'self'; worker-src blob:; "
+        "base-uri 'none'; "
         "form-action 'none'; frame-ancestors 'none'",
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",

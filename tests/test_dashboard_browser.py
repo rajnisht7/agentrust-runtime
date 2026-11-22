@@ -170,3 +170,135 @@ def test_a_live_run_updates_then_verifies(page: Any, recorded: pathlib.Path,
     finally:
         stop()
     assert page.problems == []
+
+
+# ── The incident view ────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def denied(setup: dict[str, Any]) -> pathlib.Path:
+    """A finished run in which cMCP denied an out-of-scope tool."""
+    return _go(setup, [["tool", "weather.get", WEATHER], ["tool", "admin.delete", {"id": "x"}]],
+               scope={"tools": ["weather.get"]}).directory
+
+
+def test_a_policy_deny_is_a_hard_rule_in_the_incident_view(page: Any, denied: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        state, text = _status(page)
+        assert (state, text) == ("hard", "Hard rule fired (1)")
+        page.get_by_test_id("status").click()  # opens the incidents
+        rows = page.get_by_test_id("incidents").locator("li")
+        denial = rows.filter(has_text="admin.delete")
+        assert "hard" in denial.inner_text() and "decision: deny" in denial.inner_text()
+        assert "out_of_scope.tool" in denial.inner_text()
+        denial.get_by_role("button").click()
+        detail = page.get_by_test_id("detail").inner_text()
+        assert '"deny"' in detail and '"admin.delete"' in detail
+        _no_claims(page)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_an_export_reopens_from_disk_and_is_checked_again(page: Any, denied: pathlib.Path,
+                                                         tmp_path: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        page.get_by_test_id("tab-incidents").click()
+        with page.expect_download() as download:
+            page.get_by_test_id("export").click()
+        exported = tmp_path / download.value.suggested_filename
+        download.value.save_as(exported)
+    finally:
+        stop()
+    assert exported.name == f"{denied.name}-incidents.json"
+    data = json.loads(exported.read_text())
+    assert data["export"] == "agentrust-incidents/experimental-v1"
+    secret = (denied / "commitment.key").read_text().strip()  # never leaves the run directory
+    assert secret not in exported.read_text() and '"d":' not in exported.read_text()
+
+    page.goto((STATIC / "index.html").as_uri())  # someone else, with no service
+    page.get_by_test_id("open-bundle").set_input_files(str(exported))
+    assert _status(page) == ("hard", "Hard rule fired (1)")
+    findings = page.get_by_test_id("findings").inner_text()
+    assert "the exported incident list matches the one computed here" in findings
+
+    data["incidents"] = [i for i in data["incidents"]
+                         if not any(r["type"] == "decision" for r in i["reasons"])]
+    edited = tmp_path / "edited.json"
+    edited.write_text(json.dumps(data))
+    page.get_by_test_id("open-bundle").set_input_files(str(edited))
+    state, text = _status(page)
+    assert state == "failed" and "the incident list differs from the one computed here" in text
+    assert page.problems == []
+
+
+def test_export_waits_for_the_end_of_a_live_run(page: Any, recorded: pathlib.Path,
+                                               tmp_path: pathlib.Path) -> None:
+    live = tmp_path / "live" / recorded.name
+    (live / "blocks").mkdir(parents=True)
+    shutil.copy(recorded / "contract.json", live / "contract.json")
+    shutil.copy(recorded / "blocks" / "wrapper.jsonl", live / "blocks" / "wrapper.jsonl")
+    url, stop = serve(create_app(live.parent))
+    try:
+        _open_run(page, url, live.name)
+        page.get_by_test_id("tab-incidents").click()
+        assert page.get_by_test_id("export").is_disabled()
+    finally:
+        stop()
+
+
+# ── A long run ───────────────────────────────────────────────────────────────
+
+
+def _long_run(path: pathlib.Path, calls: int) -> None:
+    """A valid signed run of *calls* model calls, written as a bundle."""
+    from agentrust_trace.contract import contract_digest
+    from agentrust_trace.edge import RunContext, new_commitment_key, start_run
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from agentrust_runtime.model_gateway.edge import ModelEdge
+    from agentrust_runtime.model_gateway.observe import Observation
+    from agentrust_runtime.run import prepare_contract
+
+    wrapper, edge_key, requester = (Ed25519PrivateKey.generate() for _ in range(3))
+    contract = prepare_contract({"requester": {"id": "workload:test"},
+                                 "task": {"statement_commitment": "sha256:" + "1" * 64}},
+                                requester, {"wrapper": wrapper, "model-gateway": edge_key})
+    blocks: list[dict[str, Any]] = []
+    chain = start_run(wrapper, contract=contract_digest(contract), sink=blocks.append)
+    context = RunContext(run_id=chain.run_id, edge_key=edge_key,
+                         commitment_key=new_commitment_key(), blocks=path.with_suffix(".jsonl"),
+                         every_seconds=3600, every_blocks=10**9)
+    edge = ModelEdge(context, sink=blocks.append, timer=False)
+    for i in range(calls):
+        edge.record(b"q%d" % i, b"r", Observation(model="m"))
+    chain.append("run_end", {"outcome": "completed"})
+    path.write_text(json.dumps({"contract": contract, "blocks": blocks}))
+
+
+def test_a_long_run_draws_a_window_and_renders_only_rows_in_view(page: Any,
+                                                                 tmp_path: pathlib.Path) -> None:
+    bundle = tmp_path / "long.json"
+    _long_run(bundle, 3000)
+    page.goto((STATIC / "index.html").as_uri())
+    page.get_by_test_id("open-bundle").set_input_files(str(bundle))
+    assert _status(page)[0] == "info"  # first_touch.model, once
+    assert "Steps (3002)" in page.get_by_test_id("tab-steps").inner_text()
+    assert page.get_by_test_id("steps").locator("li").count() < 60
+    window = page.get_by_test_id("graph-window").inner_text()
+    assert "positions 0 to 449 of 3000" in window
+    assert page.locator(".react-flow__node").count() <= 450
+    page.mouse.move(500, 700)
+    for _ in range(20):
+        page.mouse.wheel(0, 5000)
+    page.wait_for_timeout(200)
+    page.get_by_test_id("steps").locator("button").nth(3).click()
+    window = page.get_by_test_id("graph-window")
+    sync_api.expect(window).not_to_contain_text("positions 0 to", timeout=5000)
+    assert page.get_by_test_id("steps").locator("li").count() < 60
+    assert page.problems == []

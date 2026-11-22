@@ -65,6 +65,19 @@ never says a run is safe. The coverage bar shows the tier and which pinned edges
 wrote blocks; in the quick tier, the agent's own tools (shell, files, web) are
 not observed.
 
+The Incidents tab lists what deserves attention, in the order the run happened:
+problems with the record, every signal, and every action not simply allowed (a
+policy `deny` is a hard rule; `step_up`, `defer`, `redact`, `advisory_deny` and a
+rejected approval are informational). Each opens its block. **Export** saves the
+whole run with that list; whoever opens the file verifies the run again and
+recomputes the list, so an edited list shows as failed. No new key is involved:
+the blocks' own signatures and the keys the contract pins are all it relies on.
+
+Verification runs in a worker, so the page stays responsive; lists render only
+the rows in view, and on a run of more than 600 blocks the graph draws a window
+of steps around the one chosen in the list. A run of 20,000 blocks verifies in
+about five seconds.
+
 The service listens on 127.0.0.1 only, answers only loopback host names, and
 reads nothing in a run directory but `contract.json`, the block files and
 `bundle.json` (no keys), never following symlinks.
