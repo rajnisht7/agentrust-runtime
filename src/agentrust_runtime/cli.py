@@ -30,6 +30,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     start.add_argument("--cmcp-config", type=pathlib.Path, help="record tool calls through cMCP")
     start.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
+    start.add_argument("--task", help="what the run is for; its salted commitment is signed into "
+                       "the contract and the text is kept in the run directory only")
+    start.add_argument("--name", help="a name for the run, signed into the contract as it is")
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
     check = sub.add_parser("verify", help="verify a run bundle")
@@ -52,7 +55,8 @@ def _run(args: argparse.Namespace) -> int:
         template = json.loads(args.contract.read_text(encoding="utf-8"))
         requester = load_key(args.requester_key.read_text(encoding="utf-8"))
         result = run_agent(template, requester, agent, runs_dir=args.runs_dir,
-                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config)
+                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
+                           task=args.task, name=args.name)
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP

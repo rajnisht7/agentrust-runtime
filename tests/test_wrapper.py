@@ -493,3 +493,69 @@ def test_verify_refuses_what_is_not_a_bundle(tmp_path: pathlib.Path, content: st
     path.write_text(content)
     assert cli(["verify", str(path)]) == 2
     assert cli(["verify", str(tmp_path / "missing.json")]) == 2
+
+
+# ── The task and the run's name ──────────────────────────────────────────────
+
+
+def test_a_task_is_committed_in_the_contract_and_kept_here_only(
+        setup: dict[str, Any], tmp_path: pathlib.Path, capsys: Any) -> None:
+    """The contract carries the RFC's salted commitment, never the text; the text
+    and salt stay in the run directory, readable by its owner only."""
+    import hashlib
+
+    template = tmp_path / "task.json"
+    template.write_text(json.dumps({"requester": {"id": "workload:test"}}))
+    key = tmp_path / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    os.environ["AGENT_PLAN"] = json.dumps([["model", "fake-text"]])
+    task = "What is the current weather in Tokyo?"
+    assert cli(["run", "--contract", str(template), "--requester-key", str(key),
+                "--model-upstream", setup["upstream"], "--runs-dir", str(setup["tmp"] / "runs"),
+                "--task", task, "--name", "Tokyo weather", "--", *AGENT]) == 0
+    capsys.readouterr()
+    [directory] = (setup["tmp"] / "runs").iterdir()
+    contract = json.loads((directory / "contract.json").read_text())
+    kept = json.loads((directory / "task.json").read_text())
+    assert (directory / "task.json").stat().st_mode & 0o777 == 0o600
+    assert kept["statement"] == task
+    salt = base64.urlsafe_b64decode(kept["salt"] + "=" * (-len(kept["salt"]) % 4))
+    assert len(salt) == 32
+    assert contract["task"] == {
+        "statement_commitment": "sha256:" + hashlib.sha256(salt + task.encode()).hexdigest()}
+    assert contract["name"] == "Tokyo weather"
+    bundle = json.loads((directory / "bundle.json").read_text())
+    assert task not in json.dumps(bundle)  # the record holds the commitment only
+    assert bundle["contract"]["name"] == "Tokyo weather"
+
+
+def test_each_run_draws_its_own_salt(setup: dict[str, Any]) -> None:
+    first = run({"requester": {"id": "workload:test"}}, setup["requester"], AGENT,
+                runs_dir=setup["tmp"] / "runs", task="same task")
+    second = run({"requester": {"id": "workload:test"}}, setup["requester"], AGENT,
+                 runs_dir=setup["tmp"] / "runs", task="same task")
+    commitments = {json.loads((r.directory / "contract.json").read_text())["task"]
+                   ["statement_commitment"] for r in (first, second)}
+    assert len(commitments) == 2
+
+
+@pytest.mark.parametrize("template, task, name, error", [
+    ({"task": TASK}, "a task", None, "give the task once"),
+    ({"name": "one"}, None, "another", "give the run's name once"),
+    ({}, "", None, "non-empty"),
+])
+def test_task_and_name_are_given_once(setup: dict[str, Any], template: dict[str, Any],
+                                      task: Any, name: Any, error: str) -> None:
+    with pytest.raises(RunError, match=error):
+        run({"requester": {"id": "workload:test"}, **template}, setup["requester"], AGENT,
+            runs_dir=setup["tmp"] / "runs", task=task, name=name)
+    assert not (setup["tmp"] / "runs").exists() or not any((setup["tmp"] / "runs").iterdir())
+
+
+def test_a_name_the_template_already_holds_may_be_given_again(setup: dict[str, Any]) -> None:
+    result = run({"requester": {"id": "workload:test"}, "task": TASK, "name": "same"},
+                 setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs", name="same")
+    assert json.loads((result.directory / "contract.json").read_text())["name"] == "same"
+    assert not (result.directory / "task.json").exists()  # no task text was given

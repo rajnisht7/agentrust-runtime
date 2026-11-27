@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -123,6 +124,37 @@ def prepare_contract(
     return signed
 
 
+TASK_FILE = "task.json"
+
+
+def task_commitment(statement: str, salt: bytes) -> str:
+    """The contract's ``task.statement_commitment`` for *statement*: the task
+    contract RFC's ``"sha256:" + hex(SHA-256(salt || UTF-8 statement))``."""
+    return "sha256:" + hashlib.sha256(salt + statement.encode("utf-8")).hexdigest()
+
+
+def _with_task_and_name(
+    template: dict[str, Any], task: str | None, name: str | None
+) -> tuple[dict[str, Any], bytes | None]:
+    """*template* with the task's commitment and the run's name set, and the
+    salt drawn for the task. Each is given once: here or in the template."""
+    if not isinstance(template, dict):
+        raise RunError("the contract must be a JSON object")
+    salt = None
+    if task is not None:
+        if not isinstance(task, str) or not task:
+            raise RunError("the task must be non-empty text")
+        if "task" in template:
+            raise RunError('give the task once: as the task text, or as the contract\'s "task"')
+        salt = secrets.token_bytes(32)
+        template = {**template, "task": {"statement_commitment": task_commitment(task, salt)}}
+    if name is not None:
+        if "name" in template and template["name"] != name:
+            raise RunError("give the run's name once: as the name, or as the contract's \"name\"")
+        template = {**template, "name": name}
+    return template, salt
+
+
 class RecordedRun:
     """One recorded run: its keys, contract, edges and, at the end, its bundle.
 
@@ -138,7 +170,14 @@ class RecordedRun:
         runs_dir: pathlib.Path,
         model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
         cmcp_config: pathlib.Path | None = None,
+        task: str | None = None,
+        name: str | None = None,
     ) -> None:
+        """*task*, the text of what the run is for: its salted commitment goes
+        into the signed contract, and the text with its salt is kept in the run
+        directory only (``task.json``, 0600). *name*, a name for the run, goes
+        into the contract as it is."""
+        template, salt = _with_task_and_name(template, task, name)
         self.upstreams = _upstreams(model_upstream)
         self.cmcp_config = cmcp_config
         names = ["wrapper"]
@@ -159,6 +198,9 @@ class RecordedRun:
         for sub in ("blocks", "edges", "logs", "tips"):
             (directory / sub).mkdir(mode=0o700)
         _write(directory / "contract.json", json.dumps(self.contract, indent=2) + "\n", 0o644)
+        if task is not None and salt is not None:
+            kept = {"statement": task, "salt": _b64(salt)}
+            _write(directory / TASK_FILE, json.dumps(kept) + "\n", 0o600)
         commitment_key = new_commitment_key()
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
 
@@ -249,12 +291,16 @@ def run_agent(
     runs_dir: pathlib.Path,
     model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
     cmcp_config: pathlib.Path | None = None,
+    task: str | None = None,
+    name: str | None = None,
 ) -> RunResult:
-    """Run *command* as a child process, as one recorded run. See the module docstring."""
+    """Run *command* as a child process, as one recorded run. See the module
+    docstring; *task* and *name* as for RecordedRun."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
-                           model_upstream=model_upstream, cmcp_config=cmcp_config)
+                           model_upstream=model_upstream, cmcp_config=cmcp_config,
+                           task=task, name=name)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -277,6 +323,8 @@ def recorded_run(
     runs_dir: str | os.PathLike[str] = "agentrust-runs",
     model_upstream: str | Iterable[str] | Mapping[str, str] | None = None,
     cmcp_config: str | os.PathLike[str] | None = None,
+    task: str | None = None,
+    name: str | None = None,
 ) -> Iterator[RecordedRun]:
     """Record the code inside the block, in this process, as one run::
 
@@ -292,7 +340,7 @@ def recorded_run(
     values are restored on leaving. Clients created before the block do not see
     it: pass them ``run.env``'s base URLs instead. The run ends completed if the
     block returns, killed on KeyboardInterrupt, and failed on any other
-    exception, which is raised as usual.
+    exception, which is raised as usual. *task* and *name* as for RecordedRun.
     """
     template = (
         contract if isinstance(contract, dict)
@@ -305,6 +353,7 @@ def recorded_run(
     recorded = RecordedRun(
         template, requester, runs_dir=pathlib.Path(runs_dir), model_upstream=model_upstream,
         cmcp_config=pathlib.Path(cmcp_config) if cmcp_config is not None else None,
+        task=task, name=name,
     )
     recorded.start()
     saved = {name: os.environ.get(name) for name in recorded.env}
