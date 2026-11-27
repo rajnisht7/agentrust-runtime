@@ -21,7 +21,17 @@ agentrust run ... --model-upstream anthropic=https://api.anthropic.com \
 ```
 
 `task.json` is a task contract (trace-spec `docs/rfcs/task-contract.md`) without
-`edge_keys` or `sig`, and with `"requester": {"id": ...}`. For each run the wrapper:
+`edge_keys` or `sig`, and with `"requester": {"id": ...}`.
+
+`--task "..."` gives the text of what the run is for, in place of the contract's
+`task`: the wrapper draws a 32-byte salt and signs the contract's salted
+`statement_commitment` over it, and keeps the text and salt in the run directory
+only (`task.json`, 0600), so whoever holds them can show what the run was for and
+anyone can check it against the signed contract. `--name "..."` puts a name for
+the run into the contract, as it is. `run_agent` and `recorded_run` take `task=`
+and `name=` too.
+
+For each run the wrapper:
 
 1. draws a fresh key per edge and a commitment key, pins the edge keys in the
    contract and signs it with the requester's key;
