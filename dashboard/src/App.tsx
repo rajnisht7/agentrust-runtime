@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { readFile, verify, type RunData, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
+import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import VerifyWorker from "./verify.worker?worker&inline";
 
@@ -183,14 +184,16 @@ export function startedAt(name: string): string | null {
   const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
   if (!m) return null;
   const [, y, mo, d, h, mi, se] = m.map(Number) as number[];
-  const date = new Date(Date.UTC(y as number, (mo as number) - 1, d, h, mi, se));
-  return date.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  return clock(Date.UTC(y as number, (mo as number) - 1, d, h, mi, se), true);
 }
 
 interface Checked {
   status: Status;
   outcome: string | null;
   names: Names;
+  /** Whether the run had ended when it was checked: a live run is checked
+   * once for its name, then again when it ends. */
+  finished: boolean;
 }
 
 const LIST_STATUS: Record<Status["state"], [string, string]> = {
@@ -229,26 +232,30 @@ function RunSummary({ summary, checked }: { summary: Summary; checked: Checked |
   );
 }
 
-/** Each ended run in the list, verified here one at a time in the background,
- * so the list shows what this browser checked rather than what a file says. */
+/** Each run in the list, verified here one at a time in the background, so the
+ * list shows what this browser checked rather than what a file says: a live run
+ * once as it is (for its name), and again once it has ended. */
 function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
   const [checked, setChecked] = useState<Map<string, Checked>>(new Map());
-  const todo = (runs ?? []).filter((r) => r.finished && !checked.has(r.name)).map((r) => r.name);
-  const next = todo[0] ?? null;
+  const todo = (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished);
+  const next = todo[0]?.name ?? null;
+  const nextFinished = todo[0]?.finished ?? false;
   useEffect(() => {
     if (!next) return;
     let current = true;
     let worker: Worker | null = null;
     let names: Promise<Names> = Promise.resolve(NO_NAMES);
+    let finished = nextFinished;
     // A run that fails verification gets no name from its record: the record
     // cannot be relied on for one.
     const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
-        status: v.status, outcome: outcomeOf(v.blocks), names: n })));
+        status: v.status, outcome: outcomeOf(v.blocks), names: n, finished })));
     void fetch(`api/runs/${encodeURIComponent(next)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((run) => {
         if (!current) return;
+        finished = run.finished;
         names = runNames(run);
         try {
           worker = new VerifyWorker();
@@ -260,11 +267,12 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
         }
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
-        status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES })));
+        status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
+        finished: nextFinished })));
     return () => {
       current = false;
       worker?.terminate();
     };
-  }, [next]);
+  }, [next, nextFinished]);
   return checked;
 }

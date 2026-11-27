@@ -1,6 +1,7 @@
 import { describe as group, expect, it } from "vitest";
-import { checkKept, clock, compact, lines, NOTHING_KEPT, readRequest, readResponse, summary, type Context } from "../src/content";
+import { checkKept, compact, lines, mergeKept, NOTHING_KEPT, readRequest, readResponse, summary, type Context } from "../src/content";
 import { askedBy, sameTool, type Block } from "../src/model";
+import { clock } from "../src/time";
 import anthropicRun from "./fixtures/content-anthropic.json";
 import openaiRun from "./fixtures/content-openai.json";
 import denyRun from "./fixtures/deny.json";
@@ -260,9 +261,13 @@ group("details from Claude Code's real request shapes", () => {
   });
 
   it("gives times to the millisecond with the viewer's offset from UTC", () => {
+    // Local time, with the zone as the browser names it (or its offset).
     expect(clock(Date.UTC(2026, 10, 22, 8, 5, 29, 250))).toMatch(
-      /^2026-11-2[12] \d\d:\d\d:29\.250 UTC[+-]\d\d:\d\d$/);
-    expect(clock("x")).toBe("unknown");
+      /^2026-11-2[12] \d\d:\d\d:29\.250 [A-Za-z][\w+:-]*$/);
+    expect(clock("2026-11-22T08:05:29.250Z")).toBe(clock(Date.UTC(2026, 10, 22, 8, 5, 29, 250)));
+    expect(clock(Date.UTC(2026, 10, 22, 8, 5, 29), true)).toMatch(/^2[12] \S+, \d\d:\d\d [A-Za-z][\w+:-]*$/);
+    expect(clock(undefined)).toBe("unknown");
+    expect(clock("not a time")).toBe("not a time");
   });
 });
 
@@ -337,5 +342,17 @@ group("a decision without a recorded rule", () => {
     expect(at("deny")).toBe("none recorded: no policy matched (Cedar's default deny)");
     expect(at("redact")).toBe("none recorded");
     expect(at("step_up")).toBe("none recorded");
+  });
+});
+
+group("kept content read in parts", () => {
+  it("adds what was checked since, and keeps what it had when nothing new came", () => {
+    const a = { values: new Map([["c1", new Uint8Array([1])]]), rejected: 1, any: true };
+    const b = { values: new Map([["c2", new Uint8Array([2])]]), rejected: 0, any: true };
+    const both = mergeKept(a, b);
+    expect([...both.values.keys()]).toEqual(["c1", "c2"]);
+    expect(both.rejected).toBe(1);
+    expect(mergeKept(a, NOTHING_KEPT)).toBe(a);
+    expect(mergeKept(NOTHING_KEPT, NOTHING_KEPT).any).toBe(false);
   });
 });

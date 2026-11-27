@@ -10,6 +10,7 @@
 // as not kept.
 
 import type { Block } from "./model";
+import { clock } from "./time";
 
 export type Source = "signed" | "kept" | "derived" | "claim";
 
@@ -65,6 +66,12 @@ export async function checkKept(served: { key: string | null; items: unknown[] }
     else rejected++;
   }
   return { values, rejected, any: true };
+}
+
+/** *more* (values checked since) added to *old*. */
+export function mergeKept(old: Kept, more: Kept): Kept {
+  if (!more.any) return old;
+  return { values: new Map([...old.values, ...more.values]), rejected: old.rejected + more.rejected, any: true };
 }
 
 // ── Reading kept bytes ───────────────────────────────────────────────────────
@@ -247,16 +254,6 @@ export interface Context {
   modelEdge: boolean;
   /** The task text the wrapper kept, already checked against the contract. */
   task?: string | null;
-}
-
-export function clock(ms: unknown): string {
-  if (typeof ms !== "number") return "unknown";
-  const d = new Date(ms);
-  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
-  const offset = -d.getTimezoneOffset();
-  const zone = `UTC${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)} ${zone}`;
 }
 
 function seconds(ms: number): string {

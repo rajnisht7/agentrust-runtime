@@ -90,6 +90,35 @@ def _read(path: pathlib.Path) -> bytes | None:
         return handle.read(MAX_BYTES + 1)
 
 
+#: How much of the end of a block file is read to find its last block.
+TAIL_BYTES = 64 * 1024
+
+
+def _last_line(path: pathlib.Path) -> Any:
+    """The last complete line of a file, parsed, reading only its end: the run
+    list asks for every run's last wrapper block twice a second, and a long
+    run's file is megabytes. None when there is none, or it is not JSON."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        start = max(0, info.st_size - TAIL_BYTES)
+        handle.seek(start)
+        data = handle.read(TAIL_BYTES)
+    lines = data[:data.rfind(b"\n") + 1].splitlines()
+    if start and lines:
+        lines = lines[1:]  # the first may be the end of a line cut by the seek
+    try:
+        return json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+
+
 def _json(path: pathlib.Path) -> Any:
     data = _read(path)
     if data is None:
@@ -150,12 +179,9 @@ class Runs:
             return None
         finished = (directory / "bundle.json").exists()
         outcome = None
-        wrapper = _read(directory / "blocks" / "wrapper.jsonl")
-        if wrapper:
-            blocks, _ = _lines(wrapper)
-            last = blocks[-1] if blocks else None
-            if isinstance(last, dict) and last.get("kind") == "run_end":
-                outcome = (last.get("body") or {}).get("outcome")
+        last = _last_line(directory / "blocks" / "wrapper.jsonl")
+        if isinstance(last, dict) and last.get("kind") == "run_end":
+            outcome = (last.get("body") or {}).get("outcome")
         return {"name": name, "finished": finished, "outcome": outcome,
                 "edges": [p.stem for p in self.block_files(directory)],
                 "label": self.label(directory)}
@@ -202,8 +228,11 @@ class Runs:
                 sent[path.name] = start + end
         return new
 
-    def content(self, name: str, edge: str | None = None) -> dict[str, Any] | None:
-        """What the edges kept, or with *edge*, what that one edge kept."""
+    def content(self, name: str, edge: str | None = None,
+                after: dict[str, int] | None = None) -> dict[str, Any] | None:
+        """What the edges kept, or with *edge*, what that one edge kept; with
+        *after* (bytes already read, by edge), only what was kept since. "read"
+        gives the bytes now read, by edge, for the next call."""
         directory = self.directory(name)
         if directory is None:
             return None
@@ -215,8 +244,15 @@ class Runs:
             )
         except OSError:
             files = []
+        read: dict[str, int] = {}
         for path in files:
-            items.extend(i for i in _lines(_read(path) or b"")[0]
+            data = _read(path) or b""
+            start = (after or {}).get(path.stem, 0)
+            if not 0 <= start <= len(data):
+                start = 0  # not this file's offset: read it whole (repeats are harmless)
+            found, end = _lines(data[start:])
+            read[path.stem] = start + end
+            items.extend(i for i in found
                          if isinstance(i, dict) and set(i) == {"commitment", "data"})
         key = _read(directory / "commitment.key") if items else None
         task = _json(directory / "task.json")
@@ -224,7 +260,7 @@ class Runs:
                 and all(isinstance(v, str) for v in task.values())):
             task = None
         return {"key": key.decode("ascii", "replace").strip() if key else None, "items": items,
-                "task": task}
+                "task": task, "read": read}
 
     def inputs(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
@@ -309,11 +345,18 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         """{"key": the run's commitment key or null, "items": [{"commitment",
         "data"}], "task": {"statement", "salt"} or null}: what the edges and the
         wrapper kept, unchecked; ``?edge=wrapper`` limits the items to one
-        edge's. The page checks each item against the signed blocks, and the
-        task against the contract's commitment; the key is sent only when there
-        is content."""
+        edge's, and ``?after=cmcp:120,model-gateway:4096`` to what was kept
+        after the bytes already read (``"read"`` in the reply). The page checks
+        each item against the signed blocks, and the task against the
+        contract's commitment; the key is sent only when there is content."""
         edge = request.query_params.get("edge") or None
-        found = await asyncio.to_thread(runs.content, request.path_params["name"], edge)
+        after: dict[str, int] = {}
+        for part in (request.query_params.get("after") or "").split(","):
+            stem, _, offset = part.rpartition(":")
+            if stem and offset.isdigit():
+                after[stem] = int(offset)
+        found = await asyncio.to_thread(runs.content, request.path_params["name"], edge,
+                                        after)
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_inputs(request: Request) -> Response:

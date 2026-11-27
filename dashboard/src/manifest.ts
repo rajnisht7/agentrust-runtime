@@ -8,6 +8,7 @@
 import { canonicalize } from "@agentrust-io/trust-record-verify";
 import type { Check } from "./audit";
 import type { Block } from "./model";
+import { clock } from "./time";
 
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const sha256 = async (bytes: Uint8Array) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)));
@@ -256,8 +257,7 @@ export async function manifestView(kept: string | null, anchor: unknown, blocks:
   const from = Date.parse(String(m.issued_at));
   const until = Date.parse(String(m.expires_at));
   checks.push({ label: "in force", ok: typeof start === "number" && from <= start && start <= until,
-                detail: `issued ${String(m.issued_at)}, expires ${String(m.expires_at)}; run started ${
-                  typeof start === "number" ? new Date(start).toISOString() : "unknown"}` });
+                detail: `issued ${clock(m.issued_at)}, expires ${clock(m.expires_at)}; run started ${clock(start)}` });
   const identity = claim?.gateway?.agent_identity;
   if (claim) {
     checks.push({ label: "TRACE claim", ok: !!identity && identity.manifest_id === m.manifest_id &&

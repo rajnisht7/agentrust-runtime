@@ -115,19 +115,21 @@ export function contractSections(contract: unknown, v: Verified, facts: Contract
     ],
   });
 
+  // What the run used, always; beside each limit when the contract sets one.
   const limits = (c.limits ?? {}) as Record<string, unknown>;
   const limitLines: Line[] = [];
-  const pair = (key: string, label: string, actual: number | null) => {
-    if (typeof limits[key] === "number") {
-      limitLines.push(signed(label, String(limits[key])));
-      if (actual !== null) limitLines.push(derived(`${label}: used`, String(actual)));
-    }
+  const pair = (key: string, label: string, usedLabel: string, actual: number | null) => {
+    if (typeof limits[key] === "number") limitLines.push(signed(label, String(limits[key])));
+    limitLines.push(derived(usedLabel, actual === null ? "not known (no run_start)" : String(actual)));
   };
-  pair("max_steps", "max steps (tool calls)", used.steps);
-  pair("max_seconds", "max seconds (edges' clocks)", used.seconds);
-  pair("max_input_tokens", "max input tokens", used.inputTokens);
-  pair("max_output_tokens", "max output tokens", used.outputTokens);
-  sections.push({ title: "Limits", lines: limitLines.length ? limitLines : [absent("limits", "none given")] });
+  if (!["max_steps", "max_seconds", "max_input_tokens", "max_output_tokens"].some((k) => typeof limits[k] === "number")) {
+    limitLines.push(absent("limits", "none given"));
+  }
+  pair("max_steps", "max steps (tool calls)", "tool calls used", used.steps);
+  pair("max_seconds", "max seconds (edges' clocks)", "seconds used (edges' clocks)", used.seconds);
+  pair("max_input_tokens", "max input tokens", "input tokens used", used.inputTokens);
+  pair("max_output_tokens", "max output tokens", "output tokens used", used.outputTokens);
+  sections.push({ title: "Limits and use", lines: limitLines });
 
   const beat = (c.heartbeat ?? {}) as Record<string, unknown>;
   const setting = (key: string, label: string, fallback: number) =>

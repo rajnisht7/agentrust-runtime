@@ -2,6 +2,7 @@ import { blockDigest } from "@agentrust-io/trust-record-verify";
 import { describe as group, expect, it } from "vitest";
 import { canonicalBody, claimChecks, claimFacts, claimSignature, pairEntries, readChain } from "../src/audit";
 import type { Block } from "../src/model";
+import { clock } from "../src/time";
 import auditRun from "./fixtures/audit-run.json";
 
 // A real run: cMCP's stored audit entries (as text), its signed TRACE claim,
@@ -126,7 +127,7 @@ group("what the claim states", () => {
     expect(f["The claim/left out"]).toBe("model, build_provenance: not observed by this gateway, so not claimed");
     expect(f["Catalog/drift"]).toBe("none detected");
     expect(f["Agent identity/manifest"]).toBe("none bound");
-    expect(f["The claim/signed at"]).toBe(new Date(RUN.claim.trace.iat * 1000).toISOString());
+    expect(f["The claim/signed at"]).toBe(clock(RUN.claim.trace.iat * 1000));
   });
 
   it("states a tripped kill switch, drift, exceptions, crossings and a stale attestation", () => {

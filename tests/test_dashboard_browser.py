@@ -494,7 +494,7 @@ def test_the_contract_tab_shows_what_the_run_was_signed_for(page: Any,
         assert start["body"]["contract"] in text and "yes: run_start names this digest" in text
         assert "workload:test" in text and "who holds this key is not checked here" in text
         assert "admin.delete, weather.get; outside the list: admin.delete" in text
-        assert "max steps (tool calls)\n5" in text and "max steps (tool calls): used\n2" in text
+        assert "max steps (tool calls)\n5" in text and "tool calls used\n2" in text
         assert "weather.get" in text and "not in the record" in text
         _no_claims(page)
     finally:
@@ -1031,6 +1031,56 @@ def test_switching_runs_goes_from_one_drawn_run_to_the_next(page: Any,
         assert len(seen) == 2, seen
         assert seen[0].startswith("First run @ ") and seen[1].startswith("Second run @ ")
         assert page.get_by_test_id("run-view-loading").count() == 0
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_live_run_is_named_and_its_details_grow_with_it(page: Any, setup: dict[str, Any],
+                                                         tmp_path: pathlib.Path) -> None:
+    """Replays a named run's files as they were written: the list names it while
+    it runs, and Details reads only what was kept since its last read."""
+    done = _named(setup, task=PARIS)
+    live = tmp_path / "live" / done.name
+    (live / "blocks").mkdir(parents=True)
+    (live / "content").mkdir()
+    for name in ("contract.json", "task.json", "commitment.key"):
+        shutil.copy(done / name, live / name)
+    blocks = {p.name: p.read_text().splitlines(keepends=True)
+              for p in (done / "blocks").glob("*.jsonl")}
+    content = {p.name: p.read_text() for p in (done / "content").glob("*.jsonl")}
+    for name, lines in blocks.items():
+        (live / "blocks" / name).write_text("".join(lines[:1]))
+    shutil.copy(done / "content" / "wrapper.jsonl", live / "content" / "wrapper.jsonl")
+    url, stop = serve(create_app(live.parent, poll=0.1))
+    asked: list[str] = []
+    page.on("request",
+            lambda r: "/content" in r.url and "edge=" not in r.url and asked.append(r.url))
+    try:
+        page.goto(url + "/")
+        title = page.get_by_test_id("run-title")
+        sync_api.expect(title).to_have_text(f"agent: {PARIS}", timeout=10000)  # named while live
+        assert page.get_by_test_id("run-status").inner_text() == "live"
+        _open_run(page, url, live.name)
+        page.get_by_test_id("details").click()
+        sync_api.expect(page.get_by_test_id("details-note")).to_be_visible()
+        for name, lines in blocks.items():
+            with (live / "blocks" / name).open("a") as handle:
+                handle.write("".join(lines[1:]))
+        for name, text in content.items():
+            if name != "wrapper.jsonl":
+                (live / "content" / name).write_text(text)
+        steps = page.get_by_test_id("steps")
+        sync_api.expect(steps).to_contain_text("model", timeout=10000)
+        sync_api.expect(page.get_by_test_id("details-note")).to_contain_text("kept values match",
+                                                                            timeout=10000)
+        did = _what_it_did(page, "model_call")
+        assert "answered" in did and "not kept" not in did
+        assert len(asked) >= 2 and all("after=" in u for u in asked[1:])  # only what is new
+        # Local time, with a zone, the same in the panel and in Details.
+        observed = page.get_by_test_id("detail").locator("dd").nth(3).inner_text()
+        assert re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \S+ \(", observed), observed
+        assert observed.split(" (")[0] in did
     finally:
         stop()
     assert page.problems == []

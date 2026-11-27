@@ -77,7 +77,10 @@ group("the contract tab", () => {
     const s = await sections(run());
     expect(s["Heartbeats and signals"]!["heartbeat every seconds"]).toEqual(
       { label: "heartbeat every seconds", value: "10 (the default; not in the contract)", source: null });
-    expect(s["Limits"]!.limits!.value).toBe("none given");
+    expect(s["Limits and use"]!.limits!.value).toBe("none given");
+    // What the run used is shown even with no limit to compare it with.
+    expect(s["Limits and use"]!["tool calls used"]).toEqual({ label: "tool calls used", value: "2", source: "derived" });
+    expect(s["Limits and use"]!["input tokens used"]!.source).toBe("derived");
   });
 });
 

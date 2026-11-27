@@ -124,9 +124,45 @@ def test_no_secret_in_a_run_directory_is_reachable(dashboard) -> None:
     assert b"secret" not in every and b"c2VjcmV0" not in every
     # A run that kept no content gets no key either.
     assert httpx.get(url + f"/api/runs/{NAME}/content").json() == {
-        "key": None, "items": [], "task": None}
+        "key": None, "items": [], "task": None, "read": {}}
 
 
+
+
+def test_content_since_what_was_read(dashboard) -> None:
+    """A live run's Details asks only for what was kept since its last read."""
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "content").mkdir()
+    kept = directory / "content" / "cmcp.jsonl"
+    kept.write_text(json.dumps(ITEM) + "\n")
+    first = httpx.get(url + f"/api/runs/{NAME}/content").json()
+    assert first["items"] == [ITEM] and first["read"] == {"cmcp": kept.stat().st_size}
+    later = {"commitment": "hmac-sha256:" + "c" * 64, "data": "TGF0ZXI"}
+    with kept.open("a") as handle:
+        handle.write(json.dumps(later) + "\n" + '{"commitment": "half')  # one line not yet complete
+    after = f"cmcp:{first['read']['cmcp']}"
+    second = httpx.get(url + f"/api/runs/{NAME}/content", params={"after": after}).json()
+    assert second["items"] == [later]
+    assert second["read"]["cmcp"] == kept.stat().st_size - len('{"commitment": "half')
+    # An offset that cannot be this file's: read it whole, never fail.
+    for bad in ("cmcp:999999", "cmcp:-1", "cmcp:x", "nonsense"):
+        got = httpx.get(url + f"/api/runs/{NAME}/content", params={"after": bad}).json()
+        assert len(got["items"]) == 2
+
+
+def test_the_list_reads_only_the_end_of_a_long_wrapper_file(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    beat = json.dumps({**BLOCK, "kind": "heartbeat", "body": {"pad": "x" * 500}})
+    end = json.dumps({**BLOCK, "kind": "run_end", "body": {"outcome": "completed"}})
+    (directory / "blocks" / "wrapper.jsonl").write_text((beat + "\n") * 400 + end + "\n")
+    assert (directory / "blocks" / "wrapper.jsonl").stat().st_size > 3 * 64 * 1024
+    assert httpx.get(url + "/api/runs").json()[0]["outcome"] == "completed"
+    # A last line still being written is not read as the last block.
+    with (directory / "blocks" / "wrapper.jsonl").open("a") as handle:
+        handle.write('{"kind": "heartb')
+    assert httpx.get(url + "/api/runs").json()[0]["outcome"] == "completed"
 
 # ── The task and the owner's label ───────────────────────────────────────────
 
@@ -222,7 +258,10 @@ def test_kept_content_is_served_with_the_key_and_nothing_else(dashboard, tmp_pat
     private.write_text(json.dumps({"commitment": "x", "data": "a2V5"}) + "\n")
     (directory / "content" / "model-gateway.jsonl").symlink_to(private)
     got = httpx.get(url + f"/api/runs/{NAME}/content").json()
-    assert got == {"key": "c2VjcmV0", "items": [ITEM], "task": None}
+    size = (directory / "content" / "cmcp.jsonl").stat().st_size
+    # The symlink is not followed: nothing read from it.
+    assert got == {"key": "c2VjcmV0", "items": [ITEM], "task": None,
+                   "read": {"cmcp": size, "model-gateway": 0}}
     assert b"edge_key" not in httpx.get(url + f"/api/runs/{NAME}/content").content
     assert httpx.get(url + "/api/runs/20991231T000000Z-00000000/content").status_code == 404
     # One edge's items only, for naming a run without downloading the rest.

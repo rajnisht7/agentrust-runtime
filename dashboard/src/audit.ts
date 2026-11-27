@@ -5,6 +5,7 @@
 
 import { canonicalize } from "@agentrust-io/trust-record-verify";
 import type { Block } from "./model";
+import { clock } from "./time";
 
 export interface Entry {
   raw: string;
@@ -189,7 +190,7 @@ export interface FactSection {
 }
 
 const list = (v: unknown) => (Array.isArray(v) && v.length ? v.map(String).join(", ") : "none");
-const when = (seconds: unknown) => (typeof seconds === "number" ? new Date(seconds * 1000).toISOString() : "not stated");
+const when = (seconds: unknown) => (typeof seconds === "number" ? clock(seconds * 1000) : "not stated");
 
 // cmcp agent_manifest.verify_agent_manifest_binding: where the subject came from.
 const SUBJECT_SOURCES: Record<string, string> = {

@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
+import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { contractSections } from "./contract";
+import { clock } from "./time";
 import { Graph } from "./Graph";
 import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
@@ -148,16 +149,23 @@ export function RunView({ run, served, label = null, onReady, knownNames }: {
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
   const available = served;
   // Details: the run's kept content, each value checked against its signed
-  // commitment here; loaded when Details is turned on, and again as a live
-  // run grows.
+  // commitment here; loaded when Details is turned on, then, as a live run
+  // grows, only what was kept since (the service says how far it has read).
+  const contentRead = useRef<Record<string, number>>({});
   useEffect(() => {
     if (!details || !available) return;
     let current = true;
-    void fetch(`api/runs/${encodeURIComponent(run.name)}/content`)
-      .then((r) => (r.ok ? r.json() : { key: null, items: [] }))
-      .then(checkKept)
-      .then((k) => current && setKept(k))
-      .catch(() => current && setKept(NOTHING_KEPT));
+    const after = Object.entries(contentRead.current).map(([edge, n]) => `${edge}:${n}`).join(",");
+    void fetch(`api/runs/${encodeURIComponent(run.name)}/content${after ? `?after=${encodeURIComponent(after)}` : ""}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (served: { key: string | null; items: unknown[]; read?: Record<string, number> } | null) => {
+        if (!served) return;
+        const more = await checkKept(served);
+        if (!current) return;
+        contentRead.current = served.read ?? {};
+        setKept((old) => mergeKept(old, more));
+      })
+      .catch(() => undefined); // keep what was already checked
     return () => {
       current = false;
     };
@@ -554,7 +562,7 @@ function ManifestPanel({ view, served }: { view: ManifestView | null; served: bo
   const a = m?.artifacts ?? {};
   const rows: [string, unknown][] = m ? [
     ["manifest id", m.manifest_id], ["agent", m.agent_id], ["issuer", m.issuer], ["version", m.version],
-    ["crypto profile", m.crypto_profile], ["issued", m.issued_at], ["expires", m.expires_at],
+    ["crypto profile", m.crypto_profile], ["issued", clock(m.issued_at)], ["expires", clock(m.expires_at)],
     ["system prompt", a.system_prompt?.hash], ["model", a.model_identity ? `${a.model_identity.version ?? ""} (${a.model_identity.deployment_type ?? ""})` : undefined],
     ["policy bundle", a.policy_bundle ? `${a.policy_bundle.hash} (${a.policy_bundle.policy_language}, ${a.policy_bundle.enforcement_mode})` : undefined],
     ["tool catalog", a.tool_manifest ? `${a.tool_manifest.catalog_hash}; dynamic registration ${a.tool_manifest.allow_dynamic_registration ? "allowed" : "not allowed"}; rug pull: ${a.tool_manifest.rug_pull_policy}` : undefined],
@@ -647,7 +655,7 @@ function AuditPanel({ view, served, finished, onSelect }: {
                   <span className={e.hashOk ? "" : "text-red-700"}>{String(v.entry_type)}</span>
                   {v.tool_name && <span>{String(v.tool_name)}: {String(v.policy_decision)}</span>}
                   {v.entry_type === "tool_call" && <span className="text-neutral-500">policy {String(v.policy_rule_matched ?? "none")}</span>}
-                  <span className="text-neutral-500">{String(v.timestamp_utc ?? "")}</span>
+                  <span className="text-neutral-500">{v.timestamp_utc ? clock(v.timestamp_utc) : ""}</span>
                   {block && (
                     <button className="text-violet-700 underline dark:text-violet-300" onClick={() => onSelect(block)}
                             title="Paired by order, tool, decision and policy (derived)">its block</button>
@@ -1023,7 +1031,7 @@ function Detail({ node, context }: { node: Node; context: Context | null }) {
         <dt className="text-neutral-500">prev</dt><dd className="break-all">{b.prev ?? "none"}</dd>
         <dt className="text-neutral-500">parents</dt><dd className="break-all">{b.parents?.join(" ") || "none"}</dd>
         <dt className="text-neutral-500">observed at</dt>
-        <dd>{timeOf(b.t?.observed_at)} (the edge's clock; only links fix order)</dd>
+        <dd>{clock(b.t?.observed_at)} (the edge's clock; only links fix order)</dd>
         <dt className="text-neutral-500">signed by</dt><dd className="break-all">{b.sig?.kid ?? "none"}</dd>
       </dl>
       <table className="w-full font-mono text-[11px]">
@@ -1040,11 +1048,6 @@ function Detail({ node, context }: { node: Node; context: Context | null }) {
       </table>
     </div>
   );
-}
-
-function timeOf(ms: unknown): string {
-  const d = new Date(typeof ms === "number" ? ms : NaN);
-  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString();
 }
 
 function Findings({ run, verified }: { run: RunData; verified: Verified }) {
