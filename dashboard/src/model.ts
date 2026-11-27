@@ -584,7 +584,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
                         ...gaps.flatMap((g) => [g.from, g.to])]);
   const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep);
   const asked = [...askedBy(verified.digests, verified.blocks)].map(([call, model]): Link => (
-    { from: model, to: call, type: "derived", label: "asked for this (same arguments)" }));
+    { from: model, to: call, type: "derived", label: "asked for (same arguments)" }));
   const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
   const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
   return {

@@ -373,6 +373,14 @@ def _hover_box(page: Any, has_text: str) -> str:
     return box.inner_text()
 
 
+def _what_it_did(page: Any, has_text: str) -> str:
+    """Everything a block did, from the side panel once the block is chosen."""
+    page.locator(".react-flow__node").filter(has_text=has_text).first.click()
+    did = page.get_by_test_id("what-it-did")
+    sync_api.expect(did).to_be_visible(timeout=5000)
+    return did.inner_text()
+
+
 def test_details_show_what_each_block_did_from_checked_content(page: Any,
                                                               setup: dict[str, Any]) -> None:
     directory = _go(setup, [["loop", "fake-agent"]]).directory
@@ -383,14 +391,17 @@ def test_details_show_what_each_block_did_from_checked_content(page: Any,
         page.get_by_test_id("details").click()
         note = page.get_by_test_id("details-note")
         sync_api.expect(note).to_contain_text("kept values match their signed commitments")
-        call = _hover_box(page, "tool_call")
+        # By the pointer, one line; everything it did is in the side panel.
+        hover = _hover_box(page, "tool_call")
+        assert 'weather.get(city: "Paris", days: 3)' in hover and "Click for everything" in hover
+        call = _what_it_did(page, "tool_call")
         assert 'city: "Paris", days: 3' in call and "matches record" in call
         assert "asked for by" in call and "have the same commitment, so they are identical" in call
-        result = _hover_box(page, "tool_result")
+        result = _what_it_did(page, "tool_result")
         assert "after its call (cmcp's clock)" in result
         steps = page.get_by_test_id("steps").inner_text()
         assert 'weather.get(city: "Paris", days: 3): allow' in steps
-        assert page.locator(".react-flow__edge-text", has_text="asked for this").count() == 1
+        assert page.locator(".react-flow__edge-text", has_text="asked for").count() == 1
     finally:
         stop()
     assert page.problems == []
@@ -705,3 +716,130 @@ def test_a_changed_claim_establishes_nothing(page: Any, denied: pathlib.Path,
         assert "in signed claim" not in panel.inner_text()
     finally:
         stop()
+
+
+# ── Layout, run list and resizable boxes ─────────────────────────────────────
+
+
+def test_the_tab_bar_stays_one_line_on_a_laptop_screen(browser: Any,
+                                                       denied: pathlib.Path) -> None:
+    page = browser.new_page(viewport={"width": 1280, "height": 720})
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        for tab in ("steps", "incidents", "policies", "manifest"):
+            page.get_by_test_id(f"tab-{tab}").click()
+            tablist = page.get_by_role("tablist")
+            bar = tablist.bounding_box()
+            assert bar["height"] < 34, (tab, bar)  # one row of tabs, never wrapped
+            # and none cut off
+            assert tablist.evaluate("el => el.scrollWidth <= el.clientWidth"), tab
+        page.get_by_test_id("tab-steps").click()
+        toggle = page.get_by_label("heartbeats").bounding_box()
+        panel = page.get_by_label("Block").bounding_box()
+        assert toggle["x"] + toggle["width"] <= panel["x"]  # inside its own half
+    finally:
+        stop()
+        page.close()
+
+
+def test_long_values_wrap_inside_their_panel(page: Any, denied: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        for tab in ("policies", "catalog", "audit"):
+            page.get_by_test_id(f"tab-{tab}").click()
+            panel = page.get_by_test_id(tab)
+            sync_api.expect(panel).to_contain_text("sha256:")
+            assert panel.evaluate("el => el.scrollWidth <= el.clientWidth"), tab
+    finally:
+        stop()
+
+
+def test_cmcp_tabs_only_for_a_run_whose_contract_pins_cmcp(page: Any,
+                                                          setup: dict[str, Any]) -> None:
+    without = _go(setup, [["model", "fake-text"], ["exit", 3]], cmcp=False).directory
+    url, stop = serve(create_app(without.parent))
+    try:
+        _open_run(page, url, without.name)
+        _status(page)
+        for tab in ("policies", "catalog", "audit", "manifest"):
+            assert page.get_by_test_id(f"tab-{tab}").count() == 0, tab
+        outcome = page.get_by_test_id("outcome")
+        sync_api.expect(outcome).to_have_text("run failed")
+    finally:
+        stop()
+
+
+def test_the_run_list_shows_what_was_checked_here(page: Any, setup: dict[str, Any]) -> None:
+    _go(setup, [["model", "fake-text"]], cmcp=False)
+    _go(setup, [["tool", "weather.get", WEATHER], ["tool", "admin.delete", {"id": "x"}]],
+        model=False, scope={"tools": ["weather.get"]})
+    url, stop = serve(create_app(setup["tmp"] / "runs"))
+    try:
+        page.goto(url + "/")
+        statuses = page.get_by_test_id("run-status")
+        sync_api.expect(statuses).to_have_count(2)
+        checking = statuses.filter(has_text=re.compile("checking"))
+        sync_api.expect(checking).to_have_count(0, timeout=20000)
+        texts = sorted(statuses.all_inner_texts())
+        assert texts[0].startswith("hard rule fired (") and texts[1].startswith("verified"), texts
+        assert page.get_by_role("navigation", name="Runs").get_by_text("run completed").count() == 2
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_the_divider_shares_the_height_and_is_remembered(page: Any, recorded: pathlib.Path) -> None:
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        before = page.get_by_test_id("panel").bounding_box()["height"]
+        bar = page.get_by_test_id("divider").bounding_box()
+        page.mouse.move(bar["x"] + 50, bar["y"] + 2)
+        page.mouse.down()
+        page.mouse.move(bar["x"] + 50, bar["y"] - 120, steps=5)
+        page.mouse.up()
+        after = page.get_by_test_id("panel").bounding_box()["height"]
+        assert 110 <= after - before <= 130, (before, after)
+        page.wait_for_timeout(400)  # saved once it settles
+        _open_run(page, url, recorded.name)
+        _status(page)
+        assert abs(page.get_by_test_id("panel").bounding_box()["height"] - after) < 2
+    finally:
+        stop()
+
+
+def test_a_chosen_box_can_be_enlarged_to_show_all_its_text(page: Any,
+                                                          recorded: pathlib.Path) -> None:
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        node = page.locator(".react-flow__node").filter(has_text="tool_call").first
+        text = node.get_by_test_id("block-text").locator("div").nth(1)
+        assert text.evaluate("el => getComputedStyle(el).textOverflow") == "ellipsis"
+        assert page.get_by_test_id("resize-corner").count() == 0  # only on the chosen box
+        node.click()
+        corner = page.get_by_test_id("resize-corner")
+        sync_api.expect(corner).to_have_count(1)
+        width = node.bounding_box()["width"]
+        box = corner.bounding_box()
+        page.mouse.move(box["x"] + 3, box["y"] + 3)
+        page.mouse.down()
+        page.mouse.move(box["x"] + 150, box["y"] + 60, steps=8)
+        page.mouse.up()
+        assert node.bounding_box()["width"] > width + 60
+        # Drawn above its neighbours, which it may now overlap.
+        z = page.locator(".react-flow__node").evaluate_all(
+            "els => els.map(e => [e.textContent.includes('tool_call'),"
+            " +getComputedStyle(e).zIndex])")
+        assert max(zi for chosen, zi in z if chosen) > max(zi for chosen, zi in z if not chosen)
+        assert text.evaluate("el => getComputedStyle(el).textOverflow") != "ellipsis"
+        assert text.evaluate("el => el.scrollWidth <= el.clientWidth")
+    finally:
+        stop()
+    assert page.problems == []

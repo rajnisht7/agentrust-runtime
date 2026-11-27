@@ -1,16 +1,74 @@
 import {
   Background,
   Controls,
+  Handle,
+  NodeResizeControl,
   Position,
   ReactFlow,
   ReactFlowProvider,
+  ResizeControlVariant,
   type Edge,
   type Node as FlowNode,
+  type NodeProps,
   useReactFlow,
   useViewport,
 } from "@xyflow/react";
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { describe, type Analysis } from "./model";
+
+const BOX_WIDTH = 170;
+const BOX_MIN_HEIGHT = 44;
+
+type BlockData = {
+  kind: string;
+  colour: string;
+  text: string;
+  signals: { text: string; hard: boolean } | null;
+  /** The size the viewer gave this box, once they have resized it. */
+  size: { width: number; height: number } | null;
+  /** Resize controls show on the selected box only. */
+  chosen: boolean;
+  onResize: (id: string, width: number, height: number) => void;
+};
+
+/** A step's box. Text is cut to one line until the viewer resizes the box from
+ * its right edge, bottom edge or corner, as a window; then it wraps to fit. */
+function BlockNode({ id, data }: NodeProps<FlowNode<BlockData>>) {
+  const resize = (_: unknown, p: { width: number; height: number }) => data.onResize(id, p.width, p.height);
+  const fits = data.size ? "whitespace-normal break-words" : "truncate";
+  const controls: [Position, ResizeControlVariant][] = [
+    [Position.Right, ResizeControlVariant.Line],
+    [Position.Bottom, ResizeControlVariant.Line],
+  ];
+  return (
+    <>
+      {data.chosen && (
+        <>
+          {controls.map(([position, variant]) => (
+            <NodeResizeControl key={position} position={position} variant={variant}
+              minWidth={BOX_WIDTH} minHeight={BOX_MIN_HEIGHT} onResize={resize} />
+          ))}
+          <NodeResizeControl position="bottom-right" minWidth={BOX_WIDTH} minHeight={BOX_MIN_HEIGHT}
+            onResize={resize} style={{ background: "transparent", border: "none" }}>
+            <span data-testid="resize-corner" title="Drag to enlarge this box"
+              className="absolute -bottom-1 -right-1 block h-3 w-3 cursor-se-resize rounded-sm border border-neutral-500 bg-white dark:bg-neutral-900" />
+          </NodeResizeControl>
+        </>
+      )}
+      <Handle type="target" position={Position.Left} isConnectable={false} />
+      <div className="h-full overflow-auto text-left text-[11px] leading-tight" data-testid="block-text">
+        <div style={{ color: data.colour }} className="font-semibold">{data.kind}</div>
+        <div className={fits}>{data.text}</div>
+        {data.signals && (
+          <div className={`${fits} ${data.signals.hard ? "text-red-600" : "text-amber-600"}`}>{data.signals.text}</div>
+        )}
+      </div>
+      <Handle type="source" position={Position.Right} isConnectable={false} />
+    </>
+  );
+}
+
+const NODE_TYPES = { block: BlockNode };
 
 const GAP_ROOM = 270;
 
@@ -111,6 +169,11 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   highlight: boolean;
   onSelect: (digest: string) => void;
 }) {
+  // Sizes the viewer set by resizing a box, kept across live updates.
+  const [sizes, setSizes] = useState<ReadonlyMap<string, { width: number; height: number }>>(new Map());
+  const onResize = useCallback((id: string, width: number, height: number) => {
+    setSizes((old) => new Map(old).set(id, { width: Math.round(width), height: Math.round(height) }));
+  }, []);
   const { nodes, edges, shown, focus } = useMemo(() => {
     let within = analysis.nodes;
     let shown: [number, number, number] | null = null;
@@ -149,26 +212,31 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       if (n.missing) return placeholder(n.digest, xOf(n.rank), n.lane * Y + (n.missing === "parent" ? Y / 2 : 0), n.missing);
       const signalled = n.reasons.length > 0;
       const hard = n.reasons.some((r) => r.severity !== "info");
+      const size = sizes.get(n.digest) ?? null;
+      const data: BlockData = {
+        kind: n.block.kind,
+        colour: KIND_COLOUR[n.block.kind] ?? "#525252",
+        text: describe(n.block),
+        signals: signalled
+          ? { text: n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", "), hard }
+          : null,
+        size,
+        chosen: n.digest === selected,
+        onResize,
+      };
       return {
         id: n.digest,
+        type: "block",
+        // Keeps React Flow's default box style for this node type.
+        className: "react-flow__node-default",
         position: { x: xOf(n.rank), y: n.lane * Y },
-        sourcePosition: Position.Right,
-        targetPosition: Position.Left,
-        data: {
-          label: (
-            <div className="text-left text-[11px] leading-tight">
-              <div style={{ color: KIND_COLOUR[n.block.kind] ?? "#525252" }} className="font-semibold">
-                {n.block.kind}
-              </div>
-              <div className="truncate">{describe(n.block)}</div>
-              {signalled && <div className={`truncate ${hard ? "text-red-600" : "text-amber-600"}`}>
-                {n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", ")}</div>}
-            </div>
-          ),
-        },
+        ...(size ?? {}),
+        // The chosen box above the others, so an enlarged one is not covered.
+        zIndex: n.digest === selected ? 1000 : 0,
+        data,
         draggable: false,
         style: {
-          width: 170,
+          width: size?.width ?? BOX_WIDTH,
           borderWidth: n.digest === selected ? 3 : signalled && highlight ? 3 : 1,
           borderColor: hard ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
           opacity: highlight && !signalled ? 0.35 : 1,
@@ -182,7 +250,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
             id: `derived:${l.from}>${l.to}`,
             source: l.from,
             target: l.to,
-            label: "asked for this",
+            label: "asked for",
             labelStyle: { fontSize: 10, fill: "#7c3aed" },
             labelBgStyle: { fillOpacity: 0.85 },
             style: { stroke: "#7c3aed", strokeWidth: 1.5, strokeDasharray: "6 4" },
@@ -209,7 +277,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     const near = within.length <= 40 ? within : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
     const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
     return { nodes: [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)], edges, shown, focus };
-  }, [analysis, selected, highlight]);
+  }, [analysis, selected, highlight, sizes, onResize]);
 
   return (
     <ReactFlowProvider>
@@ -224,7 +292,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         </p>
       )}
       {/* Fitted when the run opens, heartbeats are shown or hidden, or the window moves. */}
-      <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges}
+      <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges} nodeTypes={NODE_TYPES}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}

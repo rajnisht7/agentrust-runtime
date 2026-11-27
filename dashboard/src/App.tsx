@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { readFile, type RunData } from "./model";
-import { RunView } from "./RunView";
+import { readFile, verify, type RunData, type Status, type Verified } from "./model";
+import { outcomeOf, RunView } from "./RunView";
+import VerifyWorker from "./verify.worker?worker&inline";
 
 interface Summary {
   name: string;
@@ -21,6 +22,7 @@ export function App() {
   const [openCount, setOpenCount] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
   const live = useLiveRun(opened ? null : selected);
+  const checked = useCheckedRuns(runs);
 
   useEffect(() => {
     if (!SERVED) return;
@@ -85,10 +87,7 @@ export function App() {
                 !opened && selected === r.name ? "bg-neutral-100 dark:bg-neutral-900" : ""
               }`}
             >
-              <div className="font-mono">{r.name}</div>
-              <div className="text-neutral-500">
-                {r.finished ? `ended: ${r.outcome ?? "no run_end"}` : "live"} · {r.edges.join(", ")}
-              </div>
+              <RunSummary summary={r} checked={checked.get(r.name)} />
             </button>
           ))}
         </nav>
@@ -125,4 +124,85 @@ function useLiveRun(name: string | null): RunData | null {
     return () => source.close();
   }, [name]);
   return run;
+}
+
+/** A run's start, read from its name (`YYYYMMDDTHHMMSSZ-...`), in local time. */
+export function startedAt(name: string): string | null {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, se] = m.map(Number) as number[];
+  const date = new Date(Date.UTC(y as number, (mo as number) - 1, d, h, mi, se));
+  return date.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+interface Checked {
+  status: Status;
+  outcome: string | null;
+}
+
+const LIST_STATUS: Record<Status["state"], [string, string]> = {
+  failed: ["verification failed", "bg-red-700 text-white"],
+  truncated: ["truncated", "border border-red-700 text-red-800 dark:text-red-300"],
+  live: ["live", "border border-neutral-400 text-neutral-700 dark:text-neutral-300"],
+  hard: ["hard rule fired", "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200"],
+  info: ["verified, signals", "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200"],
+  none: ["verified", "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"],
+};
+
+function RunSummary({ summary, checked }: { summary: Summary; checked: Checked | undefined }) {
+  const time = startedAt(summary.name);
+  const [label, style] = !summary.finished ? LIST_STATUS.live
+    : checked ? LIST_STATUS[checked.status.state] : ["checking…", "text-neutral-500"];
+  const count = checked && (checked.status.state === "hard" || checked.status.state === "info")
+    ? ` (${checked.status.count})` : "";
+  const outcome = checked ? checked.outcome : null;
+  return (
+    <>
+      <div className="flex items-center gap-2">
+        <span className="font-semibold">{time ?? summary.name}</span>
+        <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status">{label}{count}</span>
+      </div>
+      <div className="text-neutral-500">
+        {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended") : "running"}
+        {" · "}{summary.edges.join(", ")}
+      </div>
+      {time && <div className="truncate font-mono text-[10px] text-neutral-400">{summary.name}</div>}
+    </>
+  );
+}
+
+/** Each ended run in the list, verified here one at a time in the background,
+ * so the list shows what this browser checked rather than what a file says. */
+function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
+  const [checked, setChecked] = useState<Map<string, Checked>>(new Map());
+  const todo = (runs ?? []).filter((r) => r.finished && !checked.has(r.name)).map((r) => r.name);
+  const next = todo[0] ?? null;
+  useEffect(() => {
+    if (!next) return;
+    let current = true;
+    let worker: Worker | null = null;
+    const done = (v: Verified) => {
+      if (current) setChecked((old) => new Map(old).set(next, { status: v.status, outcome: outcomeOf(v.blocks) }));
+    };
+    void fetch(`api/runs/${encodeURIComponent(next)}`)
+      .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((run) => {
+        if (!current) return;
+        try {
+          worker = new VerifyWorker();
+          worker.onmessage = (e: MessageEvent<Verified>) => done(e.data);
+          worker.onerror = () => void verify(run).then(done);
+          worker.postMessage(run);
+        } catch {
+          void verify(run).then(done); // no workers here
+        }
+      })
+      .catch(() => current && setChecked((old) => new Map(old).set(next, {
+        status: { state: "failed", reasons: ["could not be read"] }, outcome: null })));
+    return () => {
+      current = false;
+      worker?.terminate();
+    };
+  }, [next]);
+  return checked;
 }

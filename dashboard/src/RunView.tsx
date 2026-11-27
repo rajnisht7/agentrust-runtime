@@ -28,6 +28,8 @@ import {
 } from "./model";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
+/** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
+const CMCP_TABS: readonly Tab[] = ["policies", "catalog", "audit", "manifest"];
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -152,6 +154,11 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
       modelEdge: verified.blocks.some((b) => b.edge === "model-gateway"),
     };
   }, [verified, kept, details, available]);
+  const [panelHeight, setPanelHeight] = usePanelHeight();
+  const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
+  useEffect(() => {
+    if (analysis && !withCmcp && CMCP_TABS.includes(tab)) setTab("steps");
+  }, [analysis, withCmcp, tab]);
 
   if (!analysis) {
     return (
@@ -165,7 +172,10 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
     <div className="flex h-full flex-col">
       <header className="flex items-start gap-4 border-b border-neutral-200 p-3 dark:border-neutral-800">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate font-mono text-sm">{run.name}</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="truncate font-mono text-sm">{run.name}</h2>
+            <OutcomeChip outcome={outcomeOf(analysis.blocks)} />
+          </div>
           <CoverageBar coverage={analysis.coverage} />
         </div>
         <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
@@ -183,32 +193,42 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
                fitKey={heartbeats ? "all" : "no-heartbeats"}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
-      <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
-        <section className="flex w-1/2 flex-col border-r border-neutral-200 dark:border-neutral-800">
-          <div className="flex items-center gap-1 border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
+      <Divider height={panelHeight} setHeight={setPanelHeight} />
+      <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">
+        <section className="flex min-w-0 flex-[3] flex-col border-r border-neutral-200 dark:border-neutral-800">
+          {/* One line on every tab; it scrolls sideways rather than wrap. */}
+          <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
                role="tablist">
-            <TabButton id="steps" tab={tab} setTab={setTab}>Steps ({analysis.nodes.length})</TabButton>
-            {tab === "steps" && (
-              <span className="hidden text-neutral-500 xl:inline"
-                    title="Signed links fix the order; steps they leave unordered follow the edges' clocks">
-                in signed-link order
-              </span>
-            )}
+            <TabButton id="steps" tab={tab} setTab={setTab}
+              title="In signed-link order: signed links fix the order; steps they leave unordered follow the edges' clocks">
+              Steps ({analysis.nodes.length})
+            </TabButton>
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
-            <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
-            <TabButton id="catalog" tab={tab} setTab={setTab}>Catalog</TabButton>
-            <TabButton id="audit" tab={tab} setTab={setTab}>cMCP audit</TabButton>
-            <TabButton id="manifest" tab={tab} setTab={setTab}>Manifest</TabButton>
-            {tab === "contract" || tab === "policies" || tab === "catalog" || tab === "audit" || tab === "manifest" ? null : tab === "steps" ? (
-              <label className="ml-auto py-1 text-neutral-500">
-                <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
-                heartbeats
-              </label>
-            ) : (
-              <ExportButton run={run} verified={analysis} />
+            {withCmcp && (
+              <>
+                <TabButton id="policies" tab={tab} setTab={setTab}>Policies</TabButton>
+                <TabButton id="catalog" tab={tab} setTab={setTab}>Catalog</TabButton>
+                <TabButton id="audit" tab={tab} setTab={setTab}>cMCP audit</TabButton>
+                <TabButton id="manifest" tab={tab} setTab={setTab}>Manifest</TabButton>
+              </>
             )}
           </div>
+          {(tab === "steps" || tab === "incidents") && (
+            <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
+              {tab === "steps" ? (
+                <>
+                  <span>in signed-link order</span>
+                  <label className="ml-auto">
+                    <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
+                    heartbeats
+                  </label>
+                </>
+              ) : (
+                <ExportButton run={run} verified={analysis} />
+              )}
+            </div>
+          )}
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
               <ContractPanel run={run} verified={analysis} />
@@ -245,7 +265,7 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
             </p>
           )}
         </section>
-        <section className="w-1/2 overflow-y-auto p-3 text-xs" aria-label="Block">
+        <section className="min-w-0 flex-[2] overflow-y-auto p-3 text-xs" aria-label="Block">
           {node ? <Detail node={node} context={details ? context : null} />
                 : <Findings run={run} verified={analysis} />}
         </section>
@@ -267,10 +287,10 @@ const SOURCE_TAG: Record<string, [string, string]> = {
 function LineRow({ line }: { line: Line }) {
   const [tag, why] = line.source ? (SOURCE_TAG[line.source] as [string, string]) : ["", ""];
   return (
-    <div className="grid grid-cols-[6.5rem_1fr] gap-x-2 py-0.5">
+    <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-2 py-0.5">
       <span className="text-neutral-500">{line.label}</span>
-      <span className={line.source ? "" : "italic text-neutral-500"}>
-        <span className="whitespace-pre-wrap break-words">{line.value}</span>
+      <span className={`min-w-0 ${line.source ? "" : "italic text-neutral-500"}`}>
+        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{line.value}</span>
         {line.source && (
           <span title={why} className={`ml-1 rounded px-1 text-[10px] ${line.source === "kept"
             ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
@@ -283,16 +303,94 @@ function LineRow({ line }: { line: Line }) {
 }
 
 /** What a block did, beside the pointer. */
+/** A short summary by the pointer; choosing the block shows everything in the side panel. */
 function InfoBox({ at, node, context }: { at: { x: number; y: number }; node: Node; context: Context }) {
-  const width = 440;
+  const width = 320;
   const left = Math.min(at.x + 16, window.innerWidth - width - 8);
-  const top = Math.min(at.y + 16, window.innerHeight - 260);
+  const top = Math.min(at.y + 16, window.innerHeight - 90);
   return (
     <div role="tooltip" data-testid="info-box" style={{ left, top, width }}
-      className="pointer-events-none fixed z-50 rounded border border-neutral-300 bg-white p-3 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
-      <div className="mb-1 font-semibold">{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
-      {lines(node.digest, node.block, context).map((l, i) => <LineRow key={i} line={l} />)}
+      className="pointer-events-none fixed z-50 rounded border border-neutral-300 bg-white px-3 py-2 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
+      <div className="font-semibold">{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
+      <div className="line-clamp-2 [overflow-wrap:anywhere]">{summary(node.block, context) ?? describe(node.block)}</div>
+      <div className="mt-0.5 text-neutral-500">Click for everything it did</div>
     </div>
+  );
+}
+
+const PANEL_KEY = "agentrust.panelHeight";
+const PANEL_DEFAULT = 288;
+const PANEL_MIN = 120;
+
+/** The height of the panel below the graph, as this viewer last left it. Kept in
+ * this browser only; without storage it starts at the default. */
+function usePanelHeight(): [number, (height: number) => void] {
+  const [height, setHeight] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem(PANEL_KEY));
+      return Number.isFinite(saved) && saved >= PANEL_MIN ? saved : PANEL_DEFAULT;
+    } catch {
+      return PANEL_DEFAULT;
+    }
+  });
+  // Saved once the height settles, not on every step of a drag.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        localStorage.setItem(PANEL_KEY, String(height));
+      } catch {
+        // storage unavailable: the height lasts for this page only
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [height]);
+  return [height, setHeight];
+}
+
+/** Drag to share the height between the graph and the panel. */
+function Divider({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
+  const clamp = (value: number) => Math.round(Math.min(Math.max(value, PANEL_MIN), window.innerHeight - 200));
+  return (
+    <div role="separator" aria-orientation="horizontal" aria-label="Resize the panel" tabIndex={0}
+      aria-valuenow={height} data-testid="divider"
+      className="h-1.5 shrink-0 cursor-row-resize border-t border-neutral-200 bg-neutral-100 hover:bg-violet-200 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-violet-900"
+      onPointerDown={(e) => {
+        const start = e.clientY;
+        const from = height;
+        const target = e.currentTarget;
+        target.setPointerCapture(e.pointerId);
+        const move = (m: PointerEvent) => setHeight(clamp(from + (start - m.clientY)));
+        const up = () => {
+          target.removeEventListener("pointermove", move);
+          target.removeEventListener("pointerup", up);
+        };
+        target.addEventListener("pointermove", move);
+        target.addEventListener("pointerup", up);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowUp") setHeight(clamp(height + 24));
+        if (e.key === "ArrowDown") setHeight(clamp(height - 24));
+      }} />
+  );
+}
+
+/** The run's outcome, as its signed run_end states it. */
+export function outcomeOf(blocks: readonly Block[]): string | null {
+  const end = blocks.find((b) => b.kind === "run_end");
+  const outcome = (end?.body as { outcome?: unknown } | undefined)?.outcome;
+  return end ? (typeof outcome === "string" ? outcome : "unknown") : null;
+}
+
+function OutcomeChip({ outcome }: { outcome: string | null }) {
+  const ok = outcome === "completed";
+  return (
+    <span data-testid="outcome" title="As the run's signed run_end states it"
+      className={`shrink-0 rounded px-1.5 text-xs font-semibold ${outcome === null
+        ? "bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
+        : ok ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+        : "bg-red-700 text-white"}`}>
+      {outcome === null ? "running, no run_end yet" : `run ${outcome}`}
+    </span>
   );
 }
 
@@ -581,8 +679,12 @@ function PoliciesPanel({ view, verified, served, onSelect }: {
                 ? { label: "decided by", value: rule, source: "signed" }
                 : { label: "decided by", value: "none recorded: no policy matched (Cedar's default deny)", source: "signed" }} />
               {matched.map((p, i) => p ? (
-                <pre key={i} className="mt-1 whitespace-pre-wrap rounded bg-neutral-50 p-2 font-mono text-[11px] dark:bg-neutral-900"
-                     data-testid="policy-text">{p.source}<span className="ml-2 rounded bg-emerald-100 px-1 font-sans text-[10px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">matches the bundle cMCP signed</span></pre>
+                <div key={i} className="mt-1">
+                  <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">
+                    matches the bundle cMCP signed</span>
+                  <pre className="mt-0.5 whitespace-pre-wrap rounded bg-neutral-50 p-2 font-mono text-[11px] [overflow-wrap:anywhere] dark:bg-neutral-900"
+                       data-testid="policy-text">{p.source}</pre>
+                </div>
               ) : (
                 <p key={i} className="italic text-neutral-500">no policy of that name in the kept bundle</p>
               ))}
@@ -618,10 +720,12 @@ function ContractPanel({ run, verified }: { run: RunData; verified: Verified }) 
   );
 }
 
-function TabButton({ id, tab, setTab, children }: { id: Tab; tab: Tab; setTab: (t: Tab) => void; children: ReactNode }) {
+function TabButton({ id, tab, setTab, title, children }: {
+  id: Tab; tab: Tab; setTab: (t: Tab) => void; title?: string; children: ReactNode;
+}) {
   return (
-    <button role="tab" aria-selected={tab === id} onClick={() => setTab(id)} data-testid={`tab-${id}`}
-      className={`border-b-2 px-2 py-1 ${tab === id ? "border-neutral-800 font-semibold dark:border-neutral-200"
+    <button role="tab" aria-selected={tab === id} onClick={() => setTab(id)} data-testid={`tab-${id}`} title={title}
+      className={`shrink-0 border-b-2 px-2 py-1 ${tab === id ? "border-neutral-800 font-semibold dark:border-neutral-200"
                                                     : "border-transparent text-neutral-500"}`}>
       {children}
     </button>

@@ -189,7 +189,7 @@ group("layout", () => {
   it("orders a real run by its links", async () => {
     const a = await analyse(run());
     const rank = new Map(a.nodes.map((n) => [n.digest, n.rank]));
-    // Only signed links order the layout; a derived one (asked for this) does not.
+    // Only signed links order the layout; a derived one (asked for) does not.
     for (const l of a.links.filter((l) => l.type === "chain" || l.type === "parent")) {
       expect(rank.get(l.from)!).toBeLessThan(rank.get(l.to)!);
     }
