@@ -974,3 +974,23 @@ def test_a_bundle_opened_from_disk_shows_its_signed_name_and_no_rename(
     sync_api.expect(page.get_by_test_id("title")).to_have_text("Paris trip", timeout=10000)
     assert page.get_by_test_id("rename").count() == 0
     assert PARIS not in page.locator("body").inner_text()  # the task text stays on the machine
+
+
+def test_the_contract_and_the_start_show_the_name_task_and_command(page: Any,
+                                                                  setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS, name="Paris trip")
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        page.get_by_test_id("tab-contract").click()
+        contract = page.get_by_test_id("contract")
+        sync_api.expect(contract).to_contain_text(PARIS, timeout=10000)  # once checked
+        text = contract.inner_text()
+        assert "Paris trip" in text and "not in the record" not in text
+        page.get_by_test_id("details").click()
+        did = _what_it_did(page, "run_start")
+        assert PARIS in did and "agent.py" in did and "not kept" not in did
+    finally:
+        stop()
+    assert page.problems == []

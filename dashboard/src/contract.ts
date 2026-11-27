@@ -46,8 +46,10 @@ const CONTRACT_FAILURES = ["contract_schema_invalid", "contract_signature_invali
 
 const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : []);
 
-/** The contract's sections; *v* is the run as verified here. */
-export function contractSections(contract: unknown, v: Verified, facts: ContractFacts): Section[] {
+/** The contract's sections; *v* is the run as verified here, *taskText* the
+ * task text the wrapper kept, already checked against the contract's commitment. */
+export function contractSections(contract: unknown, v: Verified, facts: ContractFacts,
+                                 taskText: string | null = null): Section[] {
   const c = (contract && typeof contract === "object" ? contract : {}) as Record<string, any>;
   const codes = v.report?.verification.codes ?? [];
   const failed = codes.filter((x) => CONTRACT_FAILURES.includes(x));
@@ -66,6 +68,7 @@ export function contractSections(contract: unknown, v: Verified, facts: Contract
       codes.includes("contract_not_bound")
         ? derived("bound to the run", "no: run_start names another contract")
         : derived("bound to the run", failed.length ? "not checked" : "yes: run_start names this digest"),
+      typeof c.name === "string" ? signed("name", c.name) : absent("name", "none given"),
       signed("version", String(c.v)),
       signed("tier", String(c.tier)),
     ],
@@ -99,7 +102,9 @@ export function contractSections(contract: unknown, v: Verified, facts: Contract
     title: "The task",
     lines: [
       signed("statement", String(task.statement_commitment)),
-      derived("its text", "not in the record: a salted digest, readable only when the requester discloses the statement and salt"),
+      taskText !== null
+        ? { label: "its text", value: taskText, source: "kept" }
+        : derived("its text", "not in the record: a salted digest, readable only when the requester discloses the statement and salt"),
       ...allowed("tools allowed", "tools", used.tools),
       ...allowed("models allowed", "models", used.models),
       Array.isArray(c.plan) && c.plan.length

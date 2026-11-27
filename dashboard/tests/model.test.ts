@@ -330,7 +330,8 @@ group("pieces", () => {
     expect(describe(b("model_call", { model: "m", requested_tools: [{ tool: "t" }] }))).toBe("model m, asks for t");
     expect(describe(b("tool_call", { tool: "t", decision: "deny" }))).toBe("t: deny");
     expect(describe(b("run_end", { outcome: "killed" }))).toBe("run ended: killed");
-    expect(describe(b("policy_decision", {}))).toBe("policy decision");
+    expect(describe(b("policy_decision", { tool: "t", decision: "redact" }))).toBe("t: redact");
+    expect(describe(b("device_open", {}))).toBe("device open");
   });
 });
 

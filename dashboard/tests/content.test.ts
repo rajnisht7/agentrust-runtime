@@ -265,3 +265,38 @@ group("details from Claude Code's real request shapes", () => {
     expect(clock("x")).toBe("unknown");
   });
 });
+
+group("the run's start and a policy decision", () => {
+  const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+  const block = (kind: string, body: object, parents: string[] = []) =>
+    ({ kind, edge: "wrapper", seq: 0, prev: null, parents, t: { observed_at: 0 }, body }) as unknown as Block;
+  const ctxWith = (values: [string, Uint8Array][], extra: Partial<Context> = {}): Context => ({
+    kept: { values: new Map(values), rejected: 0, any: true }, available: true,
+    byDigest: new Map(), askedBy: new Map(), modelEdge: true, ...extra });
+
+  it("shows the checked task and the kept command, quoted as typed", () => {
+    const argv = ["claude", "-p", "What's the weather?", "--tools", ""];
+    const start = block("run_start", { contract: "sha256:x", command: "c9" });
+    const all = lines("d", start, ctxWith([["c9", bytes(argv)]], { task: "What's the weather?" }));
+    expect(line(all, "task")).toEqual({ label: "task", value: "What's the weather?", source: "kept" });
+    expect(line(all, "command")).toEqual({
+      label: "command", value: "claude -p 'What'\\''s the weather?' --tools ''", source: "kept" });
+  });
+
+  it("says when the command was not kept, and shows nothing for a run without one", () => {
+    expect(line(lines("d", block("run_start", { command: "c9" }), ctxWith([])), "command")?.value).toBe("not kept");
+    const plain = lines("d", block("run_start", {}), ctxWith([]));
+    expect(line(plain, "command")).toBeUndefined();
+    expect(line(plain, "task")).toBeUndefined();
+  });
+
+  it("reads a policy decision and the block it followed", () => {
+    const call = { ...block("tool_result", { tool: "t", status: "ok" }), t: { observed_at: Date.UTC(2026, 0, 1) } } as Block;
+    const decision = block("policy_decision", { tool: "t", decision: "redact", rule: "no-pii" }, ["p"]);
+    const all = lines("d", decision, ctxWith([], { byDigest: new Map([["p", call]]) }));
+    expect(all.map((l) => [l.label, l.source])).toEqual([
+      ["time", "signed"], ["tool", "signed"], ["decision", "signed"], ["policy", "signed"], ["taken after", "derived"]]);
+    expect(line(all, "decision")?.value).toBe("redact");
+    expect(line(all, "taken after")?.value).toMatch(/^the tool result at 2026-/);
+  });
+});

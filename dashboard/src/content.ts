@@ -230,6 +230,8 @@ export interface Context {
   askedBy: Map<string, string>;
   /** Whether the run has a model-gateway edge at all. */
   modelEdge: boolean;
+  /** The task text the wrapper kept, already checked against the contract. */
+  task?: string | null;
 }
 
 export function clock(ms: unknown): string {
@@ -244,6 +246,11 @@ export function clock(ms: unknown): string {
 
 function seconds(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(3)} s`;
+}
+
+/** An argument as a shell would need it written, so a command reads as typed. */
+function shellWord(arg: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -270,6 +277,13 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
   switch (block.kind) {
     case "run_start":
       signed("what", "the run started");
+      if (ctx.task) out.push({ label: "task", value: clip(ctx.task, max), source: "kept" });
+      if (typeof body.command === "string") {
+        kept("command", body.command, (b) => {
+          const argv = parse(b);
+          return Array.isArray(argv) && argv.every((a) => typeof a === "string") ? argv.map(shellWord).join(" ") : null;
+        });
+      }
       break;
     case "run_end": {
       signed("outcome", String(body.outcome));
@@ -359,6 +373,20 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       if (call && typeof call.t?.observed_at === "number" && typeof block.t?.observed_at === "number") {
         derived("came", `${seconds(block.t.observed_at - call.t.observed_at)} after its call (${block.edge}'s clock)`);
       }
+      break;
+    }
+    case "policy_decision": {
+      signed("tool", String(body.tool));
+      signed("decision", String(body.decision));
+      signed("policy", typeof body.rule === "string" ? body.rule : "none recorded");
+      if (typeof body.args === "string") {
+        kept("arguments", body.args, (b) => {
+          const value = parse(b);
+          return value === undefined ? text(b) : compact(value);
+        });
+      }
+      const after = (block.parents ?? []).map((p) => ctx.byDigest.get(p)).find(Boolean);
+      if (after) derived("taken after", `the ${after.kind.replaceAll("_", " ")} at ${clock(after.t?.observed_at)}`);
       break;
     }
     case "heartbeat":

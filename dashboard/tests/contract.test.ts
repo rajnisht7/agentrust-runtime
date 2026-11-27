@@ -29,6 +29,18 @@ group("the contract tab", () => {
     expect(s["Who asked"]!.holder!.value).toMatch(/not checked here/);
   });
 
+  it("shows the signed name, and the task text only when it was kept and checked", async () => {
+    const v = await verify(run());
+    const at = (task: string | null) => Object.fromEntries(contractSections(bundle.contract, v, v.contractFacts, task)
+      .map((x) => [x.title, Object.fromEntries(x.lines.map((l) => [l.label, l]))]));
+    expect(at(null)["The contract"]!.name).toEqual({ label: "name", value: "none given", source: null });
+    expect(at(null)["The task"]!["its text"]!.source).toBe("derived");
+    expect(at("Weather in Paris")["The task"]!["its text"]).toEqual(
+      { label: "its text", value: "Weather in Paris", source: "kept" });
+    const named = run({ contract: { ...structuredClone(bundle.contract), name: "Paris" } });
+    expect((await sections(named))["The contract"]!.name).toEqual({ label: "name", value: "Paris", source: "signed" });
+  });
+
   it("shows what the run used against what it was allowed", async () => {
     const s = await sections(run());
     expect(s["The task"]!["tools allowed"]).toEqual({ label: "tools allowed", value: "weather.get", source: "signed" });

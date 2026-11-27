@@ -100,7 +100,8 @@ incident are drawn even when heartbeats are hidden.
 
 **Details** (the toggle in a run's header): hover over a block to see what it
 did: the question sent and the answer, the tool and its arguments, the result
-and how long it took. Every line is tagged with where it comes from: *signed*
+and how long it took, a policy decision taken after a call, and, on the run's
+start, its task and the agent's command. Every line is tagged with where it comes from: *signed*
 (read from the block), *matches record* (kept content whose commitment the page
 recomputed with the run's key and found equal to the signed one; content that
 does not match is never shown), or *derived* (computed from signed facts by the

@@ -651,6 +651,8 @@ export function describe(block: Block): string {
       return `${str(body.tool)}: ${str(body.decision)}`;
     case "tool_result":
       return `result: ${str(body.status)}`;
+    case "policy_decision":
+      return `${str(body.tool)}: ${str(body.decision)}`;
     case "heartbeat":
       return "heartbeat";
     case "missing":

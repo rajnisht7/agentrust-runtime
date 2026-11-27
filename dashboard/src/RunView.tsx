@@ -166,8 +166,9 @@ export function RunView({ run, served, label = null }: { run: RunData; served: b
       byDigest: blocks,
       askedBy: askedBy(verified.digests, verified.blocks),
       modelEdge: verified.blocks.some((b) => b.edge === "model-gateway"),
+      task: details ? names.task : null,
     };
-  }, [verified, kept, details, available]);
+  }, [verified, kept, details, available, names.task]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
@@ -243,7 +244,7 @@ export function RunView({ run, served, label = null }: { run: RunData; served: b
           )}
           <div className="min-h-0 flex-1" role="tabpanel">
             {tab === "contract" ? (
-              <ContractPanel run={run} verified={analysis} />
+              <ContractPanel run={run} verified={analysis} task={names.task} />
             ) : tab === "manifest" ? (
               <ManifestPanel view={manifest} served={served} />
             ) : tab === "audit" ? (
@@ -783,10 +784,10 @@ function PoliciesPanel({ view, verified, served, onSelect }: {
   );
 }
 
-function ContractPanel({ run, verified }: { run: RunData; verified: Verified }) {
+function ContractPanel({ run, verified, task }: { run: RunData; verified: Verified; task: string | null }) {
   return (
     <div className="h-full overflow-y-auto p-3 text-xs" data-testid="contract">
-      {contractSections(run.contract, verified, verified.contractFacts).map((s) => (
+      {contractSections(run.contract, verified, verified.contractFacts, task).map((s) => (
         <section key={s.title} className="mb-3">
           <h4 className="mb-1 font-semibold">{s.title}</h4>
           {s.lines.map((l, i) => <LineRow key={i} line={l} />)}
