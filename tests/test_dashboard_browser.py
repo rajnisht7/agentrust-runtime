@@ -822,16 +822,25 @@ def test_a_chosen_box_can_be_enlarged_to_show_all_its_text(page: Any,
         node = page.locator(".react-flow__node").filter(has_text="tool_call").first
         text = node.get_by_test_id("block-text").locator("div").nth(1)
         assert text.evaluate("el => getComputedStyle(el).textOverflow") == "ellipsis"
-        assert page.get_by_test_id("resize-corner").count() == 0  # only on the chosen box
+        corner = page.locator(".react-flow__resize-control.bottom.right")
+        assert corner.count() == 0  # only on the chosen box
         node.click()
-        corner = page.get_by_test_id("resize-corner")
         sync_api.expect(corner).to_have_count(1)
+        # The corner works but draws nothing: no marker on the box.
+        assert corner.evaluate("el => [getComputedStyle(el).backgroundColor,"
+                               " getComputedStyle(el).borderStyle, el.children.length]") == [
+            "rgba(0, 0, 0, 0)", "none", 0]
+        # Links stay drawn while the box is resized, never torn down and redrawn.
+        page.evaluate("""() => { window.redrawn = 0;
+            new MutationObserver((ms) => ms.forEach((m) => window.redrawn += m.removedNodes.length))
+              .observe(document.querySelector('.react-flow__edges'), {childList: true}); }""")
         width = node.bounding_box()["width"]
         box = corner.bounding_box()
-        page.mouse.move(box["x"] + 3, box["y"] + 3)
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         page.mouse.down()
         page.mouse.move(box["x"] + 150, box["y"] + 60, steps=8)
         page.mouse.up()
+        assert page.evaluate("window.redrawn") == 0
         assert node.bounding_box()["width"] > width + 60
         # Drawn above its neighbours, which it may now overlap.
         z = page.locator(".react-flow__node").evaluate_all(

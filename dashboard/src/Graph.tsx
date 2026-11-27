@@ -9,6 +9,7 @@ import {
   ResizeControlVariant,
   type Edge,
   type Node as FlowNode,
+  type NodeChange,
   type NodeProps,
   useReactFlow,
   useViewport,
@@ -48,11 +49,9 @@ function BlockNode({ id, data }: NodeProps<FlowNode<BlockData>>) {
             <NodeResizeControl key={position} position={position} variant={variant}
               minWidth={BOX_WIDTH} minHeight={BOX_MIN_HEIGHT} onResize={resize} />
           ))}
+          {/* The corner works as on a window, but draws nothing. */}
           <NodeResizeControl position="bottom-right" minWidth={BOX_WIDTH} minHeight={BOX_MIN_HEIGHT}
-            onResize={resize} style={{ background: "transparent", border: "none" }}>
-            <span data-testid="resize-corner" title="Drag to enlarge this box"
-              className="absolute -bottom-1 -right-1 block h-3 w-3 cursor-se-resize rounded-sm border border-neutral-500 bg-white dark:bg-neutral-900" />
-          </NodeResizeControl>
+            onResize={resize} style={{ background: "transparent", border: "none" }} />
         </>
       )}
       <Handle type="target" position={Position.Left} isConnectable={false} />
@@ -174,6 +173,16 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   const onResize = useCallback((id: string, width: number, height: number) => {
     setSizes((old) => new Map(old).set(id, { width: Math.round(width), height: Math.round(height) }));
   }, []);
+  // Each box's size as React Flow last measured it. The boxes are rebuilt on
+  // every resize step and selection; a box handed over without its measured
+  // size loses its handle positions until it is measured again, and its links
+  // vanish for that frame. Handing the size back keeps them drawn.
+  const measured = useRef(new Map<string, { width: number; height: number }>());
+  const onNodesChange = useCallback((changes: NodeChange[]) => {
+    for (const c of changes) {
+      if (c.type === "dimensions" && c.dimensions) measured.current.set(c.id, c.dimensions);
+    }
+  }, []);
   const { nodes, edges, shown, focus } = useMemo(() => {
     let within = analysis.nodes;
     let shown: [number, number, number] | null = null;
@@ -276,7 +285,11 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     // A short run is fitted whole; a longer one opens on the chosen step.
     const near = within.length <= 40 ? within : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
     const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
-    return { nodes: [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)], edges, shown, focus };
+    const nodes = [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
+      const size = measured.current.get(node.id);
+      return size ? { ...node, measured: size } : node;
+    });
+    return { nodes, edges, shown, focus };
   }, [analysis, selected, highlight, sizes, onResize]);
 
   return (
@@ -295,6 +308,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges} nodeTypes={NODE_TYPES}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
+        onNodesChange={onNodesChange}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
         onNodeMouseEnter={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
         onNodeMouseMove={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
