@@ -51,7 +51,8 @@ For each run the wrapper:
 Each edge also keeps what it committed to (prompts, replies, tool arguments and
 results) in `content/` in the run directory (0600), for the run's owner: the
 blocks hold only keyed commitments, so this is what lets the dashboard show what
-a run actually did. It never enters the bundle or an export. `--no-content` (or
+a run actually did. The wrapper keeps the agent's command there too: `run_start`
+commits to it. It never enters the bundle or an export. `--no-content` (or
 `keep_content=False` from Python) keeps only the commitments.
 
 Edges heartbeat on the contract's settings and name each other's latest blocks,
@@ -75,6 +76,16 @@ labels. The page verifies each run itself, in the browser, with the TypeScript
 verifier: it does not trust the service, and a recorded report is only compared
 with the one it computes. A tampered or broken run is shown as failed.
 
+Each run is named, in this order, by: your label; the name signed in the
+contract (`--name`); or `<agent>: <task>`, where the task is the `--task` text,
+shown only if its salted hash is the contract's commitment, and the agent is the
+program in the command, shown only if its keyed commitment is the one in
+`run_start`. A run that fails verification gets no name from its record.
+**Rename** in a run's header sets your label: a note kept beside the run in
+`label.json`, never in its record, so the bundle and the signed name are
+unchanged; an empty label removes it. A bundle opened from a file shows only its
+signed name.
+
 The status box states facts only: verification failed, truncated, live and
 unverified, a hard rule fired, informational signals fired, or 0 signals. It
 never says a run is safe. The coverage bar shows the tier and which pinned edges
@@ -93,7 +104,7 @@ and how long it took. Every line is tagged with where it comes from: *signed*
 (read from the block), *matches record* (kept content whose commitment the page
 recomputed with the run's key and found equal to the signed one; content that
 does not match is never shown), or *derived* (computed from signed facts by the
-rule the line states). A dashed "asked for this" line joins a model call to the
+rule the line states). A dashed "asked for" line joins a model call to the
 tool call it asked for, when the two hold the same argument commitment (so the
 arguments are identical) and the tool names correspond. A bundle opened from a
 file has no kept content, and Details says so.
@@ -112,8 +123,11 @@ of steps around the one chosen in the list. A run of 20,000 blocks verifies in
 about five seconds.
 
 The service listens on 127.0.0.1 only, answers only loopback host names, and
-reads nothing in a run directory but `contract.json`, the block files and
-`bundle.json` (no keys), never following symlinks.
+never follows symlinks. From a run directory it reads `contract.json`, the block
+files, `bundle.json`, and, for the run's owner, the kept content with the
+commitment key, `task.json`, the copies of what cMCP loaded, and cMCP's audit
+chain and claim; never an edge key. The only thing it writes is `label.json`, and only for a JSON request whose
+Origin is the page's own.
 
 The page is one self-contained file, also usable with no service: open
 `src/agentrust_runtime/dashboard_static/index.html` in a browser and open a

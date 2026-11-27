@@ -55,6 +55,8 @@ from agentrust_trace.edge import (
     ATTESTATION,
     HEARTBEAT_EVERY_BLOCKS,
     HEARTBEAT_EVERY_SECONDS,
+    Committer,
+    ContentLog,
     JsonlSink,
     LiveEdge,
     TipBoard,
@@ -176,11 +178,14 @@ class RecordedRun:
         keep_content: bool = True,
         task: str | None = None,
         name: str | None = None,
+        command: list[str] | None = None,
     ) -> None:
         """*task*, the text of what the run is for: its salted commitment goes
         into the signed contract, and the text with its salt is kept in the run
         directory only (``task.json``, 0600). *name*, a name for the run, goes
-        into the contract as it is."""
+        into the contract as it is. *command*, the agent's arguments: run_start
+        commits to them, and the wrapper keeps them in ``content/`` like any
+        other committed content."""
         template, salt = _with_task_and_name(template, task, name)
         self.upstreams = _upstreams(model_upstream)
         self.cmcp_config = cmcp_config
@@ -212,10 +217,13 @@ class RecordedRun:
         every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
         every_blocks = beat.get("every_blocks", HEARTBEAT_EVERY_BLOCKS)
         self._tips = TipBoard(directory / "tips")
+        committer = Committer(commitment_key, keep=ContentLog(
+            directory / "content" / "wrapper.jsonl").keep if keep_content else None)
         chain = start_run(
             self.edges["wrapper"].key,
             contract=contract_digest(self.contract),
             manifest=self.contract.get("manifest"),
+            command=committer.json(command) if command is not None else None,
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
             # The quick tier attests nothing: its keys are made here, for this run.
             ext={ATTESTATION: "none"},
@@ -317,7 +325,7 @@ def run_agent(
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
-                           task=task, name=name)
+                           task=task, name=name, command=command)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()

@@ -1,4 +1,4 @@
-"""``agentrust dashboard``: a local, read-only view of the runs in a runs directory.
+"""``agentrust dashboard``: a local view of the runs in a runs directory.
 
     agentrust dashboard --runs-dir agentrust-runs      # http://127.0.0.1:8700
 
@@ -6,8 +6,13 @@ The service hands over what a run's bundle would hold: each run's
 ``contract.json``, its block files and, once it has ended, ``bundle.json``; and,
 for the Details view, what the edges kept in ``content/`` with the run's
 commitment key, so the page can check each value against its signed
-commitment itself. A run directory also holds the edge keys while the run is
-live and the cMCP config; those are never read. Files are
+commitment itself, and the task text the wrapper kept with its salt, which the
+page checks against the contract's commitment. A run directory also holds the
+edge keys while the run is live and the cMCP config; those are never read.
+
+The one thing written is a run's label (``label.json``), a name the owner gives
+it on the page. It is the owner's note, never part of the record: the bundle
+and the signed name are untouched. Files are
 opened without following symlinks, since the agent knows its run directory and
 could plant one.
 
@@ -15,7 +20,9 @@ The page verifies every run itself, in the browser, so it does not have to
 trust this service. Live runs are pushed as server-sent events.
 
 It listens on 127.0.0.1 only, and answers only requests addressed to a loopback
-name, so a web page elsewhere cannot reach it by DNS rebinding.
+name, so a web page elsewhere cannot reach it by DNS rebinding. A label is
+written only for a JSON request whose Origin is the page's own: a page elsewhere
+can send neither (a cross-site JSON request is preflighted, and refused).
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import sqlite3
 import stat
 from collections.abc import AsyncIterator
@@ -57,6 +65,9 @@ _BLOCK_FILE = re.compile(r"^[a-z][a-z0-9-]{0,63}\.jsonl$")
 #: A kept policy file, by its path in the bundle: no "..", no hidden parts.
 _PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
 _POLICY_FILE = re.compile(rf"^(?:{_PART}/){{0,8}}{_PART}$")
+LABEL_FILE = "label.json"
+#: The longest label, as for the contract's signed name.
+MAX_LABEL = 200
 _NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AgenTrust dashboard</title>
 <p>The dashboard page is not built. Run <code>npm ci && npm run build</code> in
 <code>agentrust-runtime/dashboard</code>, then restart <code>agentrust dashboard</code>.</p>"""
@@ -146,7 +157,35 @@ class Runs:
             if isinstance(last, dict) and last.get("kind") == "run_end":
                 outcome = (last.get("body") or {}).get("outcome")
         return {"name": name, "finished": finished, "outcome": outcome,
-                "edges": [p.stem for p in self.block_files(directory)]}
+                "edges": [p.stem for p in self.block_files(directory)],
+                "label": self.label(directory)}
+
+    def label(self, directory: pathlib.Path) -> str | None:
+        found = _json(directory / LABEL_FILE)
+        label = found.get("label") if isinstance(found, dict) else None
+        return label if isinstance(label, str) and 0 < len(label) <= MAX_LABEL else None
+
+    def set_label(self, name: str, label: str | None) -> bool:
+        """Write (or, for None, remove) a run's label: to a new file renamed into
+        place, so a symlink planted as ``label.json`` is replaced, never followed."""
+        directory = self.directory(name)
+        if directory is None:
+            return False
+        target = directory / LABEL_FILE
+        if label is None:
+            target.unlink(missing_ok=True)
+            return True
+        temp = directory / f".{LABEL_FILE}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(temp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"label": label}) + "\n")
+            os.replace(temp, target)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        return True
 
     def summaries(self) -> list[dict[str, Any]]:
         return [s for n in self.names() if (s := self.summary(n))]
@@ -178,7 +217,12 @@ class Runs:
             items.extend(i for i in _lines(_read(path) or b"")[0]
                          if isinstance(i, dict) and set(i) == {"commitment", "data"})
         key = _read(directory / "commitment.key") if items else None
-        return {"key": key.decode("ascii", "replace").strip() if key else None, "items": items}
+        task = _json(directory / "task.json")
+        if not (isinstance(task, dict) and set(task) == {"statement", "salt"}
+                and all(isinstance(v, str) for v in task.values())):
+            task = None
+        return {"key": key.decode("ascii", "replace").strip() if key else None, "items": items,
+                "task": task}
 
     def inputs(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
@@ -261,8 +305,10 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
     async def run_content(request: Request) -> Response:
         """{"key": the run's commitment key or null, "items": [{"commitment",
-        "data"}]}: what the edges kept, unchecked. The page checks each item
-        against the signed blocks; the key is sent only when there is content."""
+        "data"}], "task": {"statement", "salt"} or null}: what the edges and the
+        wrapper kept, unchecked. The page checks each item against the signed
+        blocks, and the task against the contract's commitment; the key is sent
+        only when there is content."""
         found = await asyncio.to_thread(runs.content, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
@@ -318,6 +364,29 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
         return _event_stream(stream())
 
+    async def run_label(request: Request) -> Response:
+        """Set a run's label from ``{"label": text}``; null or "" removes it."""
+        origin = request.headers.get("origin")
+        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
+                or origin != f"{request.url.scheme}://{request.url.netloc}"):
+            return JSONResponse({"error": "only the dashboard page may set a label"}, 403)
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or set(body) != {"label"}:
+            return JSONResponse({"error": 'send {"label": text or null}'}, 400)
+        label = None if body["label"] == "" else body["label"]
+        if label is not None and (not isinstance(label, str) or len(label) > MAX_LABEL):
+            return JSONResponse({"error": f"a label is text of at most {MAX_LABEL} characters"},
+                                400)
+        try:
+            done = await asyncio.to_thread(runs.set_label, request.path_params["name"], label)
+        except OSError:
+            return JSONResponse({"error": "the label could not be written"}, 500)
+        return JSONResponse({"label": label}) if done else JSONResponse({"error": "no such run"},
+                                                                        404)
+
     async def page(_request: Request) -> Response:
         data = _read(static / "index.html")
         if data is None:
@@ -332,6 +401,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),
+        Route("/api/runs/{name}/label", run_label, methods=["POST"]),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

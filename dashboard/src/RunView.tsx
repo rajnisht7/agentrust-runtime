@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { checkKept, lines, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
+import { namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { contractSections } from "./contract";
 import { Graph } from "./Graph";
 import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
@@ -33,8 +34,9 @@ const CMCP_TABS: readonly Tab[] = ["policies", "catalog", "audit", "manifest"];
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
- * kept content; a file opened in the page has none. */
-export function RunView({ run, served }: { run: RunData; served: boolean }) {
+ * kept content; a file opened in the page has none. *label*: the owner's label
+ * for the run, if any. */
+export function RunView({ run, served, label = null }: { run: RunData; served: boolean; label?: string | null }) {
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
@@ -50,6 +52,18 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [audit, setAudit] = useState<AuditView | null>(null);
+  const [names, setNames] = useState<Names>(NO_NAMES);
+  const failed = verified?.status.state === "failed";
+  // The names the record gives, once it verifies: what the wrapper kept is
+  // checked against the signed contract and run_start first.
+  useEffect(() => {
+    if (!verified || failed) return setNames(NO_NAMES);
+    let current = true;
+    void (served ? runNames(run) : namesOf(run, NOTHING_KEPT, null)).then((n) => current && setNames(n));
+    return () => {
+      current = false;
+    };
+  }, [served, verified, failed, run]);
   // cMCP's audit chain, refetched as the run grows (entries are on disk as
   // they are recorded), and its claim once the session closed.
   useEffect(() => {
@@ -172,10 +186,8 @@ export function RunView({ run, served }: { run: RunData; served: boolean }) {
     <div className="flex h-full flex-col">
       <header className="flex items-start gap-4 border-b border-neutral-200 p-3 dark:border-neutral-800">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h2 className="truncate font-mono text-sm">{run.name}</h2>
-            <OutcomeChip outcome={outcomeOf(analysis.blocks)} />
-          </div>
+          <RunTitle run={run} names={names} label={label} served={served}
+                    outcome={outcomeOf(analysis.blocks)} />
           <CoverageBar coverage={analysis.coverage} />
         </div>
         <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
@@ -379,6 +391,70 @@ export function outcomeOf(blocks: readonly Block[]): string | null {
   const end = blocks.find((b) => b.kind === "run_end");
   const outcome = (end?.body as { outcome?: unknown } | undefined)?.outcome;
   return end ? (typeof outcome === "string" ? outcome : "unknown") : null;
+}
+
+/** The run's title and where it comes from, with the directory name; when
+ * served, a rename that sets the owner's label (never the signed record). */
+function RunTitle({ run, names, label, served, outcome }: {
+  run: RunData; names: Names; label: string | null; served: boolean; outcome: string | null;
+}) {
+  const [draft, setDraft] = useState<string | null>(null); // null: not editing
+  const [problem, setProblem] = useState<string | null>(null);
+  const title = titleOf(names, label);
+  const recorded = titleOf(names, null);
+  const source = label ? "your label, not part of the record"
+    : names.signed ? "signed in the contract"
+    : title ? "task and command, matching the record" : null;
+  async function save(text: string) {
+    try {
+      const r = await fetch(`api/runs/${encodeURIComponent(run.name)}/label`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: text.trim() || null }),
+      });
+      if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? `HTTP ${r.status}`);
+      setDraft(null);
+      setProblem(null);
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : String(e));
+    }
+  }
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center gap-2">
+        {draft === null ? (
+          <h2 className="truncate text-sm font-semibold" data-testid="title" title={title ?? run.name}>
+            {title ?? <span className="font-mono font-normal">{run.name}</span>}
+          </h2>
+        ) : (
+          <form className="flex min-w-0 flex-1 items-center gap-1" onSubmit={(e) => {
+            e.preventDefault();
+            void save(draft);
+          }}>
+            <input autoFocus value={draft} maxLength={200} onChange={(e) => setDraft(e.target.value)}
+                   onKeyDown={(e) => e.key === "Escape" && (setDraft(null), setProblem(null))}
+                   aria-label="Label for this run (empty to remove)" data-testid="rename-input"
+                   className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-1 text-sm dark:border-neutral-700" />
+            <button type="submit" className="rounded border border-neutral-300 px-1.5 text-xs dark:border-neutral-700">Save</button>
+            <button type="button" onClick={() => (setDraft(null), setProblem(null))}
+                    className="px-1 text-xs text-neutral-500">Cancel</button>
+          </form>
+        )}
+        <OutcomeChip outcome={outcome} />
+        {served && draft === null && (
+          <button onClick={() => setDraft(label ?? title ?? "")} data-testid="rename"
+                  title="Give this run a label of your own. It is kept beside the run, never in its record."
+                  className="shrink-0 text-xs text-neutral-500 underline decoration-dotted hover:text-neutral-800 dark:hover:text-neutral-200">
+            Rename
+          </button>
+        )}
+      </div>
+      <div className="truncate text-[10px] text-neutral-500" data-testid="title-source">
+        {source && <>{source}{label && recorded ? ` · record: ${recorded}` : ""} · </>}
+        <span className="font-mono">{run.name}</span>
+      </div>
+      {problem && <p className="text-xs text-red-700 dark:text-red-400">{problem}</p>}
+    </div>
+  );
 }
 
 function OutcomeChip({ outcome }: { outcome: string | null }) {

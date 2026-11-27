@@ -30,7 +30,7 @@ export interface Kept {
 
 export const NOTHING_KEPT: Kept = { values: new Map(), rejected: 0, any: false };
 
-function fromBase64url(text: string): Uint8Array {
+export function fromBase64url(text: string): Uint8Array {
   const b64 = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (text.length % 4)) % 4);
   const raw = atob(b64);
   return Uint8Array.from(raw, (c) => c.charCodeAt(0));

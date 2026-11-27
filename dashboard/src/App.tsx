@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { readFile, verify, type RunData, type Status, type Verified } from "./model";
+import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { outcomeOf, RunView } from "./RunView";
 import VerifyWorker from "./verify.worker?worker&inline";
 
@@ -8,6 +9,8 @@ interface Summary {
   finished: boolean;
   outcome: string | null;
   edges: string[];
+  /** The owner's label, from the run directory; not part of the record. */
+  label: string | null;
 }
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
@@ -94,7 +97,8 @@ export function App() {
       </aside>
       <main className="min-w-0 flex-1">
         {run ? (
-          <RunView key={opened ? `file:${openCount}` : `run:${selected}`} run={run} served={SERVED && !opened} />
+          <RunView key={opened ? `file:${openCount}` : `run:${selected}`} run={run} served={SERVED && !opened}
+                   label={opened ? null : runs?.find((r) => r.name === selected)?.label ?? null} />
         ) : (
           <p className="p-6 text-sm text-neutral-500">
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.
@@ -138,6 +142,7 @@ export function startedAt(name: string): string | null {
 interface Checked {
   status: Status;
   outcome: string | null;
+  names: Names;
 }
 
 const LIST_STATUS: Record<Status["state"], [string, string]> = {
@@ -151,6 +156,7 @@ const LIST_STATUS: Record<Status["state"], [string, string]> = {
 
 function RunSummary({ summary, checked }: { summary: Summary; checked: Checked | undefined }) {
   const time = startedAt(summary.name);
+  const title = titleOf(checked?.names ?? NO_NAMES, summary.label);
   const [label, style] = !summary.finished ? LIST_STATUS.live
     : checked ? LIST_STATUS[checked.status.state] : ["checking…", "text-neutral-500"];
   const count = checked && (checked.status.state === "hard" || checked.status.state === "info")
@@ -159,14 +165,18 @@ function RunSummary({ summary, checked }: { summary: Summary; checked: Checked |
   return (
     <>
       <div className="flex items-center gap-2">
-        <span className="font-semibold">{time ?? summary.name}</span>
+        <span className="truncate font-semibold" data-testid="run-title">{title ?? time ?? summary.name}</span>
         <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status">{label}{count}</span>
       </div>
       <div className="text-neutral-500">
         {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended") : "running"}
         {" · "}{summary.edges.join(", ")}
       </div>
-      {time && <div className="truncate font-mono text-[10px] text-neutral-400">{summary.name}</div>}
+      {(title || time) && (
+        <div className="truncate font-mono text-[10px] text-neutral-400">
+          {title && time ? `${time} · ` : ""}{summary.name}
+        </div>
+      )}
     </>
   );
 }
@@ -181,13 +191,17 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
     if (!next) return;
     let current = true;
     let worker: Worker | null = null;
-    const done = (v: Verified) => {
-      if (current) setChecked((old) => new Map(old).set(next, { status: v.status, outcome: outcomeOf(v.blocks) }));
-    };
+    let names: Promise<Names> = Promise.resolve(NO_NAMES);
+    // A run that fails verification gets no name from its record: the record
+    // cannot be relied on for one.
+    const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
+      .then((n) => current && setChecked((old) => new Map(old).set(next, {
+        status: v.status, outcome: outcomeOf(v.blocks), names: n })));
     void fetch(`api/runs/${encodeURIComponent(next)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((run) => {
         if (!current) return;
+        names = runNames(run);
         try {
           worker = new VerifyWorker();
           worker.onmessage = (e: MessageEvent<Verified>) => done(e.data);
@@ -198,7 +212,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
         }
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
-        status: { state: "failed", reasons: ["could not be read"] }, outcome: null })));
+        status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES })));
     return () => {
       current = false;
       worker?.terminate();

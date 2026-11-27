@@ -66,7 +66,7 @@ def test_a_finished_run_is_its_bundle(setup: dict[str, Any], tmp_path: pathlib.P
     try:
         [listed] = httpx.get(url + "/api/runs").json()
         assert listed == {"name": result.directory.name, "finished": True, "outcome": "completed",
-                          "edges": ["cmcp", "model-gateway", "wrapper"]}
+                          "edges": ["cmcp", "model-gateway", "wrapper"], "label": None}
         run = httpx.get(url + f"/api/runs/{result.directory.name}").json()
     finally:
         stop()
@@ -79,7 +79,7 @@ def test_a_live_run_is_its_complete_lines(dashboard) -> None:
     url, root = dashboard
     _live_run(root)
     assert httpx.get(url + "/api/runs").json() == [
-        {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"]}]
+        {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"], "label": None}]
     assert httpx.get(url + f"/api/runs/{NAME}").json() == {
         "name": NAME, "finished": False, "contract": {"tier": "quick"}, "blocks": [BLOCK],
         "report": None}
@@ -123,7 +123,88 @@ def test_no_secret_in_a_run_directory_is_reachable(dashboard) -> None:
              + httpx.get(url + f"/api/runs/{NAME}/content").content)
     assert b"secret" not in every and b"c2VjcmV0" not in every
     # A run that kept no content gets no key either.
-    assert httpx.get(url + f"/api/runs/{NAME}/content").json() == {"key": None, "items": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/content").json() == {
+        "key": None, "items": [], "task": None}
+
+
+
+# ── The task and the owner's label ───────────────────────────────────────────
+
+TASK_KEPT = {"statement": "What is the weather in Tokyo?", "salt": "c2FsdA"}
+
+
+@pytest.mark.parametrize("kept, served", [
+    (TASK_KEPT, TASK_KEPT),
+    ({**TASK_KEPT, "extra": 1}, None),
+    ({"statement": 1, "salt": "x"}, None),
+    (["not", "an", "object"], None),
+])
+def test_the_kept_task_is_served_only_in_its_shape(dashboard, kept: Any, served: Any) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "task.json").write_text(json.dumps(kept))
+    assert httpx.get(url + f"/api/runs/{NAME}/content").json()["task"] == served
+
+
+def _label(url: str, body: Any, **headers: str) -> httpx.Response:
+    return httpx.post(url + f"/api/runs/{NAME}/label", content=json.dumps(body),
+                      headers={"content-type": "application/json", "origin": url, **headers})
+
+
+def test_a_label_is_set_listed_and_cleared(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    assert httpx.get(url + "/api/runs").json()[0]["label"] is None
+    assert _label(url, {"label": "Tokyo weather"}).json() == {"label": "Tokyo weather"}
+    assert (directory / "label.json").stat().st_mode & 0o777 == 0o600
+    assert httpx.get(url + "/api/runs").json()[0]["label"] == "Tokyo weather"
+    assert _label(url, {"label": ""}).json() == {"label": None}
+    assert not (directory / "label.json").exists()
+    assert _label(url, {"label": None}).status_code == 200  # clearing twice is fine
+    assert [p.name for p in directory.iterdir() if p.name.startswith(".")] == []
+
+
+@pytest.mark.parametrize("body", [{"label": "x" * 201}, {"label": 7}, {}, {"label": "a", "b": 1},
+                                  "label"])
+def test_a_bad_label_is_refused(dashboard, body: Any) -> None:
+    url, root = dashboard
+    _live_run(root)
+    assert _label(url, body).status_code == 400
+    assert not (root / NAME / "label.json").exists()
+
+
+@pytest.mark.parametrize("headers", [
+    {"origin": "https://evil.example"},
+    {"origin": "null"},
+    {"content-type": "text/plain"},  # what a cross-site form or no-preflight fetch sends
+])
+def test_only_the_page_itself_may_set_a_label(dashboard, headers: dict[str, str]) -> None:
+    url, root = dashboard
+    _live_run(root)
+    assert _label(url, {"label": "x"}, **headers).status_code == 403
+    no_origin = httpx.post(url + f"/api/runs/{NAME}/label", json={"label": "x"})
+    assert no_origin.status_code == 403
+    assert not (root / NAME / "label.json").exists()
+
+
+def test_a_label_replaces_a_planted_symlink_without_following_it(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    (directory / "label.json").symlink_to(outside)
+    assert httpx.get(url + "/api/runs").json()[0]["label"] is None  # not read through it
+    assert _label(url, {"label": "mine"}).status_code == 200
+    assert outside.read_text() == "untouched"
+    assert not (directory / "label.json").is_symlink()
+    assert httpx.get(url + "/api/runs").json()[0]["label"] == "mine"
+
+
+def test_no_label_for_a_run_that_does_not_exist(dashboard) -> None:
+    url, _ = dashboard
+    got = httpx.post(url + "/api/runs/20991231T000000Z-00000000/label", json={"label": "x"},
+                     headers={"origin": url})
+    assert got.status_code == 404
 
 
 # ── Kept content, for the Details view ───────────────────────────────────────
@@ -141,7 +222,7 @@ def test_kept_content_is_served_with_the_key_and_nothing_else(dashboard, tmp_pat
     private.write_text(json.dumps({"commitment": "x", "data": "a2V5"}) + "\n")
     (directory / "content" / "model-gateway.jsonl").symlink_to(private)
     got = httpx.get(url + f"/api/runs/{NAME}/content").json()
-    assert got == {"key": "c2VjcmV0", "items": [ITEM]}
+    assert got == {"key": "c2VjcmV0", "items": [ITEM], "task": None}
     assert b"edge_key" not in httpx.get(url + f"/api/runs/{NAME}/content").content
     assert httpx.get(url + "/api/runs/20991231T000000Z-00000000/content").status_code == 404
     assert httpx.get(url + f"/api/runs/{NAME}/content",

@@ -843,3 +843,125 @@ def test_a_chosen_box_can_be_enlarged_to_show_all_its_text(page: Any,
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Run names and the owner's label ──────────────────────────────────────────
+
+PARIS = "What is the weather in Paris?"
+
+
+def _named(setup: dict[str, Any], **names: str) -> pathlib.Path:
+    from agentrust_runtime.run import run_agent
+    from tests.test_wrapper import AGENT
+
+    os.environ["AGENT_PLAN"] = json.dumps([["model", "fake-text"]])
+    return run_agent({"requester": {"id": "workload:test"}}, setup["requester"], AGENT,
+                     runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
+                     **names).directory
+
+
+def _titles(page: Any) -> tuple[str, str, str]:
+    sync_api.expect(page.get_by_test_id("title-source")).not_to_have_text("", timeout=10000)
+    return (page.get_by_test_id("run-title").inner_text(),
+            page.get_by_test_id("title").inner_text(),
+            page.get_by_test_id("title-source").inner_text())
+
+
+def test_a_run_is_named_by_its_agent_and_checked_task(page: Any, setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS)
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("run-title")).to_have_text(f"agent: {PARIS}",
+                                                                       timeout=10000)
+        _, title, source = _titles(page)
+        assert title == f"agent: {PARIS}"
+        assert source.startswith("task and command, matching the record")
+        assert directory.name in source
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_signed_name_comes_before_the_task(page: Any, setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS, name="Paris trip")
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("title")).to_have_text("Paris trip", timeout=10000)
+        assert page.get_by_test_id("title-source").inner_text().startswith("signed in the contract")
+    finally:
+        stop()
+
+
+def test_a_kept_task_that_does_not_match_is_not_shown(page: Any, setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS)
+    kept = json.loads((directory / "task.json").read_text())
+    (directory / "task.json").write_text(json.dumps({**kept, "statement": "Something else"}))
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("title")).to_have_text("agent", timeout=10000)
+        assert "Something else" not in page.locator("body").inner_text()
+    finally:
+        stop()
+
+
+def test_a_run_that_fails_verification_gets_no_name(page: Any, setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS, name="Paris trip")
+    bundle = json.loads((directory / "bundle.json").read_text())
+    bundle["contract"]["name"] = "Forged name"  # breaks the contract's signature
+    (directory / "bundle.json").write_text(json.dumps(bundle))
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        assert _status(page)[0] == "failed"
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("verification failed",
+                                                                        timeout=10000)
+        assert "Forged name" not in page.locator("body").inner_text()
+    finally:
+        stop()
+
+
+def test_a_run_can_be_renamed_and_the_record_is_untouched(page: Any,
+                                                         setup: dict[str, Any]) -> None:
+    directory = _named(setup, task=PARIS)
+    before = (directory / "bundle.json").read_bytes()
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("title")).to_have_text(f"agent: {PARIS}",
+                                                                   timeout=10000)
+        page.get_by_test_id("rename").click()
+        page.get_by_test_id("rename-input").fill("My Paris check")
+        page.get_by_test_id("rename-input").press("Enter")
+        sync_api.expect(page.get_by_test_id("title")).to_have_text("My Paris check", timeout=10000)
+        sync_api.expect(page.get_by_test_id("run-title")).to_have_text("My Paris check")
+        source = page.get_by_test_id("title-source").inner_text()
+        assert source.startswith(f"your label, not part of the record · record: agent: {PARIS}")
+        assert json.loads((directory / "label.json").read_text()) == {"label": "My Paris check"}
+        assert (directory / "bundle.json").read_bytes() == before
+        # Escape leaves it as it was; an empty label removes it.
+        page.get_by_test_id("rename").click()
+        page.get_by_test_id("rename-input").fill("ignored")
+        page.get_by_test_id("rename-input").press("Escape")
+        sync_api.expect(page.get_by_test_id("title")).to_have_text("My Paris check")
+        page.get_by_test_id("rename").click()
+        page.get_by_test_id("rename-input").fill("")
+        page.get_by_test_id("rename-input").press("Enter")
+        sync_api.expect(page.get_by_test_id("title")).to_have_text(f"agent: {PARIS}",
+                                                                   timeout=10000)
+        assert not (directory / "label.json").exists()
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_bundle_opened_from_disk_shows_its_signed_name_and_no_rename(
+        page: Any, setup: dict[str, Any], tmp_path: pathlib.Path) -> None:
+    directory = _named(setup, task=PARIS, name="Paris trip")
+    page.goto((STATIC / "index.html").as_uri())
+    page.get_by_test_id("open-bundle").set_input_files(str(directory / "bundle.json"))
+    sync_api.expect(page.get_by_test_id("title")).to_have_text("Paris trip", timeout=10000)
+    assert page.get_by_test_id("rename").count() == 0
+    assert PARIS not in page.locator("body").inner_text()  # the task text stays on the machine

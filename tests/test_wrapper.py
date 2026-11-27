@@ -513,7 +513,7 @@ def test_each_edge_keeps_what_it_committed_to_for_the_owner_only(setup: dict[str
     directory = result.directory
     assert (directory / "content").stat().st_mode & 0o777 == 0o700
     files = sorted(p.name for p in (directory / "content").iterdir())
-    assert files == ["cmcp.jsonl", "model-gateway.jsonl"]
+    assert files == ["cmcp.jsonl", "model-gateway.jsonl", "wrapper.jsonl"]
     assert all((directory / "content" / f).stat().st_mode & 0o777 == 0o600 for f in files)
     kept = _content(result)
     key = base64.urlsafe_b64decode((directory / "commitment.key").read_text().strip() + "==")
@@ -532,6 +532,15 @@ def test_each_edge_keeps_what_it_committed_to_for_the_owner_only(setup: dict[str
     assert "Paris" not in result.bundle.read_text()
 
 
+def test_run_start_commits_to_the_command_and_the_wrapper_keeps_it(
+        setup: dict[str, Any]) -> None:
+    result = _go(setup, [["model", "fake-text"]], cmcp=False)
+    [start] = _of(_bundle(result), "wrapper", "run_start")
+    kept = _content(result)
+    assert json.loads(kept[start["body"]["command"]]) == AGENT
+    assert str(AGENT[1]) not in result.bundle.read_text()
+
+
 def test_no_content_keeps_only_commitments(setup: dict[str, Any]) -> None:
     plan = [["model", "fake-tool"], ["tool", "weather.get", WEATHER]]
     os.environ["AGENT_PLAN"] = json.dumps(plan)
@@ -540,6 +549,8 @@ def test_no_content_keeps_only_commitments(setup: dict[str, Any]) -> None:
                  keep_content=False)
     assert not (result.directory / "content").exists()
     assert result.report["verification"]["classification"] == "verified"
+    [start] = _of(_bundle(result), "wrapper", "run_start")
+    assert start["body"]["command"].startswith("hmac-sha256:")  # committed, not kept
     # Every file, binary ones too (cMCP's audit database): no argument in clear.
     leaks = [p.name for p in result.directory.rglob("*")
              if p.is_file() and p.name != "cmcp-config.yaml" and b"Paris" in p.read_bytes()]
