@@ -136,6 +136,17 @@ export interface Answer {
   tools: { name: string; input: string }[];
   /** Input tokens served from the provider's cache, as its reply reports them. */
   cached?: number;
+  /** The provider's error, when it answered with one (a rate limit, an overload). */
+  error?: string;
+}
+
+/** The message of a provider's error object: Anthropic's {"type": "error",
+ * "error": {...}} and OpenAI's {"error": {...}} both carry it in "error". */
+function errorOf(e: any): string | undefined {
+  const error = e?.error;
+  if (!error) return undefined;
+  if (typeof error === "string") return error;
+  return String(error.message ?? error.type ?? "unknown error");
 }
 
 function cachedOf(usage: any): number | undefined {
@@ -148,6 +159,8 @@ export function readResponse(bytes: Uint8Array): Answer | null {
   const raw = text(bytes);
   if (/^(event|data):/m.test(raw.slice(0, 200))) return readStream(raw);
   const body = parse(bytes);
+  const error = errorOf(body);
+  if (error !== undefined) return { text: "", tools: [], error };
   if (body?.type === "message" && Array.isArray(body.content)) {
     return {
       cached: cachedOf(body.usage),
@@ -180,6 +193,7 @@ function argumentsOf(raw: unknown): string {
 function readStream(raw: string): Answer | null {
   let words = "";
   let cached: number | undefined;
+  let error: string | undefined;
   const anthropic = new Map<number, { name: string; json: string }>();
   const openai = new Map<number, { name: string; json: string }>();
   let any = false;
@@ -193,6 +207,7 @@ function readStream(raw: string): Answer | null {
       continue;
     }
     any = true;
+    error = errorOf(e) ?? error;
     cached = cachedOf(e.message?.usage ?? e.usage) ?? cached;
     if (e.type === "content_block_start" && e.content_block?.type === "tool_use") {
       anthropic.set(e.index, { name: String(e.content_block.name), json: "" });
@@ -215,7 +230,7 @@ function readStream(raw: string): Answer | null {
   if (!any) return null;
   const tools = [...anthropic.values(), ...openai.values()]
     .map((c) => ({ name: c.name, input: argumentsOf(c.json || "{}") }));
-  return { text: words, tools, ...(cached === undefined ? {} : { cached }) };
+  return { text: words, tools, ...(cached === undefined ? {} : { cached }), ...(error === undefined ? {} : { error }) };
 }
 
 // ── The lines for one block ──────────────────────────────────────────────────
@@ -330,6 +345,7 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       kept("answered", body.response, (b) => {
         const a = readResponse(b);
         if (!a) return null;
+        if (a.error !== undefined) return `no answer: the provider returned an error: ${a.error}`;
         return a.text || (a.tools.length ? "(no text: it asked for a tool)" : "(no text)");
       });
       break;
@@ -417,6 +433,7 @@ export function summary(block: Block, ctx: Context): string | null {
     if (first && args) return `${String(body.model)} asks for ${String(first.tool)}(${compact(parse(args) ?? text(args))})`;
     const response = value(body.response);
     const answer = response ? readResponse(response) : null;
+    if (answer?.error !== undefined) return `${String(body.model)} returned an error: ${clip(answer.error, 160)}`;
     if (answer?.text) return `${String(body.model)} answers: ${clip(answer.text.replace(/\s+/g, " "), 160)}`;
   }
   return null;

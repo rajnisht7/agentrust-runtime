@@ -60,8 +60,14 @@ def recorded(setup: dict[str, Any]) -> pathlib.Path:
     return _go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER]]).directory
 
 
-def _status(page: Any) -> tuple[str, str]:
-    box = page.get_by_test_id("status")
+def _status(page: Any, run: str | None = None) -> tuple[str, str]:
+    """The status of the run on screen; with *run*, first wait until that run
+    is the one on screen (switching keeps the last run shown until the next is
+    drawn)."""
+    if run is not None:
+        source = page.get_by_test_id("run-view").get_by_test_id("title-source")
+        sync_api.expect(source).to_contain_text(run, timeout=10000)
+    box = page.get_by_test_id("run-view").get_by_test_id("status")
     sync_api.expect(box).not_to_have_text(re.compile("Verifying"), timeout=10000)
     return box.get_attribute("data-state"), box.inner_text()
 
@@ -133,7 +139,7 @@ def test_the_page_opened_from_disk_verifies_a_bundle_file(page: Any, recorded: p
     cut = tmp_path / "cut.json"
     cut.write_text(json.dumps(bundle))
     page.get_by_test_id("open-bundle").set_input_files(str(cut))
-    state, text = _status(page)
+    state, text = _status(page, "cut.json")
     assert state == "failed" and "chain_gap" in text
     junk = tmp_path / "junk.json"
     junk.write_text('{"not": "a bundle"}')
@@ -242,7 +248,7 @@ def test_an_export_reopens_from_disk_and_is_checked_again(page: Any, denied: pat
     edited = tmp_path / "edited.json"
     edited.write_text(json.dumps(data))
     page.get_by_test_id("open-bundle").set_input_files(str(edited))
-    state, text = _status(page)
+    state, text = _status(page, "edited.json")
     assert state == "failed" and "the incident list differs from the one computed here" in text
     assert page.problems == []
 
@@ -991,6 +997,40 @@ def test_the_contract_and_the_start_show_the_name_task_and_command(page: Any,
         page.get_by_test_id("details").click()
         did = _what_it_did(page, "run_start")
         assert PARIS in did and "agent.py" in did and "not kept" not in did
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_switching_runs_goes_from_one_drawn_run_to_the_next(page: Any,
+                                                           setup: dict[str, Any]) -> None:
+    """No blank, no "Verifying" and no graph jumping into place: the run on
+    screen stays until the next one is verified and drawn."""
+    first = _named(setup, task=PARIS, name="First run")
+    second = _named(setup, task=PARIS, name="Second run")
+    url, stop = serve(create_app(first.parent))
+    try:
+        _open_run(page, url, first.name)
+        _status(page, first.name)
+        sync_api.expect(page.get_by_test_id("run-view").locator(".react-flow__node-block").first
+                        ).to_be_visible()
+        page.evaluate("""() => { window.seen = []; const t0 = performance.now();
+          const tick = () => {
+            const v = document.querySelector('[data-testid=run-view]');
+            const graph = v?.querySelector('.react-flow__node-block')
+              ? v.querySelector('[data-testid=title]').innerText + ' @ '
+                + v.querySelector('.react-flow__viewport').style.transform
+              : 'no graph: '
+                + (v?.innerText ?? document.querySelector('main').innerText).slice(0, 60);
+            if (window.seen.at(-1) !== graph) window.seen.push(graph);
+            if (performance.now() - t0 < 2500) requestAnimationFrame(tick); };
+          requestAnimationFrame(tick); }""")
+        page.get_by_role("button", name=re.compile(second.name)).click()
+        page.wait_for_timeout(2700)
+        seen = page.evaluate("window.seen")
+        assert len(seen) == 2, seen
+        assert seen[0].startswith("First run @ ") and seen[1].startswith("Second run @ ")
+        assert page.get_by_test_id("run-view-loading").count() == 0
     finally:
         stop()
     assert page.problems == []

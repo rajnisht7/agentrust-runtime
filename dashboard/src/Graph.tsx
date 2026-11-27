@@ -12,6 +12,7 @@ import {
   type NodeChange,
   type NodeProps,
   useReactFlow,
+  useStore,
   useViewport,
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -155,7 +156,24 @@ const KIND_COLOUR: Record<string, string> = {
 
 /** Blocks in one lane per edge, left to right in happens-before order. Every
  * link drawn here is a signed hash link, so every line is solid. */
-export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover }: {
+/** Calls *onReady* once the graph is drawn where it belongs: its boxes measured
+ * and the first fit done, so nothing moves after it is shown. */
+function Ready({ onReady }: { onReady?: () => void }) {
+  // Every box measured in the page (React Flow sets its handle positions then,
+  // and does the first fit in the same update). useNodesInitialized cannot
+  // tell: it reads a flag that is updated only when React Flow owns the nodes.
+  const measured = useStore((s) => s.nodeLookup.size > 0 &&
+    [...s.nodeLookup.values()].every((n) => n.internals.handleBounds !== undefined));
+  const fitting = useStore((s) => s.fitViewQueued);
+  useEffect(() => {
+    if (!onReady || !measured || fitting) return;
+    const frame = requestAnimationFrame(() => onReady());
+    return () => cancelAnimationFrame(frame);
+  }, [onReady, measured, fitting]);
+  return null;
+}
+
+export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady }: {
   analysis: Analysis;
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
@@ -167,6 +185,8 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   /** Bring out the blocks with incidents and fade the rest. */
   highlight: boolean;
   onSelect: (digest: string) => void;
+  /** Called once the graph is drawn in place (see Ready). */
+  onReady?: () => void;
 }) {
   // Sizes the viewer set by resizing a box, kept across live updates.
   const [sizes, setSizes] = useState<ReadonlyMap<string, { width: number; height: number }>>(new Map());
@@ -317,6 +337,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         <Background />
         <Controls showInteractive={false} />
         <Follow selected={selected} focus={focus} />
+        <Ready onReady={onReady} />
       </ReactFlow>
     </div>
     </div>

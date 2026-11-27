@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { readFile, verify, type RunData, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { outcomeOf, RunView } from "./RunView";
@@ -45,6 +45,13 @@ export function App() {
   }
 
   const run = opened ?? live;
+  const current: Shown | null = run ? {
+    key: opened ? `file:${openCount}` : `run:${run.name}`,
+    run,
+    served: SERVED && !opened,
+    label: opened ? null : runs?.find((r) => r.name === run.name)?.label ?? null,
+  } : null;
+  const { views, ready } = useSwap(current);
   return (
     <div
       className="flex h-screen"
@@ -95,11 +102,15 @@ export function App() {
           ))}
         </nav>
       </aside>
-      <main className="min-w-0 flex-1">
-        {run ? (
-          <RunView key={opened ? `file:${openCount}` : `run:${selected}`} run={run} served={SERVED && !opened}
-                   label={opened ? null : runs?.find((r) => r.name === selected)?.label ?? null} />
-        ) : (
+      <main className="relative min-w-0 flex-1">
+        {views.length ? views.map((v) => (
+          <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
+               aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
+            <RunView run={v.run} served={v.served} label={v.label}
+                     onReady={v.key === current?.key ? ready : undefined}
+                     knownNames={v.served ? checked.get(v.run.name)?.names : undefined} />
+          </div>
+        )) : (
           <p className="p-6 text-sm text-neutral-500">
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.
           </p>
@@ -107,6 +118,43 @@ export function App() {
       </main>
     </div>
   );
+}
+
+interface Shown {
+  key: string;
+  run: RunData;
+  served: boolean;
+  label: string | null;
+}
+
+/** The views to render when switching runs: the run on screen stays there,
+ * untouched, while the next one loads, verifies and draws out of sight; then
+ * they swap in one frame. Each view is keyed by its run, so the one leaving
+ * is the same component and is not rebuilt. */
+function useSwap(current: Shown | null): { views: (Shown & { visible: boolean })[]; ready: () => void } {
+  const [drawn, setDrawn] = useState<Shown | null>(null);
+  const [readyKey, setReadyKey] = useState<string | null>(null);
+  const key = current?.key ?? null;
+  const ready = useCallback(() => setReadyKey(key), [key]);
+  // A view that never reports ready (nothing to draw) is shown after a moment.
+  useEffect(() => {
+    if (!key) return;
+    const timer = setTimeout(() => setReadyKey(key), 1500);
+    return () => clearTimeout(timer);
+  }, [key]);
+  // The view on screen follows its run as it grows.
+  useEffect(() => {
+    if (current && (readyKey === current.key || drawn === null || drawn.key === current.key)
+        && (drawn?.key !== current.key || drawn.run !== current.run || drawn.label !== current.label
+            || drawn.served !== current.served)) {
+      setDrawn(current);
+    }
+  });
+  if (!current) return { views: drawn ? [{ ...drawn, visible: true }] : [], ready };
+  if (!drawn || drawn.key === current.key || readyKey === current.key) {
+    return { views: [{ ...current, visible: true }], ready };
+  }
+  return { views: [{ ...drawn, visible: true }, { ...current, visible: false }], ready };
 }
 
 /** A run from the service, kept current: a snapshot, new blocks, then its bundle. */

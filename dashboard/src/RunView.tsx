@@ -35,8 +35,12 @@ const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
  * kept content; a file opened in the page has none. *label*: the owner's label
- * for the run, if any. */
-export function RunView({ run, served, label = null }: { run: RunData; served: boolean; label?: string | null }) {
+ * for the run, if any. *onReady*: called once the run is verified and drawn. */
+export function RunView({ run, served, label = null, onReady, knownNames }: {
+  run: RunData; served: boolean; label?: string | null; onReady?: () => void;
+  /** Names the run list already checked for this run, shown until rechecked here. */
+  knownNames?: Names;
+}) {
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
@@ -52,12 +56,13 @@ export function RunView({ run, served, label = null }: { run: RunData; served: b
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [audit, setAudit] = useState<AuditView | null>(null);
-  const [names, setNames] = useState<Names>(NO_NAMES);
+  const [names, setNames] = useState<Names>(knownNames ?? NO_NAMES);
   const failed = verified?.status.state === "failed";
   // The names the record gives, once it verifies: what the wrapper kept is
   // checked against the signed contract and run_start first.
   useEffect(() => {
-    if (!verified || failed) return setNames(NO_NAMES);
+    if (!verified) return;
+    if (failed) return setNames(NO_NAMES);
     let current = true;
     void (served ? runNames(run) : namesOf(run, NOTHING_KEPT, null)).then((n) => current && setNames(n));
     return () => {
@@ -203,7 +208,7 @@ export function RunView({ run, served, label = null }: { run: RunData; served: b
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
-               fitKey={heartbeats ? "all" : "no-heartbeats"}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
       <Divider height={panelHeight} setHeight={setPanelHeight} />

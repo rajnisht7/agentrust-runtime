@@ -300,3 +300,28 @@ group("the run's start and a policy decision", () => {
     expect(line(all, "taken after")?.value).toMatch(/^the tool result at 2026-/);
   });
 });
+
+group("a provider's error reply", () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  it("reads OpenAI's and Anthropic's error bodies and a streamed error", () => {
+    expect(readResponse(enc('{"error":{"message":"Rate limit reached","type":"tokens"}}')))
+      .toEqual({ text: "", tools: [], error: "Rate limit reached" });
+    expect(readResponse(enc('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'))?.error)
+      .toBe("Overloaded");
+    const stream = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":2}}}\n\n' +
+      'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+    expect(readResponse(enc(stream))?.error).toBe("Overloaded");
+    expect(readResponse(enc('{"type":"message","content":[{"type":"text","text":"Hi"}]}'))?.error).toBeUndefined();
+  });
+
+  it("says so on the answered line and in the step list", () => {
+    const reply = enc('{"error":{"message":"Rate limit reached for model x"}}');
+    const block = { kind: "model_call", edge: "model-gateway", seq: 1, prev: null, parents: [],
+                    t: { observed_at: 0 }, body: { model: "m", request: "c0", response: "c1" } } as unknown as Block;
+    const ctx: Context = { kept: { values: new Map([["c1", reply]]), rejected: 0, any: true }, available: true,
+                           byDigest: new Map(), askedBy: new Map(), modelEdge: true };
+    expect(line(lines("d", block, ctx), "answered")).toEqual({ label: "answered", source: "kept",
+      value: "no answer: the provider returned an error: Rate limit reached for model x" });
+    expect(summary(block, ctx)).toBe("m returned an error: Rate limit reached for model x");
+  });
+});
