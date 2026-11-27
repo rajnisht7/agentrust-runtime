@@ -325,3 +325,17 @@ group("a provider's error reply", () => {
     expect(summary(block, ctx)).toBe("m returned an error: Rate limit reached for model x");
   });
 });
+
+group("a decision without a recorded rule", () => {
+  it("is Cedar's default only for a deny", () => {
+    const at = (decision: string) => {
+      const block = { kind: "tool_call", edge: "cmcp", seq: 1, prev: null, parents: [], t: { observed_at: 0 },
+                      body: { tool: "t", args: "c", decision } } as unknown as Block;
+      const ctx: Context = { kept: NOTHING_KEPT, available: true, byDigest: new Map(), askedBy: new Map(), modelEdge: false };
+      return line(lines("d", block, ctx), "policy")?.value;
+    };
+    expect(at("deny")).toBe("none recorded: no policy matched (Cedar's default deny)");
+    expect(at("redact")).toBe("none recorded");
+    expect(at("step_up")).toBe("none recorded");
+  });
+});

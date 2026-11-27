@@ -154,8 +154,6 @@ const KIND_COLOUR: Record<string, string> = {
   policy_decision: "#0d9488",
 };
 
-/** Blocks in one lane per edge, left to right in happens-before order. Every
- * link drawn here is a signed hash link, so every line is solid. */
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured
  * and the first fit done, so nothing moves after it is shown. */
 function Ready({ onReady }: { onReady?: () => void }) {
@@ -173,6 +171,9 @@ function Ready({ onReady }: { onReady?: () => void }) {
   return null;
 }
 
+/** Blocks in one lane per edge, left to right in happens-before order. Signed
+ * hash links are solid lines; a derived "asked for" link is dashed, and a hole
+ * in the record is a dotted, labelled marker, never a link. */
 export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady }: {
   analysis: Analysis;
   selected: string | null;

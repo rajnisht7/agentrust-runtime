@@ -320,7 +320,6 @@ function LineRow({ line }: { line: Line }) {
   );
 }
 
-/** What a block did, beside the pointer. */
 /** A short summary by the pointer; choosing the block shows everything in the side panel. */
 function InfoBox({ at, node, context }: { at: { x: number; y: number }; node: Node; context: Context }) {
   const width = 320;
@@ -381,9 +380,11 @@ function Divider({ height, setHeight }: { height: number; setHeight: (height: nu
         const up = () => {
           target.removeEventListener("pointermove", move);
           target.removeEventListener("pointerup", up);
+          target.removeEventListener("pointercancel", up);
         };
         target.addEventListener("pointermove", move);
         target.addEventListener("pointerup", up);
+        target.addEventListener("pointercancel", up);
       }}
       onKeyDown={(e) => {
         if (e.key === "ArrowUp") setHeight(clamp(height + 24));
@@ -714,12 +715,12 @@ function CatalogPanel({ view, verified, served }: { view: CatalogView | null; ve
             {rows.map(([label, value]) => (
               <LineRow key={label} line={{ label, value, source: "kept" }} />
             ))}
-            <LineRow line={{ label: "in this run", value: usage(e.tool_name), source: "signed" }} />
+            <LineRow line={{ label: "in this run", value: usage(e.tool_name), source: "derived" }} />
           </div>
         );
       })}
       {view.matches && outside.length > 0 && (
-        <LineRow line={{ label: "called, not listed", value: outside.join(", "), source: "signed" }} />
+        <LineRow line={{ label: "called, not listed", value: outside.join(", "), source: "derived" }} />
       )}
     </div>
   );
@@ -757,9 +758,7 @@ function PoliciesPanel({ view, verified, served, onSelect }: {
               <button className="font-semibold underline-offset-2 hover:underline" onClick={() => onSelect(n.digest)}>
                 {String(n.block.body.tool)}: {String(n.block.body.decision)}
               </button>
-              <LineRow line={rule
-                ? { label: "decided by", value: rule, source: "signed" }
-                : { label: "decided by", value: "none recorded: no policy matched (Cedar's default deny)", source: "signed" }} />
+              <LineRow line={{ label: "decided by", value: rule ?? noRule(n.block.body.decision), source: "signed" }} />
               {matched.map((p, i) => p ? (
                 <div key={i} className="mt-1">
                   <span className="rounded bg-emerald-100 px-1 text-[10px] text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200">
@@ -787,6 +786,12 @@ function PoliciesPanel({ view, verified, served, onSelect }: {
       )}
     </div>
   );
+}
+
+/** What a decision without a recorded rule means: for a deny, Cedar's default
+ * (no permit matched); otherwise nothing more is known. */
+export function noRule(decision: unknown): string {
+  return decision === "deny" ? "none recorded: no policy matched (Cedar's default deny)" : "none recorded";
 }
 
 function ContractPanel({ run, verified, task }: { run: RunData; verified: Verified; task: string | null }) {
@@ -918,7 +923,7 @@ function ExportButton({ run, verified }: { run: RunData; verified: Verified }) {
         link.href = URL.createObjectURL(new Blob([data], { type: "application/json" }));
         link.download = `${run.name.replace(/\.json$/, "")}-incidents.json`;
         link.click();
-        setTimeout(() => URL.revokeObjectURL(link.href), 0);
+        setTimeout(() => URL.revokeObjectURL(link.href), 10_000); // some browsers read it after click()
       }}
       className="ml-auto my-0.5 rounded border border-neutral-300 px-2 py-0.5 disabled:opacity-40 dark:border-neutral-700">
       Export

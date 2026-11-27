@@ -85,7 +85,9 @@ export async function namesOf(run: { contract: unknown; blocks: unknown }, kept:
 /** A served run's names, with what the wrapper kept checked here. */
 export async function runNames(run: RunData): Promise<Names> {
   try {
-    const r = await fetch(`api/runs/${encodeURIComponent(run.name)}/content`);
+    // The wrapper's content only (the command and the task): naming a run must
+    // not download everything the model gateway and cMCP kept.
+    const r = await fetch(`api/runs/${encodeURIComponent(run.name)}/content?edge=wrapper`);
     const served = r.ok ? await r.json() : null;
     return await namesOf(run, served ? await checkKept(served) : NOTHING_KEPT, served?.task ?? null);
   } catch {

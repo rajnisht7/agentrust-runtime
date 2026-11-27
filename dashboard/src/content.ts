@@ -353,7 +353,8 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
     case "tool_call": {
       signed("tool", String(body.tool));
       signed("decision", String(body.decision));
-      signed("policy", typeof body.rule === "string" ? body.rule : "none recorded: no policy matched (Cedar's default deny)");
+      signed("policy", typeof body.rule === "string" ? body.rule
+        : body.decision === "deny" ? "none recorded: no policy matched (Cedar's default deny)" : "none recorded");
       kept("arguments", body.args, (b) => {
         const value = parse(b);
         return value === undefined ? text(b) : compact(value);

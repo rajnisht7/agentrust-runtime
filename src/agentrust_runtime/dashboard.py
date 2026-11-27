@@ -202,7 +202,8 @@ class Runs:
                 sent[path.name] = start + end
         return new
 
-    def content(self, name: str) -> dict[str, Any] | None:
+    def content(self, name: str, edge: str | None = None) -> dict[str, Any] | None:
+        """What the edges kept, or with *edge*, what that one edge kept."""
         directory = self.directory(name)
         if directory is None:
             return None
@@ -210,6 +211,7 @@ class Runs:
         try:
             files = sorted(
                 p for p in (directory / "content").iterdir() if _BLOCK_FILE.match(p.name)
+                and (edge is None or p.name == f"{edge}.jsonl")
             )
         except OSError:
             files = []
@@ -306,10 +308,12 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
     async def run_content(request: Request) -> Response:
         """{"key": the run's commitment key or null, "items": [{"commitment",
         "data"}], "task": {"statement", "salt"} or null}: what the edges and the
-        wrapper kept, unchecked. The page checks each item against the signed
-        blocks, and the task against the contract's commitment; the key is sent
-        only when there is content."""
-        found = await asyncio.to_thread(runs.content, request.path_params["name"])
+        wrapper kept, unchecked; ``?edge=wrapper`` limits the items to one
+        edge's. The page checks each item against the signed blocks, and the
+        task against the contract's commitment; the key is sent only when there
+        is content."""
+        edge = request.query_params.get("edge") or None
+        found = await asyncio.to_thread(runs.content, request.path_params["name"], edge)
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_inputs(request: Request) -> Response:

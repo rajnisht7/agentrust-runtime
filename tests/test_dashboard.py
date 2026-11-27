@@ -225,6 +225,14 @@ def test_kept_content_is_served_with_the_key_and_nothing_else(dashboard, tmp_pat
     assert got == {"key": "c2VjcmV0", "items": [ITEM], "task": None}
     assert b"edge_key" not in httpx.get(url + f"/api/runs/{NAME}/content").content
     assert httpx.get(url + "/api/runs/20991231T000000Z-00000000/content").status_code == 404
+    # One edge's items only, for naming a run without downloading the rest.
+    other = {"commitment": "hmac-sha256:" + "b" * 64, "data": "d3JhcHBlcg"}
+    (directory / "content" / "wrapper.jsonl").write_text(json.dumps(other) + "\n")
+    assert httpx.get(url + f"/api/runs/{NAME}/content", params={"edge": "wrapper"}).json()[
+        "items"] == [other]
+    for edge in ("../commitment", "nothing", ""):
+        got = httpx.get(url + f"/api/runs/{NAME}/content", params={"edge": edge}).json()
+        assert got["items"] == ([ITEM, other] if edge == "" else [])
     assert httpx.get(url + f"/api/runs/{NAME}/content",
                      headers={"host": "evil.example"}).status_code == 400
 
