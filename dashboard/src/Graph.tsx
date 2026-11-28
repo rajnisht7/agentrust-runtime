@@ -16,7 +16,7 @@ import {
   useViewport,
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { describe, type Analysis } from "./model";
+import { describe, type Analysis, type Node } from "./model";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -195,7 +195,7 @@ function Ready({ onReady }: { onReady?: () => void }) {
 /** Blocks in one lane per edge, left to right in happens-before order. Signed
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
-export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening }: {
+export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf }: {
   analysis: Analysis;
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
@@ -212,6 +212,8 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   /** Open on the first steps at a readable zoom even when all would fit (a
    * group's many lanes make "all" too small to read). */
   opening?: boolean;
+  /** A block's text in its box, when the view says it better than its kind. */
+  textOf?: (node: Node) => string;
 }) {
   // Sizes the viewer set by resizing a box, kept across live updates.
   const [sizes, setSizes] = useState<ReadonlyMap<string, { width: number; height: number }>>(new Map());
@@ -270,7 +272,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       const data: BlockData = {
         kind: n.block.kind,
         colour: KIND_COLOUR[n.block.kind] ?? "#525252",
-        text: describe(n.block),
+        text: textOf ? textOf(n) : describe(n.block),
         signals: signalled
           ? { text: n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", "), hard }
           : null,
@@ -336,7 +338,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf]);
 
   return (
     <ReactFlowProvider>

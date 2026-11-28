@@ -63,31 +63,45 @@ export type GroupCheck = { state: "checking" }
   | { state: "done"; result: RunGroupResult; count: number; runs: RunData[] }
   | { state: "unreadable" };
 
+/** How often a group with a live member is read again. */
+const LIVE_REFRESH_MS = 3000;
+
 /** The group of *name*, verified here as a group (trace-spec run-groups): null
- * when the run is on its own. Rechecked when a member starts or ends. */
+ * when the run is on its own. Rechecked when a member starts or ends, and every
+ * few seconds while one is live; the last result stays shown until the next one
+ * is ready, so a live group does not flicker. */
 export function useGroup(runs: readonly Placed[] | null, name: string | null): GroupCheck | null {
   const members = runs && name ? groupOf(runs, name) : [];
   const alone = members.length < 2 && !members[0]?.parent;
-  const key = alone ? "" : members.map((m) => `${m.name}:${m.finished}`).join(",");
-  const [check, setCheck] = useState<{ key: string; value: GroupCheck } | null>(null);
+  const who = alone ? "" : members.map((m) => m.name).join(",");
+  const live = members.some((m) => !m.finished);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!who || !live) return;
+    const timer = setInterval(() => setTick((n) => n + 1), LIVE_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [who, live]);
+  const key = who && `${members.map((m) => `${m.name}:${m.finished}`).join(",")}#${live ? tick : ""}`;
+  const [check, setCheck] = useState<{ who: string; value: GroupCheck } | null>(null);
   useEffect(() => {
     if (!key) return;
     let current = true;
-    setCheck({ key, value: { state: "checking" } });
     void Promise.all(members.map((m) => fetch(`api/runs/${encodeURIComponent(m.name)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))))
       .then(async (runs) => ({ runs, result: await verifyRunGroup(
         runs.map((d) => ({ contract: d.contract, blocks: d.blocks }))) }))
       .then(({ runs, result }) => current && setCheck(
-        { key, value: { state: "done", result, count: members.length, runs } }))
-      .catch(() => current && setCheck({ key, value: { state: "unreadable" } }));
+        { who, value: { state: "done", result, count: members.length, runs } }))
+      .catch(() => current && setCheck({ who, value: { state: "unreadable" } }));
     return () => {
       current = false;
     };
-    // members is derived from key.
+    // members and who are derived from key.
   }, [key]);
-  if (!key) return null;
-  return check?.key === key ? check.value : { state: "checking" };
+  if (!who || !name) return null;
+  // A group that just gained a run (a child started) keeps showing its last
+  // result until the new one is ready.
+  return check && check.who.split(",").includes(name) ? check.value : { state: "checking" };
 }
 
 export const GROUP_WORD: Record<string, string> = {

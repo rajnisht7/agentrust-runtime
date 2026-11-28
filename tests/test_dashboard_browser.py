@@ -1128,7 +1128,18 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         assert any("workload:parent" in lane and "ca2a" in lane for lane in lanes)
         assert any("worker" in lane and "wrapper" in lane for lane in lanes)
         steps = group.get_by_test_id("group-steps")
-        steps.get_by_text("run started, delegated by another run").click()
+        # Hand-overs name the agents; with Details, what each was asked.
+        sync_api.expect(steps).to_contain_text("handed a task to worker")
+        sync_api.expect(steps).to_contain_text("worker ended: completed")
+        group.get_by_test_id("details").click()
+        sync_api.expect(group.get_by_test_id("details-note")).to_be_visible()
+        sync_api.expect(steps).to_contain_text(
+            "started, delegated by workload:parent; asked: count the stars", timeout=10000)
+        cursor = page.get_by_test_id("show-run").evaluate("e => getComputedStyle(e).cursor")
+        assert cursor == "pointer"
+        steps.get_by_text("started, delegated by workload:parent").hover()
+        sync_api.expect(page.get_by_test_id("info-box")).to_contain_text("worker: run_start")
+        steps.get_by_text("started, delegated by workload:parent").click()
         # The block as signed: the link drawn to the parent's delegation is not in it.
         detail = group.get_by_test_id("detail").inner_text()
         assert re.search(r"parents\s+none", detail), detail

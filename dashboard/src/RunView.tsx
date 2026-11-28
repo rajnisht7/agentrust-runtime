@@ -332,14 +332,18 @@ function LineRow({ line }: { line: Line }) {
 }
 
 /** A short summary by the pointer; choosing the block shows everything in the side panel. */
-function InfoBox({ at, node, context }: { at: { x: number; y: number }; node: Node; context: Context }) {
+export function InfoBox({ at, node, context, agent }: {
+  at: { x: number; y: number }; node: Node; context: Context;
+  /** In a group, the agent whose run the block is from. */
+  agent?: string;
+}) {
   const width = 320;
   const left = Math.min(at.x + 16, window.innerWidth - width - 8);
   const top = Math.min(at.y + 16, window.innerHeight - 90);
   return (
     <div role="tooltip" data-testid="info-box" style={{ left, top, width }}
       className="pointer-events-none fixed z-50 rounded border border-neutral-300 bg-white px-3 py-2 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
-      <div className="font-semibold">{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
+      <div className="font-semibold">{agent ? `${agent}: ` : ""}{node.block.kind} · {node.block.edge} #{node.block.seq}</div>
       <div className="line-clamp-2 [overflow-wrap:anywhere]">{summary(node.block, context) ?? describe(node.block)}</div>
       <div className="mt-0.5 text-neutral-500">Click for everything it did</div>
     </div>
@@ -527,7 +531,7 @@ function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
   );
 }
 
-function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
+export function DetailsNote({ kept, available }: { kept: Kept; available: boolean }) {
   const text = !available
     ? "Details: opened from a file, so only the signed record is shown; content is kept in the run directory, for its owner."
     : !kept.any

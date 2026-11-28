@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } from "./content";
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  describe, LANE_ORDER, layout, verify, view,
+  askedBy, describe, LANE_ORDER, layout, verify, view,
   type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
 } from "./model";
-import { Detail } from "./RunView";
+import { runNames } from "./naming";
+import { Detail, DetailsNote, InfoBox } from "./RunView";
 
 /** One run of a group, drawn as one agent's band of lanes. */
 export interface Band {
@@ -114,6 +116,8 @@ export async function groupAnalysis(runs: RunData[], hide: ReadonlySet<string> =
   };
 }
 
+const agentOfLane = (edge: string) => edge.split(AGENT_SEP)[0] as string;
+
 const STATUS_WORD: Record<Status["state"], string> = {
   failed: "verification failed", truncated: "truncated", live: "live",
   hard: "hard rule fired", info: "verified, signals", none: "verified",
@@ -129,6 +133,34 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
   const [heartbeats, setHeartbeats] = useState(false);
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [details, setDetails] = useState(false);
+  const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
+  const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
+  // Each run's task text, checked against its signed contract (shown with Details).
+  const [tasks, setTasks] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!details) return;
+    let current = true;
+    void Promise.all(runs.map(async (r) => [r.name, (await runNames(r)).task] as const))
+      .then((all) => current && setTasks(new Map(all.flatMap(([n, t]) => (t ? [[n, t] as const] : [])))));
+    return () => {
+      current = false;
+    };
+  }, [details, runs]);
+  // Details: each run's kept content, every value checked against its signed
+  // commitment (each run has its own commitment key, so they merge safely).
+  useEffect(() => {
+    if (!details) return;
+    let current = true;
+    void Promise.all(runs.map((r) => fetch(`api/runs/${encodeURIComponent(r.name)}/content`)
+      .then((x) => (x.ok ? x.json() : null))
+      .then((served) => (served ? checkKept(served) : NOTHING_KEPT))
+      .catch(() => NOTHING_KEPT)))
+      .then((all) => current && setKept(all.reduce(mergeKept, NOTHING_KEPT)));
+    return () => {
+      current = false;
+    };
+  }, [details, runs]);
   useEffect(() => {
     let current = true;
     void groupAnalysis(runs, heartbeats ? new Set() : new Set(["heartbeat"]))
@@ -137,15 +169,44 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
       current = false;
     };
   }, [runs, heartbeats]);
+  const context = useMemo((): Context | null => {
+    if (!drawn) return null;
+    const digests = [...drawn.signed.keys()];
+    const blocks = [...drawn.signed.values()];
+    return {
+      kept: details ? kept : NOTHING_KEPT, available: true, byDigest: drawn.signed,
+      askedBy: askedBy(digests, blocks), modelEdge: blocks.some((b) => b.edge === "model-gateway"),
+      task: null,
+    };
+  }, [drawn, kept, details]);
   const bandOf = useMemo(() => {
     const out = new Map<string, Band>();
     for (const b of drawn?.bands ?? []) out.set(b.label, b);
     return out;
   }, [drawn]);
+  /** A step in words, naming the agents a hand-over is between. Stable across
+   * renders (hovering must not rebuild the graph's boxes). */
+  const stepText = useCallback((n: Node): string => {
+    if (!drawn) return describe(n.block);
+    const byRun = new Map(drawn.bands.filter((b) => b.runId).map((b) => [b.runId as string, b]));
+    const taskOf = (band: Band | undefined) => (details && band ? tasks.get(band.run.name) : undefined);
+    const block = drawn.signed.get(n.digest) ?? n.block;
+    const child = byRun.get(String(block.body?.child_run));
+    if (block.kind === "delegation" && child) {
+      const task = taskOf(child);
+      return `handed a task to ${child.label}${task ? `: ${task}` : ""}`;
+    }
+    if (block.kind === "delegation_result" && child) return `${child.label} ended: ${String(block.body?.outcome)}`;
+    if (block.kind === "run_start" && block.body?.parent) {
+      const parent = byRun.get(String((block.body.parent as { run?: unknown }).run));
+      const task = taskOf(bandOf.get(agentOfLane(n.block.edge)));
+      return `started, delegated by ${parent?.label ?? "a run not in this group"}${task ? `; asked: ${task}` : ""}`;
+    }
+    return (details && context && summary(block, context)) || describe(block);
+  }, [drawn, details, tasks, context, bandOf]);
   if (!drawn) return <p className="p-6 text-sm text-neutral-500" data-testid="group-view">Verifying the group…</p>;
   const { analysis, bands } = drawn;
   const node = analysis.nodes.find((n) => n.digest === selected) ?? null;
-  const agentOfLane = (edge: string) => edge.split(AGENT_SEP)[0] as string;
   const verdict = check.state === "done"
     ? `${check.result.classification === "verified" ? "group verified" : check.result.classification === "truncated"
         ? "group incomplete" : "group fails"}: ${[...check.result.codes, ...check.result.gaps]
@@ -157,7 +218,13 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
         <div className="flex items-center gap-3">
           <h2 className="text-sm font-semibold">{bands.length} agents' runs, as one flow</h2>
           <span className="text-xs" data-testid="group-verdict">{verdict}</span>
-          <label className="ml-auto flex items-center gap-1 text-xs">
+          <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
+            title="Hover over a block to see what it did, from the signed record and the content kept with it"
+            className={`ml-auto rounded border px-2 py-1 text-xs ${details
+              ? "border-violet-600 bg-violet-600 text-white" : "border-neutral-300 dark:border-neutral-700"}`}>
+            Details {details ? "on" : "off"}
+          </button>
+          <label className="flex items-center gap-1 text-xs">
             <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} /> heartbeats
           </label>
         </div>
@@ -173,9 +240,11 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
           ))}
         </ol>
       </header>
+      {details && <DetailsNote kept={kept} available />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={false} onSelect={setSelected}
-               fitKey={heartbeats ? "all" : "no-heartbeats"} opening />
+               fitKey={heartbeats ? "all" : "no-heartbeats"} opening textOf={stepText}
+               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
         <ol className="flex-[3] overflow-y-auto border-r border-neutral-200 text-xs dark:border-neutral-800"
@@ -186,22 +255,31 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
             return (
               <li key={n.digest}>
                 <button onClick={() => setSelected(n.digest)}
+                        onMouseEnter={(e) => details && setHovered({ digest: n.digest, x: e.clientX, y: e.clientY })}
+                        onMouseLeave={() => setHovered(null)}
                         className={`flex w-full gap-2 px-2 py-0.5 text-left ${selected === n.digest ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
                   <span className="w-36 shrink-0 truncate" style={{ color: agentColour(i) }}>{agent}</span>
                   <span className="w-28 shrink-0 text-neutral-500">{n.block.edge.split(AGENT_SEP)[1]}</span>
-                  <span className="truncate">{describe(n.block)}</span>
+                  <span className="truncate" title={stepText(n)}>{stepText(n)}</span>
                 </button>
               </li>
             );
           })}
         </ol>
         <section className="flex-[2] overflow-y-auto p-3 text-xs">
-          {node ? <Detail node={{ ...node, block: drawn.signed.get(node.digest) ?? node.block }} context={null} />
+          {node ? <Detail node={{ ...node, block: drawn.signed.get(node.digest) ?? node.block }}
+                          context={details ? context : null} />
                 : <p className="text-neutral-500">Choose a step to see its block. Each run is verified on its own, and the
                     group as a whole; the lines between agents are signed links (a delegation names its child run, a
                     result names the child's end).</p>}
         </section>
       </div>
+      {hovered && context && drawn.signed.get(hovered.digest) && (
+        <InfoBox at={hovered} context={context}
+                 agent={(analysis.nodes.find((n) => n.digest === hovered.digest)?.block.edge ?? "").split(AGENT_SEP)[0]}
+                 node={{ ...(analysis.nodes.find((n) => n.digest === hovered.digest) as Node),
+                         block: drawn.signed.get(hovered.digest) as Block }} />
+      )}
     </div>
   );
 }
