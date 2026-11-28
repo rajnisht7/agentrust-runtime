@@ -111,7 +111,8 @@ export function LinkedRuns({ runs, name, check, titleOf, onOpen }: {
   const parent = me?.parent ? runs.find((r) => r.run_id === me.parent?.run) : undefined;
   const children = me?.run_id ? runs.filter((r) => r.parent?.run === me.run_id) : [];
   const link = (r: Placed) => (
-    <button key={r.name} onClick={() => onOpen(r.name)} className="underline decoration-dotted"
+    <button key={r.name} onClick={() => onOpen(r.name)} title={titleOf(r.name)}
+            className="inline-block max-w-[16rem] truncate align-bottom underline decoration-dotted"
             data-testid="linked-run">{titleOf(r.name)}</button>
   );
   let verdict: string;
