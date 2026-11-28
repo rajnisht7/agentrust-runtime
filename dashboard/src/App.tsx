@@ -3,7 +3,7 @@ import { readFile, verify, type RunData, type Status, type Verified } from "./mo
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
-import { inTreeOrder, LinkedRuns, useGroup } from "./linked";
+import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { GroupView } from "./group";
 import VerifyWorker from "./verify.worker?worker&inline";
 
@@ -32,6 +32,7 @@ export function App() {
   const [problem, setProblem] = useState<string | null>(null);
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
+  const [expanded, setExpanded] = useExpanded();
   const live = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
 
@@ -107,23 +108,40 @@ export function App() {
             <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json or an incident export.</p>
           )}
           {SERVED && runs?.length === 0 && <p className="p-3 text-xs text-neutral-500">No runs yet.</p>}
-          {runs && inTreeOrder(runs).map(({ run: r, depth }) => (
-            <button
-              key={r.name}
-              onClick={() => {
-                setOpened(null);
-                setSelected(r.name);
-              }}
-              style={depth ? { paddingLeft: `${0.75 + depth}rem` } : undefined}
-              data-depth={depth}
-              className={`block w-full border-b border-neutral-100 px-3 py-2 text-left text-xs dark:border-neutral-900 ${
-                !opened && selected === r.name ? "bg-neutral-100 dark:bg-neutral-900" : ""
-              }`}
-            >
-              {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
-              <RunSummary summary={r} checked={checked.get(r.name)} />
-            </button>
-          ))}
+          {runs && visibleRows(inTreeOrder(runs), expanded, opened ? null : selected).map(({ run: r, depth, children }) => {
+            const open = expanded.has(r.name);
+            return (
+              <div key={r.name} data-testid="run-row" data-depth={depth}
+                   className={`flex border-b border-neutral-100 text-xs dark:border-neutral-900 ${
+                     !opened && selected === r.name ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}
+                   style={depth ? { paddingLeft: `${depth}rem` } : undefined}>
+                {children > 0 ? (
+                  <button aria-expanded={open} data-testid="expand"
+                          aria-label={`${open ? "Collapse" : "Expand"} ${children} sub-run${children === 1 ? "" : "s"}`}
+                          title={`${open ? "Hide" : "Show"} the ${children} run${children === 1 ? "" : "s"} it delegated`}
+                          onClick={() => setExpanded(r.name, !open)}
+                          className="w-6 shrink-0 self-stretch text-sm font-semibold text-neutral-700 hover:bg-neutral-200 dark:text-neutral-300 dark:hover:bg-neutral-800">
+                    <span className={`inline-block transition-transform ${open ? "rotate-90" : ""}`}>&gt;</span>
+                  </button>
+                ) : <span className="w-6 shrink-0" />}
+                <button
+                  onClick={() => {
+                    setOpened(null);
+                    setSelected(r.name);
+                  }}
+                  className="min-w-0 flex-1 py-2 pr-3 text-left"
+                >
+                  {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
+                  <RunSummary summary={r} checked={checked.get(r.name)} />
+                  {children > 0 && (
+                    <div className="text-[10px] text-orange-700 dark:text-orange-400">
+                      {children} sub-run{children === 1 ? "" : "s"}{open ? "" : " (collapsed)"}
+                    </div>
+                  )}
+                </button>
+              </div>
+            );
+          })}
         </nav>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col">
@@ -169,6 +187,33 @@ export function App() {
       </main>
     </div>
   );
+}
+
+const EXPANDED_KEY = "agentrust.expanded";
+
+/** Which runs have their sub-runs shown: collapsed unless opened, remembered in
+ * this browser (a convenience: the page works the same without storage). */
+function useExpanded(): [ReadonlySet<string>, (name: string, open: boolean) => void] {
+  const [expanded, setState] = useState<ReadonlySet<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]") as unknown;
+      return new Set(Array.isArray(saved) ? saved.filter((n): n is string => typeof n === "string") : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const set = useCallback((name: string, open: boolean) => setState((old) => {
+    const next = new Set(old);
+    if (open) next.add(name);
+    else next.delete(name);
+    try {
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next]));
+    } catch {
+      // storage off: remembered for this page only
+    }
+    return next;
+  }), []);
+  return [expanded, set];
 }
 
 interface Shown {

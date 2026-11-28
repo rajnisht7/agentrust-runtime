@@ -174,7 +174,9 @@ the verifier):
 cd dashboard && npm ci && npm run build && npm test
 ```
 
-A run another run delegated is listed under it, indented. Its view says which
+A run another run delegated is listed under it, indented, in the order the sub-runs
+started; a run's sub-runs are collapsed behind a ">" toggle until it is opened
+(remembered in the browser), and the run on screen always has its parents opened. Its view says which
 run delegated it, or which runs it delegated to, each a link, and verifies the
 whole group in the browser (trace-spec `docs/rfcs/run-groups.md`): verified when
 every link agrees from both sides and no child was allowed more than its parent;

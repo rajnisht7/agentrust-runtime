@@ -11,9 +11,18 @@ export interface Placed {
   parent: { run: string; credential: string } | null;
 }
 
-/** The runs in list order with each child right under the run that delegated it,
- * and its depth. A run whose parent is not listed stays where it is. */
-export function inTreeOrder<T extends Placed>(runs: readonly T[]): { run: T; depth: number }[] {
+/** A run's place in the list: how deep it is, the listed run that delegated it,
+ * and how many runs it delegated that are listed. */
+export interface Row<T> {
+  run: T;
+  depth: number;
+  parent: string | null;
+  children: number;
+}
+
+/** The runs in list order with each child right under the run that delegated it.
+ * A run whose parent is not listed stays where it is. */
+export function inTreeOrder<T extends Placed>(runs: readonly T[]): Row<T>[] {
   const ids = new Set(runs.map((r) => r.run_id).filter((id): id is string => id !== null));
   const children = new Map<string, T[]>();
   for (const r of runs) {
@@ -21,19 +30,42 @@ export function inTreeOrder<T extends Placed>(runs: readonly T[]): { run: T; dep
       children.set(r.parent.run, [...(children.get(r.parent.run) ?? []), r]);
     }
   }
-  const out: { run: T; depth: number }[] = [];
+  const out: Row<T>[] = [];
   const seen = new Set<string>();
-  const visit = (run: T, depth: number) => {
+  const visit = (run: T, depth: number, parent: string | null) => {
     if (seen.has(run.name)) return;
     seen.add(run.name);
-    out.push({ run, depth });
-    for (const child of run.run_id ? children.get(run.run_id) ?? [] : []) visit(child, depth + 1);
+    // Sub-runs in the order they started (names begin with the start time), as
+    // the group view numbers them.
+    const mine = (run.run_id ? children.get(run.run_id) ?? [] : []).slice()
+      .sort((a, b) => a.name.localeCompare(b.name));
+    out.push({ run, depth, parent, children: mine.length });
+    for (const child of mine) visit(child, depth + 1, run.name);
   };
   for (const r of runs) {
-    if (!(r.parent && ids.has(r.parent.run))) visit(r, 0);
+    if (!(r.parent && ids.has(r.parent.run))) visit(r, 0, null);
   }
-  for (const r of runs) visit(r, 0); // a parent link in a loop: never hidden
+  for (const r of runs) visit(r, 0, null); // a parent link in a loop: never hidden
   return out;
+}
+
+/** The rows to show: a run's sub-runs only when it is expanded (and so on up),
+ * and the selected run's parents always, so it is never hidden. */
+export function visibleRows<T extends Placed>(rows: Row<T>[], expanded: ReadonlySet<string>,
+                                              selected: string | null): Row<T>[] {
+  const parentOf = new Map(rows.map((r) => [r.run.name, r.parent]));
+  const opened = new Set(expanded);
+  for (let at = selected ? parentOf.get(selected) ?? null : null, steps = 0; at && steps < rows.length; steps++) {
+    opened.add(at);
+    at = parentOf.get(at) ?? null;
+  }
+  return rows.filter((row) => {
+    for (let at = row.parent, steps = 0; at && steps < rows.length; steps++) {
+      if (!opened.has(at)) return false;
+      at = parentOf.get(at) ?? null;
+    }
+    return true;
+  });
 }
 
 /** The runs linked to *name*: from the top of its tree down, as listed. */

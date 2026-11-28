@@ -1111,13 +1111,23 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
     try:
         page.goto(url + "/")
         nav = page.get_by_role("navigation", name="Runs")
-        rows = nav.get_by_role("button")
-        sync_api.expect(rows).to_have_count(2, timeout=10000)
+        rows = nav.get_by_test_id("run-row")
+        # Sub-runs start collapsed under their run, behind its ">" toggle.
+        sync_api.expect(rows).to_have_count(1, timeout=10000)
+        assert "1 sub-run (collapsed)" in rows.nth(0).inner_text()
+        toggle = rows.nth(0).get_by_test_id("expand")
+        assert toggle.get_attribute("aria-expanded") == "false"
+        toggle.click()
         # The parent first, the child under it, indented.
+        sync_api.expect(rows).to_have_count(2)
+        assert toggle.get_attribute("aria-expanded") == "true"
         assert rows.nth(0).get_attribute("data-depth") == "0"
         assert rows.nth(1).get_attribute("data-depth") == "1"
         assert child.name in rows.nth(1).inner_text()
-        rows.nth(1).click()
+        toggle.click()
+        sync_api.expect(rows).to_have_count(1)
+        toggle.click()
+        rows.nth(1).get_by_role("button").click()
         # A run in a group opens on the whole group: each agent its own band.
         group = page.get_by_test_id("group-view")
         sync_api.expect(group.get_by_test_id("group-verdict")).to_contain_text(
