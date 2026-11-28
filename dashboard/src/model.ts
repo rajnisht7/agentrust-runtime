@@ -207,7 +207,7 @@ export function coverageOf(contract: unknown, blocks: Block[]): Coverage {
   };
 }
 
-function laneCompare(a: string, b: string): number {
+export function laneCompare(a: string, b: string): number {
   const i = LANE_ORDER.indexOf(a);
   const j = LANE_ORDER.indexOf(b);
   return (i < 0 ? LANE_ORDER.length : i) - (j < 0 ? LANE_ORDER.length : j) || a.localeCompare(b);
@@ -223,6 +223,7 @@ export function layout(
   blocks: Block[],
   hide: ReadonlySet<string> = new Set(),
   keep: ReadonlySet<string> = new Set(),
+  compare: (a: string, b: string) => number = laneCompare,
 ): { lanes: string[]; nodes: Omit<Node, "signals" | "reasons">[]; links: Link[] } {
   const byDigest = new Map<string, Block>();
   digests.forEach((d, i) => {
@@ -320,7 +321,7 @@ export function layout(
     const children = (dependents.get(d) ?? []).map((c) => rank.get(c) ?? 1);
     rank.set(d, Math.max(0, Math.min(...children) - 1));
   }
-  const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(laneCompare);
+  const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(compare);
   // The list order: a topological order of the drawn links, so no step comes
   // before a block it is linked to; among the steps free to come next, the
   // earliest on its edge's clock goes first (then lane, seq, input order). The

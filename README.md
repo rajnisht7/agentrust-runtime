@@ -182,6 +182,15 @@ incomplete, naming what is missing, when a linked run is not in the runs
 directory or has not ended; failed otherwise. Placement in the list comes from
 each run_start as written; only the group check is a verdict.
 
+Opening a run that belongs to a group shows the whole group first ("Whole
+group"; "This run" shows it alone): one graph with a band of lanes per agent,
+each labelled with the agent's name (the part of the signed contract's name
+before ": ", else its requester's id; numbered when one agent ran more than
+once) and drawn in its own colour, the signed links between runs drawn
+("handed over": a delegation to the child's start; "handed back": the child's
+end to the result naming it), and one step list saying which agent did each
+step. A block's details show it exactly as signed, without the drawn links.
+
 ## From Python
 
 `run_agent(...)` does what `agentrust run` does, for a command. `recorded_run`

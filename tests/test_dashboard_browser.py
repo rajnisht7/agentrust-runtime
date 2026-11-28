@@ -1118,6 +1118,21 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         assert rows.nth(1).get_attribute("data-depth") == "1"
         assert child.name in rows.nth(1).inner_text()
         rows.nth(1).click()
+        # A run in a group opens on the whole group: each agent its own band.
+        group = page.get_by_test_id("group-view")
+        sync_api.expect(group.get_by_test_id("group-verdict")).to_contain_text(
+            "group verified", timeout=10000)
+        agents = group.get_by_test_id("agents").inner_text()
+        assert "workload:parent" in agents and "worker" in agents
+        lanes = group.get_by_test_id("lane-label").all_inner_texts()
+        assert any("workload:parent" in lane and "ca2a" in lane for lane in lanes)
+        assert any("worker" in lane and "wrapper" in lane for lane in lanes)
+        steps = group.get_by_test_id("group-steps")
+        steps.get_by_text("run started, delegated by another run").click()
+        # The block as signed: the link drawn to the parent's delegation is not in it.
+        detail = group.get_by_test_id("detail").inner_text()
+        assert re.search(r"parents\s+none", detail), detail
+        page.get_by_test_id("show-run").click()
         _status(page, child.name)
         linked = page.get_by_test_id("run-view").get_by_test_id("linked-runs")
         sync_api.expect(linked.get_by_test_id("group-status")).to_have_text(

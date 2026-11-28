@@ -1002,7 +1002,7 @@ function CoverageBar({ coverage }: { coverage: Coverage }) {
   );
 }
 
-function Detail({ node, context }: { node: Node; context: Context | null }) {
+export function Detail({ node, context }: { node: Node; context: Context | null }) {
   const b = node.block;
   if (node.missing) {
     return (

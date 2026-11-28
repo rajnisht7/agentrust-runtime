@@ -28,7 +28,7 @@ group("placing runs", () => {
 
   it("finds the whole group from any member, and nothing outside it", () => {
     for (const name of ["p", "c1", "g"]) {
-      expect(groupOf(list, name).map((r) => r.name)).toEqual(["p", "c2", "c1", "g"]);
+      expect(groupOf(list, name).map((r) => r.name)).toEqual(["p", "c1", "c2", "g"]); // children by start
     }
     expect(groupOf(list, "other").map((r) => r.name)).toEqual(["other"]);
   });

@@ -1,0 +1,207 @@
+import { useEffect, useMemo, useState } from "react";
+import { AGENT_SEP, agentColour, Graph } from "./Graph";
+import { GROUP_WORD, type GroupCheck } from "./linked";
+import {
+  describe, LANE_ORDER, layout, verify, view,
+  type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
+} from "./model";
+import { Detail } from "./RunView";
+
+/** One run of a group, drawn as one agent's band of lanes. */
+export interface Band {
+  /** Unique in the group: the agent's name, numbered when it ran more than once. */
+  label: string;
+  run: RunData;
+  runId: string | null;
+  status: Status;
+}
+
+/** The agent's name, from the signed contract: the part of the run's name
+ * before ": " (as `agentrust host` names child runs, and as names are usually
+ * written), else the requester's id. */
+export function agentOf(contract: unknown): string {
+  const c = (contract ?? {}) as { name?: unknown; requester?: { id?: unknown } };
+  if (typeof c.name === "string" && c.name.includes(": ")) return c.name.split(": ")[0] as string;
+  return typeof c.requester?.id === "string" ? c.requester.id : "agent";
+}
+
+/** Labels for each run's agent, numbered when one agent ran more than once. */
+export function bandLabels(contracts: unknown[]): string[] {
+  const names = contracts.map(agentOf);
+  const seen = new Map<string, number>();
+  return names.map((n) => {
+    if (names.filter((m) => m === n).length < 2) return n;
+    const k = (seen.get(n) ?? 0) + 1;
+    seen.set(n, k);
+    return `${n} #${k}`;
+  });
+}
+
+/** The group as one graph: each run's lanes under its agent's label, ordered by
+ * band then edge, and the signed links between runs drawn: a delegation to the
+ * child it names (the child's run_start), and the child's run_end to the result
+ * that names it. Each run is verified on its own first. */
+export async function groupAnalysis(runs: RunData[], hide: ReadonlySet<string> = new Set()):
+    Promise<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> }> {
+  const verified: Verified[] = await Promise.all(runs.map(verify));
+  const views = verified.map((v) => view(v, hide));
+  const labels = bandLabels(runs.map((r) => r.contract));
+  const runIds = verified.map((v) => {
+    const i = v.blocks.findIndex((b) => b.kind === "run_start");
+    return i < 0 ? null : (v.digests[i] as string);
+  });
+  const endOf = (r: number) => {
+    const v = verified[r] as Verified;
+    const i = v.blocks.findIndex((b) => b.kind === "run_end");
+    return i < 0 ? null : (v.digests[i] as string);
+  };
+  const digests: string[] = [];
+  const blocks: Block[] = [];
+  // Each block as signed: the drawn copy carries the links between runs too.
+  const signed = new Map<string, Block>();
+  const handover = new Set<string>(); // "from>to" of links between runs
+  verified.forEach((v, r) => v.blocks.forEach((b, i) => {
+    const parents = [...(b.parents ?? [])];
+    const digest = v.digests[i] as string;
+    if (b.kind === "run_start" && b.body?.parent) {
+      // The delegation in another run that names this run as its child.
+      for (const [p, pv] of verified.entries()) {
+        if (p === r) continue;
+        const j = pv.blocks.findIndex((x) => x.kind === "delegation" && x.body?.child_run === runIds[r]);
+        if (j >= 0) {
+          parents.push(pv.digests[j] as string);
+          handover.add(`${pv.digests[j]}>${digest}`);
+        }
+      }
+    }
+    if (b.kind === "delegation_result") {
+      const child = runIds.indexOf(String(b.body?.child_run));
+      const end = child >= 0 ? endOf(child) : null;
+      if (end && end === b.body?.child_end) {
+        parents.push(end);
+        handover.add(`${end}>${digest}`);
+      }
+    }
+    digests.push(digest);
+    signed.set(digest, b);
+    blocks.push({ ...b, edge: `${labels[r]}${AGENT_SEP}${b.edge}`, parents });
+  }));
+  const band = new Map(labels.map((l, r) => [l, r]));
+  const place = (lane: string): [number, number] => {
+    const [agent, edge] = lane.split(AGENT_SEP) as [string, string];
+    const i = LANE_ORDER.indexOf(edge);
+    return [band.get(agent) ?? 0, i < 0 ? LANE_ORDER.length : i];
+  };
+  const keep = new Set(verified.flatMap((v) => v.incidents.flatMap((i) => (i.block ? [i.block] : []))));
+  const laid = layout(digests, blocks, hide, keep, (a, b) => {
+    const [x, y] = [place(a), place(b)];
+    return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
+  });
+  const fromViews = new Map(views.flatMap((v) => v.nodes.map((n) => [n.digest, n] as const)));
+  const nodes: Node[] = laid.nodes.map((n) => ({
+    ...n, signals: fromViews.get(n.digest)?.signals ?? [], reasons: fromViews.get(n.digest)?.reasons ?? [],
+  }));
+  const kind = new Map(digests.map((d, i) => [d, (blocks[i] as Block).kind]));
+  const links: Link[] = laid.links.map((l) => (handover.has(`${l.from}>${l.to}`)
+    ? { ...l, label: kind.get(l.from) === "run_end" ? "handed back" : "handed over" } : l));
+  for (const v of views) links.push(...v.links.filter((l) => l.type === "gap" || l.type === "derived"));
+  const first = verified[0] as Verified;
+  return {
+    analysis: { ...first, open: verified.some((v) => v.open), lanes: laid.lanes, nodes, links },
+    bands: runs.map((run, r) => ({ label: labels[r] as string, run, runId: runIds[r] ?? null,
+                                    status: (verified[r] as Verified).status })),
+    signed,
+  };
+}
+
+const STATUS_WORD: Record<Status["state"], string> = {
+  failed: "verification failed", truncated: "truncated", live: "live",
+  hard: "hard rule fired", info: "verified, signals", none: "verified",
+};
+
+/** Every agent of a group in one view: who did what, and who handed what to whom. */
+export function GroupView({ runs, check, onOpenRun, titleOf }: {
+  runs: RunData[];
+  check: GroupCheck;
+  onOpenRun: (name: string) => void;
+  titleOf: (name: string) => string;
+}) {
+  const [heartbeats, setHeartbeats] = useState(false);
+  const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  useEffect(() => {
+    let current = true;
+    void groupAnalysis(runs, heartbeats ? new Set() : new Set(["heartbeat"]))
+      .then((g) => current && setDrawn(g));
+    return () => {
+      current = false;
+    };
+  }, [runs, heartbeats]);
+  const bandOf = useMemo(() => {
+    const out = new Map<string, Band>();
+    for (const b of drawn?.bands ?? []) out.set(b.label, b);
+    return out;
+  }, [drawn]);
+  if (!drawn) return <p className="p-6 text-sm text-neutral-500" data-testid="group-view">Verifying the group…</p>;
+  const { analysis, bands } = drawn;
+  const node = analysis.nodes.find((n) => n.digest === selected) ?? null;
+  const agentOfLane = (edge: string) => edge.split(AGENT_SEP)[0] as string;
+  const verdict = check.state === "done"
+    ? `${check.result.classification === "verified" ? "group verified" : check.result.classification === "truncated"
+        ? "group incomplete" : "group fails"}: ${[...check.result.codes, ...check.result.gaps]
+          .map((c) => GROUP_WORD[c] ?? c).join("; ") || `${bands.length} linked runs agree`}`
+    : check.state === "checking" ? "checking the group…" : "the group could not be read";
+  return (
+    <div className="flex h-full flex-col" data-testid="group-view">
+      <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
+        <div className="flex items-center gap-3">
+          <h2 className="text-sm font-semibold">{bands.length} agents' runs, as one flow</h2>
+          <span className="text-xs" data-testid="group-verdict">{verdict}</span>
+          <label className="ml-auto flex items-center gap-1 text-xs">
+            <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} /> heartbeats
+          </label>
+        </div>
+        <ol className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs" data-testid="agents">
+          {bands.map((b, i) => (
+            <li key={b.label} className="flex items-center gap-1">
+              <span className="inline-block h-2 w-2 rounded-full" style={{ background: agentColour(i) }} />
+              <span className="font-semibold" style={{ color: agentColour(i) }}>{b.label}</span>
+              <span className="text-neutral-500">{STATUS_WORD[b.status.state]}</span>
+              <button className="underline decoration-dotted" onClick={() => onOpenRun(b.run.name)}
+                      title={titleOf(b.run.name)}>open run</button>
+            </li>
+          ))}
+        </ol>
+      </header>
+      <div className="min-h-0 flex-1">
+        <Graph analysis={analysis} selected={selected} highlight={false} onSelect={setSelected}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} opening />
+      </div>
+      <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
+        <ol className="flex-[3] overflow-y-auto border-r border-neutral-200 text-xs dark:border-neutral-800"
+            data-testid="group-steps">
+          {analysis.nodes.filter((n) => !n.missing).map((n) => {
+            const agent = agentOfLane(n.block.edge);
+            const i = bands.indexOf(bandOf.get(agent) as Band);
+            return (
+              <li key={n.digest}>
+                <button onClick={() => setSelected(n.digest)}
+                        className={`flex w-full gap-2 px-2 py-0.5 text-left ${selected === n.digest ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
+                  <span className="w-36 shrink-0 truncate" style={{ color: agentColour(i) }}>{agent}</span>
+                  <span className="w-28 shrink-0 text-neutral-500">{n.block.edge.split(AGENT_SEP)[1]}</span>
+                  <span className="truncate">{describe(n.block)}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+        <section className="flex-[2] overflow-y-auto p-3 text-xs">
+          {node ? <Detail node={{ ...node, block: drawn.signed.get(node.digest) ?? node.block }} context={null} />
+                : <p className="text-neutral-500">Choose a step to see its block. Each run is verified on its own, and the
+                    group as a whole; the lines between agents are signed links (a delegation names its child run, a
+                    result names the child's end).</p>}
+        </section>
+      </div>
+    </div>
+  );
+}

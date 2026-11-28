@@ -52,12 +52,15 @@ export function groupOf<T extends Placed>(runs: readonly T[], name: string): T[]
     const run = queue.shift() as T;
     if (members.includes(run)) continue;
     members.push(run);
-    queue.push(...runs.filter((r) => run.run_id && r.parent?.run === run.run_id));
+    // Children in the order they started (run names begin with their start time).
+    queue.push(...runs.filter((r) => run.run_id && r.parent?.run === run.run_id)
+      .sort((a, b) => a.name.localeCompare(b.name)));
   }
   return members;
 }
 
-export type GroupCheck = { state: "checking" } | { state: "done"; result: RunGroupResult; count: number }
+export type GroupCheck = { state: "checking" }
+  | { state: "done"; result: RunGroupResult; count: number; runs: RunData[] }
   | { state: "unreadable" };
 
 /** The group of *name*, verified here as a group (trace-spec run-groups): null
@@ -73,8 +76,10 @@ export function useGroup(runs: readonly Placed[] | null, name: string | null): G
     setCheck({ key, value: { state: "checking" } });
     void Promise.all(members.map((m) => fetch(`api/runs/${encodeURIComponent(m.name)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))))
-      .then((data) => verifyRunGroup(data.map((d) => ({ contract: d.contract, blocks: d.blocks }))))
-      .then((result) => current && setCheck({ key, value: { state: "done", result, count: members.length } }))
+      .then(async (runs) => ({ runs, result: await verifyRunGroup(
+        runs.map((d) => ({ contract: d.contract, blocks: d.blocks }))) }))
+      .then(({ runs, result }) => current && setCheck(
+        { key, value: { state: "done", result, count: members.length, runs } }))
       .catch(() => current && setCheck({ key, value: { state: "unreadable" } }));
     return () => {
       current = false;
@@ -85,7 +90,7 @@ export function useGroup(runs: readonly Placed[] | null, name: string | null): G
   return check?.key === key ? check.value : { state: "checking" };
 }
 
-const GROUP_WORD: Record<string, string> = {
+export const GROUP_WORD: Record<string, string> = {
   run_rejected: "a run in the group fails verification",
   run_duplicate: "a run appears twice",
   delegation_wrong_edge: "a delegation not written by the ca2a edge",

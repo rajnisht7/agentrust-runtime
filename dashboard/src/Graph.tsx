@@ -124,17 +124,36 @@ function Follow({ selected, focus }: { selected: string | null; focus: { id: str
  * vertical pan and zoom. */
 function LaneLabels({ lanes }: { lanes: string[] }) {
   const { y, zoom } = useViewport();
+  // In a group, a lane is "<agent> · <edge>": the agent above, in its colour.
+  const grouped = lanes.some((lane) => lane.includes(AGENT_SEP));
+  const agents = [...new Set(lanes.map((lane) => lane.split(AGENT_SEP)[0]))];
   return (
-    <div className="relative w-28 shrink-0 overflow-hidden border-r border-neutral-200 dark:border-neutral-800"
+    <div className={`relative ${grouped ? "w-44" : "w-28"} shrink-0 overflow-hidden border-r border-neutral-200 dark:border-neutral-800`}
          aria-label="Lanes">
-      {lanes.map((lane, i) => (
-        <div key={lane} className="absolute right-2 text-xs font-semibold"
-             style={{ top: (i * Y + 26) * zoom + y - 8 }}>
-          {lane}
-        </div>
-      ))}
+      {lanes.map((lane, i) => {
+        const [agent, edge] = lane.includes(AGENT_SEP) ? lane.split(AGENT_SEP) : [null, lane];
+        return (
+          <div key={lane} className="absolute right-2 text-right text-xs font-semibold" data-testid="lane-label"
+               style={{ top: (i * Y + 26) * zoom + y - (agent ? 16 : 8) }}>
+            {agent && (
+              <div className="truncate text-[10px] font-normal" style={{ color: agentColour(agents.indexOf(agent)) }}>
+                {agent}
+              </div>
+            )}
+            {edge}
+          </div>
+        );
+      })}
     </div>
   );
+}
+
+/** Separates an agent's label from its edge in a group's lane names. */
+export const AGENT_SEP = " · ";
+const AGENT_COLOURS = ["#1d4ed8", "#b45309", "#047857", "#7c3aed", "#be123c", "#0e7490"];
+/** The colour each agent of a group is drawn in, by its place in the group. */
+export function agentColour(index: number): string {
+  return AGENT_COLOURS[index % AGENT_COLOURS.length] as string;
 }
 /** Above this many blocks the graph shows a window of steps around the selected
  * one, so it costs the same however long the run; the step list moves it. */
@@ -176,7 +195,7 @@ function Ready({ onReady }: { onReady?: () => void }) {
 /** Blocks in one lane per edge, left to right in happens-before order. Signed
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
-export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady }: {
+export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening }: {
   analysis: Analysis;
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
@@ -190,6 +209,9 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   onSelect: (digest: string) => void;
   /** Called once the graph is drawn in place (see Ready). */
   onReady?: () => void;
+  /** Open on the first steps at a readable zoom even when all would fit (a
+   * group's many lanes make "all" too small to read). */
+  opening?: boolean;
 }) {
   // Sizes the viewer set by resizing a box, kept across live updates.
   const [sizes, setSizes] = useState<ReadonlyMap<string, { width: number; height: number }>>(new Map());
@@ -306,14 +328,15 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
             style: { stroke: l.type === "chain" ? "#a3a3a3" : "#2563eb", strokeWidth: l.type === "chain" ? 1 : 1.5 },
           });
     // A short run is fitted whole; a longer one opens on the chosen step.
-    const near = within.length <= 40 ? within : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
+    const near = within.length <= 40 && !opening ? within
+      : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
     const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
     const nodes = [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
       const size = measured.current.get(node.id);
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize]);
+  }, [analysis, selected, highlight, sizes, onResize, opening]);
 
   return (
     <ReactFlowProvider>

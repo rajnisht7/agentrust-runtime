@@ -4,6 +4,7 @@ import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup } from "./linked";
+import { GroupView } from "./group";
 import VerifyWorker from "./verify.worker?worker&inline";
 
 interface Summary {
@@ -29,6 +30,8 @@ export function App() {
   // last run's status is never shown for it.
   const [openCount, setOpenCount] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
+  // A run in a group opens on the whole group; "This run" shows it alone.
+  const [whole, setWhole] = useState(true);
   const live = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
 
@@ -123,7 +126,32 @@ export function App() {
           ))}
         </nav>
       </aside>
-      <main className="relative min-w-0 flex-1">
+      <main className="flex min-w-0 flex-1 flex-col">
+        {group && (
+          <div className="flex gap-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800" role="tablist">
+            {([[true, `Whole group${group.state === "done" ? ` (${group.count} runs)` : ""}`], [false, "This run"]] as const)
+              .map(([value, text]) => (
+                <button key={text} role="tab" aria-selected={whole === value} onClick={() => setWhole(value)}
+                        data-testid={value ? "show-group" : "show-run"}
+                        className={`rounded px-2 py-0.5 ${whole === value ? "bg-neutral-800 text-white dark:bg-neutral-200 dark:text-black" : ""}`}>
+                  {text}
+                </button>
+              ))}
+          </div>
+        )}
+        {group && whole && (
+          <div className="min-h-0 flex-1">
+            {group.state === "done"
+              ? <GroupView runs={group.runs} check={group} titleOf={titleFor}
+                           onOpenRun={(name) => {
+                             setWhole(false);
+                             setOpened(null);
+                             setSelected(name);
+                           }} />
+              : <p className="p-6 text-sm text-neutral-500">{group.state === "checking" ? "Reading the group…" : "The group could not be read."}</p>}
+          </div>
+        )}
+        <div className={`relative min-h-0 flex-1 ${group && whole ? "hidden" : ""}`}>
         {views.length ? views.map((v) => (
           <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
@@ -137,6 +165,7 @@ export function App() {
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.
           </p>
         )}
+        </div>
       </main>
     </div>
   );
