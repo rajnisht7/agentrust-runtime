@@ -37,10 +37,12 @@ const ROW = 26;
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
-export function RunView({ run, served, label = null, onReady, knownNames }: {
+export function RunView({ run, served, label = null, onReady, knownNames, links }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
   /** Names the run list already checked for this run, shown until rechecked here. */
   knownNames?: Names;
+  /** The runs this one delegated to or was delegated by, and their group check. */
+  links?: ReactNode;
 }) {
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
@@ -213,6 +215,7 @@ export function RunView({ run, served, label = null, onReady, knownNames }: {
         <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
       </header>
       <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
+      {links}
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}

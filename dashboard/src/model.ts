@@ -638,7 +638,7 @@ export function describe(block: Block): string {
   const str = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
   switch (block.kind) {
     case "run_start":
-      return "run started";
+      return body.parent ? "run started, delegated by another run" : "run started";
     case "run_end":
       return `run ended: ${str(body.outcome)}`;
     case "model_call": {
@@ -653,6 +653,10 @@ export function describe(block: Block): string {
       return `result: ${str(body.status)}`;
     case "policy_decision":
       return `${str(body.tool)}: ${str(body.decision)}`;
+    case "delegation":
+      return body.child_run ? "handed a task to another run" : "a hand-off that started no run";
+    case "delegation_result":
+      return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":
       return "heartbeat";
     case "missing":

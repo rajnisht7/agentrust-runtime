@@ -1084,3 +1084,51 @@ def test_a_live_run_is_named_and_its_details_grow_with_it(page: Any, setup: dict
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Linked runs ──────────────────────────────────────────────────────────────
+
+from tests.test_delegation import AGENTS, delegation_cmcp_setup  # noqa: E402
+from tests.test_delegation import hosted as hosted  # noqa: E402,F401 - the fixture
+
+
+def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
+        page: Any, hosted: dict[str, Any]) -> None:  # noqa: F811 - the fixture above
+    import sys
+
+    from agentrust_runtime.run import run_agent
+
+    tmp = hosted["tmp"]
+    parent = run_agent(
+        {"requester": {"id": "workload:parent"}, "scope": {"tools": ["agent.delegate", "search"]}},
+        hosted["requester"],
+        [sys.executable, str(AGENTS / "delegator.py"), "worker", "count the stars"],
+        runs_dir=tmp / "runs", cmcp_config=delegation_cmcp_setup(tmp / "cmcp"),
+        delegate={"worker": hosted["url"]}, task="Ask the worker to count")
+    hosted["host"].wait()
+    [child] = [d for d in (tmp / "runs").iterdir() if d != parent.directory]
+    url, stop = serve(create_app(tmp / "runs"))
+    try:
+        page.goto(url + "/")
+        nav = page.get_by_role("navigation", name="Runs")
+        rows = nav.get_by_role("button")
+        sync_api.expect(rows).to_have_count(2, timeout=10000)
+        # The parent first, the child under it, indented.
+        assert rows.nth(0).get_attribute("data-depth") == "0"
+        assert rows.nth(1).get_attribute("data-depth") == "1"
+        assert child.name in rows.nth(1).inner_text()
+        rows.nth(1).click()
+        _status(page, child.name)
+        linked = page.get_by_test_id("run-view").get_by_test_id("linked-runs")
+        sync_api.expect(linked.get_by_test_id("group-status")).to_have_text(
+            "group verified: 2 linked runs agree", timeout=10000)
+        assert "Delegated by" in linked.inner_text()
+        linked.get_by_test_id("linked-run").click()  # back to the parent
+        _status(page, parent.directory.name)
+        linked = page.get_by_test_id("run-view").get_by_test_id("linked-runs")
+        sync_api.expect(linked).to_contain_text("Delegated to", timeout=10000)
+        page.get_by_test_id("steps").get_by_text("handed a task to another run").click()
+        assert "child_run" in page.get_by_test_id("detail").inner_text()
+    finally:
+        stop()
+    assert page.problems == []

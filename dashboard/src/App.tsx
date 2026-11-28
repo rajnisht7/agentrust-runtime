@@ -3,6 +3,7 @@ import { readFile, verify, type RunData, type Status, type Verified } from "./mo
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
+import { inTreeOrder, LinkedRuns, useGroup } from "./linked";
 import VerifyWorker from "./verify.worker?worker&inline";
 
 interface Summary {
@@ -12,6 +13,9 @@ interface Summary {
   edges: string[];
   /** The owner's label, from the run directory; not part of the record. */
   label: string | null;
+  /** The run's id and the run its run_start says delegated it: for placing it. */
+  run_id: string | null;
+  parent: { run: string; credential: string } | null;
 }
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
@@ -53,6 +57,19 @@ export function App() {
     label: opened ? null : runs?.find((r) => r.name === run.name)?.label ?? null,
   } : null;
   const { views, ready } = useSwap(current);
+  const shownName = current?.served ? current.run.name : null;
+  const group = useGroup(runs, shownName);
+  const titleFor = (name: string) => {
+    const r = runs?.find((s) => s.name === name);
+    return (r && titleOf(checked.get(name)?.names ?? NO_NAMES, r.label)) ?? startedAt(name) ?? name;
+  };
+  const links = group && runs && shownName ? (
+    <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
+                onOpen={(name) => {
+                  setOpened(null);
+                  setSelected(name);
+                }} />
+  ) : undefined;
   return (
     <div
       className="flex h-screen"
@@ -87,17 +104,20 @@ export function App() {
             <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json or an incident export.</p>
           )}
           {SERVED && runs?.length === 0 && <p className="p-3 text-xs text-neutral-500">No runs yet.</p>}
-          {runs?.map((r) => (
+          {runs && inTreeOrder(runs).map(({ run: r, depth }) => (
             <button
               key={r.name}
               onClick={() => {
                 setOpened(null);
                 setSelected(r.name);
               }}
+              style={depth ? { paddingLeft: `${0.75 + depth}rem` } : undefined}
+              data-depth={depth}
               className={`block w-full border-b border-neutral-100 px-3 py-2 text-left text-xs dark:border-neutral-900 ${
                 !opened && selected === r.name ? "bg-neutral-100 dark:bg-neutral-900" : ""
               }`}
             >
+              {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
               <RunSummary summary={r} checked={checked.get(r.name)} />
             </button>
           ))}
@@ -108,6 +128,7 @@ export function App() {
           <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
             <RunView run={v.run} served={v.served} label={v.label}
+                     links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined} />
           </div>

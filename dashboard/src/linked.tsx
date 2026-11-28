@@ -1,0 +1,140 @@
+import { useEffect, useState } from "react";
+import { verifyRunGroup, type RunGroupResult } from "@agentrust-io/trust-record-verify";
+import type { RunData } from "./model";
+
+/** What the service says about a run's place in a group: from its run_start,
+ * as written. Only placement; the group check below verifies. */
+export interface Placed {
+  name: string;
+  finished: boolean;
+  run_id: string | null;
+  parent: { run: string; credential: string } | null;
+}
+
+/** The runs in list order with each child right under the run that delegated it,
+ * and its depth. A run whose parent is not listed stays where it is. */
+export function inTreeOrder<T extends Placed>(runs: readonly T[]): { run: T; depth: number }[] {
+  const ids = new Set(runs.map((r) => r.run_id).filter((id): id is string => id !== null));
+  const children = new Map<string, T[]>();
+  for (const r of runs) {
+    if (r.parent && ids.has(r.parent.run)) {
+      children.set(r.parent.run, [...(children.get(r.parent.run) ?? []), r]);
+    }
+  }
+  const out: { run: T; depth: number }[] = [];
+  const seen = new Set<string>();
+  const visit = (run: T, depth: number) => {
+    if (seen.has(run.name)) return;
+    seen.add(run.name);
+    out.push({ run, depth });
+    for (const child of run.run_id ? children.get(run.run_id) ?? [] : []) visit(child, depth + 1);
+  };
+  for (const r of runs) {
+    if (!(r.parent && ids.has(r.parent.run))) visit(r, 0);
+  }
+  for (const r of runs) visit(r, 0); // a parent link in a loop: never hidden
+  return out;
+}
+
+/** The runs linked to *name*: from the top of its tree down, as listed. */
+export function groupOf<T extends Placed>(runs: readonly T[], name: string): T[] {
+  const byId = new Map(runs.filter((r) => r.run_id).map((r) => [r.run_id as string, r]));
+  let top = runs.find((r) => r.name === name);
+  const climbed = new Set<string>();
+  while (top?.parent && byId.has(top.parent.run) && !climbed.has(top.name)) {
+    climbed.add(top.name);
+    top = byId.get(top.parent.run);
+  }
+  if (!top) return [];
+  const members: T[] = [];
+  const queue = [top];
+  while (queue.length) {
+    const run = queue.shift() as T;
+    if (members.includes(run)) continue;
+    members.push(run);
+    queue.push(...runs.filter((r) => run.run_id && r.parent?.run === run.run_id));
+  }
+  return members;
+}
+
+export type GroupCheck = { state: "checking" } | { state: "done"; result: RunGroupResult; count: number }
+  | { state: "unreadable" };
+
+/** The group of *name*, verified here as a group (trace-spec run-groups): null
+ * when the run is on its own. Rechecked when a member starts or ends. */
+export function useGroup(runs: readonly Placed[] | null, name: string | null): GroupCheck | null {
+  const members = runs && name ? groupOf(runs, name) : [];
+  const alone = members.length < 2 && !members[0]?.parent;
+  const key = alone ? "" : members.map((m) => `${m.name}:${m.finished}`).join(",");
+  const [check, setCheck] = useState<{ key: string; value: GroupCheck } | null>(null);
+  useEffect(() => {
+    if (!key) return;
+    let current = true;
+    setCheck({ key, value: { state: "checking" } });
+    void Promise.all(members.map((m) => fetch(`api/runs/${encodeURIComponent(m.name)}`)
+      .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))))
+      .then((data) => verifyRunGroup(data.map((d) => ({ contract: d.contract, blocks: d.blocks }))))
+      .then((result) => current && setCheck({ key, value: { state: "done", result, count: members.length } }))
+      .catch(() => current && setCheck({ key, value: { state: "unreadable" } }));
+    return () => {
+      current = false;
+    };
+    // members is derived from key.
+  }, [key]);
+  if (!key) return null;
+  return check?.key === key ? check.value : { state: "checking" };
+}
+
+const GROUP_WORD: Record<string, string> = {
+  run_rejected: "a run in the group fails verification",
+  run_duplicate: "a run appears twice",
+  delegation_wrong_edge: "a delegation not written by the ca2a edge",
+  child_parent_mismatch: "a delegated run names another parent or credential",
+  parent_not_delegating: "a run names a parent that recorded no delegation to it",
+  child_delegated_twice: "a run is claimed by two delegations",
+  child_scope_exceeds: "a delegated run may use more than its parent gave",
+  delegation_result_mismatch: "a recorded result differs from how the delegated run ended",
+  run_truncated: "a run has not ended",
+  parent_run_absent: "the delegating run is not in this runs directory",
+  child_run_absent: "a delegated run is not in this runs directory",
+  delegation_unfinished: "a delegation has no recorded result yet",
+};
+
+export function LinkedRuns({ runs, name, check, titleOf, onOpen }: {
+  runs: readonly Placed[];
+  name: string;
+  check: GroupCheck;
+  titleOf: (name: string) => string;
+  onOpen: (name: string) => void;
+}) {
+  const me = runs.find((r) => r.name === name);
+  const parent = me?.parent ? runs.find((r) => r.run_id === me.parent?.run) : undefined;
+  const children = me?.run_id ? runs.filter((r) => r.parent?.run === me.run_id) : [];
+  const link = (r: Placed) => (
+    <button key={r.name} onClick={() => onOpen(r.name)} className="underline decoration-dotted"
+            data-testid="linked-run">{titleOf(r.name)}</button>
+  );
+  let verdict: string;
+  let style = "text-neutral-500";
+  if (check.state === "checking") verdict = "checking the group…";
+  else if (check.state === "unreadable") verdict = "the group could not be read";
+  else {
+    const { result, count } = check;
+    const why = [...result.codes, ...result.gaps].map((c) => GROUP_WORD[c] ?? c).join("; ");
+    verdict = result.classification === "verified" ? `group verified: ${count} linked runs agree`
+      : result.classification === "truncated" ? `group incomplete: ${why}` : `group fails: ${why}`;
+    style = result.classification === "verified" ? "text-emerald-700 dark:text-emerald-400"
+      : result.classification === "truncated" ? "text-amber-800 dark:text-amber-300" : "text-red-700 dark:text-red-400";
+    if (result.signals.length) verdict += "; an agent appears twice on one delegation path";
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800"
+         data-testid="linked-runs">
+      {me?.parent && (
+        <span>Delegated by {parent ? link(parent) : <span className="text-neutral-500">a run not listed here</span>}</span>
+      )}
+      {children.length > 0 && <span>Delegated to {children.map((c, i) => <span key={c.name}>{i ? ", " : ""}{link(c)}</span>)}</span>}
+      <span className={style} data-testid="group-status">{verdict}</span>
+    </div>
+  );
+}

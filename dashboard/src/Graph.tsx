@@ -152,6 +152,8 @@ const KIND_COLOUR: Record<string, string> = {
   tool_result: "#9333ea",
   heartbeat: "#a3a3a3",
   policy_decision: "#0d9488",
+  delegation: "#c2410c",
+  delegation_result: "#c2410c",
 };
 
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured

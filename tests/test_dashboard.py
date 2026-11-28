@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import httpx
+from agentrust_trace.behavior import block_digest
 import pytest
 
 from agentrust_runtime.dashboard import create_app
@@ -65,12 +66,14 @@ def test_a_finished_run_is_its_bundle(setup: dict[str, Any], tmp_path: pathlib.P
     url, stop = serve(create_app(result.directory.parent))
     try:
         [listed] = httpx.get(url + "/api/runs").json()
-        assert listed == {"name": result.directory.name, "finished": True, "outcome": "completed",
-                          "edges": ["cmcp", "model-gateway", "wrapper"], "label": None}
         run = httpx.get(url + f"/api/runs/{result.directory.name}").json()
     finally:
         stop()
     bundle = json.loads(result.bundle.read_text())
+    [start] = [b for b in bundle["blocks"] if b["kind"] == "run_start"]
+    assert listed == {"name": result.directory.name, "finished": True, "outcome": "completed",
+                      "edges": ["cmcp", "model-gateway", "wrapper"], "label": None,
+                      "run_id": block_digest(start), "parent": None}
     assert run == {"name": result.directory.name, "finished": True, "contract": bundle["contract"],
                    "blocks": bundle["blocks"], "report": bundle["report"]}
 
@@ -79,7 +82,8 @@ def test_a_live_run_is_its_complete_lines(dashboard) -> None:
     url, root = dashboard
     _live_run(root)
     assert httpx.get(url + "/api/runs").json() == [
-        {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"], "label": None}]
+        {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"], "label": None,
+         "run_id": None, "parent": None}]  # its one block is not a run_start
     assert httpx.get(url + f"/api/runs/{NAME}").json() == {
         "name": NAME, "finished": False, "contract": {"tier": "quick"}, "blocks": [BLOCK],
         "report": None}

@@ -40,6 +40,7 @@ import stat
 from collections.abc import AsyncIterator
 from typing import Any
 
+from agentrust_trace.behavior import block_digest
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -119,6 +120,25 @@ def _last_line(path: pathlib.Path) -> Any:
         return None
 
 
+def _first_line(path: pathlib.Path) -> Any:
+    """The first line of a file, parsed, reading only its start. None when it
+    has no complete first line, or it is not JSON."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        data = handle.read(TAIL_BYTES)
+    end = data.find(b"\n")
+    try:
+        return json.loads(data[:end]) if end > 0 else None
+    except ValueError:
+        return None
+
+
 def _json(path: pathlib.Path) -> Any:
     data = _read(path)
     if data is None:
@@ -148,6 +168,8 @@ class Runs:
 
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
+        # Each run's id and parent, from its run_start, which never changes.
+        self._starts: dict[str, tuple[str, Any]] = {}
 
     def directory(self, name: str) -> pathlib.Path | None:
         if not _RUN_NAME.match(name):
@@ -182,9 +204,28 @@ class Runs:
         last = _last_line(directory / "blocks" / "wrapper.jsonl")
         if isinstance(last, dict) and last.get("kind") == "run_end":
             outcome = (last.get("body") or {}).get("outcome")
+        run_id, parent = self.start(name, directory)
         return {"name": name, "finished": finished, "outcome": outcome,
                 "edges": [p.stem for p in self.block_files(directory)],
-                "label": self.label(directory)}
+                "label": self.label(directory), "run_id": run_id, "parent": parent}
+
+    def start(self, name: str, directory: pathlib.Path) -> tuple[str | None, Any]:
+        """The run's id and the parent its run_start names, as written: for
+        placing runs in the list. Unverified; the page verifies runs and groups."""
+        if name in self._starts:
+            return self._starts[name]
+        first = _first_line(directory / "blocks" / "wrapper.jsonl")
+        if not (isinstance(first, dict) and first.get("kind") == "run_start"):
+            return None, None
+        try:
+            run_id = block_digest(first)
+        except ValueError:
+            return None, None
+        body = first.get("body")
+        parent = body.get("parent") if isinstance(body, dict) else None
+        found = (run_id, parent if isinstance(parent, dict) else None)
+        self._starts[name] = found
+        return found
 
     def label(self, directory: pathlib.Path) -> str | None:
         found = _json(directory / LABEL_FILE)

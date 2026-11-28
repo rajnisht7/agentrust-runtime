@@ -174,6 +174,14 @@ the verifier):
 cd dashboard && npm ci && npm run build && npm test
 ```
 
+A run another run delegated is listed under it, indented. Its view says which
+run delegated it, or which runs it delegated to, each a link, and verifies the
+whole group in the browser (trace-spec `docs/rfcs/run-groups.md`): verified when
+every link agrees from both sides and no child was allowed more than its parent;
+incomplete, naming what is missing, when a linked run is not in the runs
+directory or has not ended; failed otherwise. Placement in the list comes from
+each run_start as written; only the group check is a verdict.
+
 ## From Python
 
 `run_agent(...)` does what `agentrust run` does, for a command. `recorded_run`
