@@ -63,6 +63,41 @@ The wrapper exits with the agent's exit code, 128 + signal when a signal ended i
 or 70 when the run could not be set up. `agentrust verify` recomputes the report from
 the bundle's blocks and contract and fails if it differs from the recorded one.
 
+## Handing tasks to other agents
+
+A run can hand tasks to another agent, which then runs as its own recorded run,
+linked to this one (trace-spec `docs/rfcs/run-groups.md`). Needs the `delegation`
+extra (cA2A). On the other agent's side:
+
+```sh
+agentrust host --agent search --contract worker.json --requester-key host.pem \
+    --trust-requester <the requester's Ed25519 public key, hex or PEM file> \
+    --model-upstream https://api.anthropic.com -- python search_agent.py
+```
+
+Each task arrives over cA2A: the host admits it only if the run presents a
+credential chain issued by a requester it trusts, with `agent:search` in scope,
+and proves it holds the leaf key. It then runs the command with the task as its
+last argument, under its own contract with the scope narrowed to what the
+delegating run may use, its `run_start` naming the parent run. What the agent
+prints is its answer.
+
+On the delegating side, `--delegate search=http://127.0.0.1:8800` gives the run
+a `ca2a` edge. The agent asks for a delegation through cMCP's `agent.delegate`
+tool (`agent`, `task`), so the call is recorded and governed by policy like any
+tool call: add the installed `agentrust-delegate-tool` to the cMCP catalog
+(`command: agentrust-delegate-tool`, `measure_target:` its `delegation/tool.py`)
+and permit `Action::"Agent.delegate"`. The `ca2a` edge presents the run's
+credential (issued by the requester's key at the start of the run), records a
+`delegation` block once the host has started the child run, waits for it to end,
+records a `delegation_result` naming the child's `run_end`, and returns the
+answer. A refused hand-off is recorded too, naming no child.
+
+The two bundles verify as a group with `agentrust_trace.group.verify_run_group`.
+In the quick tier the agent could reach the `ca2a` edge without cMCP (it could
+read the token from cMCP's environment); the record would still show the
+delegation, without cMCP's tool call.
+
 ## Dashboard
 
 ```

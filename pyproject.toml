@@ -27,6 +27,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Delegation between runs (`agentrust run --delegate`, `agentrust host`) speaks cA2A.
+delegation = ["ca2a-runtime"]
 dev = [
     "pytest>=9.1.1",
     "ruff>=0.17.2",
@@ -39,6 +41,7 @@ dev = [
 [project.scripts]
 agentrust-model-gateway = "agentrust_runtime.model_gateway.__main__:main"
 agentrust = "agentrust_runtime.cli:main"
+agentrust-delegate-tool = "agentrust_runtime.delegation.tool:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentrust_runtime"]
@@ -61,3 +64,8 @@ ignore = ["I001"]
 python_version = "3.11"
 strict = true
 files = ["src/agentrust_runtime"]
+
+[[tool.mypy.overrides]]
+# ca2a-runtime ships no type information.
+module = ["ca2a_runtime.*"]
+ignore_missing_imports = true

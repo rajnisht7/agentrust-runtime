@@ -179,21 +179,32 @@ class RecordedRun:
         task: str | None = None,
         name: str | None = None,
         command: list[str] | None = None,
+        parent: Mapping[str, str] | None = None,
+        delegate: Mapping[str, str] | None = None,
     ) -> None:
         """*task*, the text of what the run is for: its salted commitment goes
         into the signed contract, and the text with its salt is kept in the run
         directory only (``task.json``, 0600). *name*, a name for the run, goes
         into the contract as it is. *command*, the agent's arguments: run_start
         commits to them, and the wrapper keeps them in ``content/`` like any
-        other committed content."""
+        other committed content. *parent*, ``{"run", "credential"}``, for a run
+        another run delegated: run_start names it. *delegate* maps an agent name
+        to the cA2A host that runs it: the run gets a ``ca2a`` edge, reached
+        through cMCP's ``agent.delegate`` tool (README, "Handing tasks to other
+        agents")."""
         template, salt = _with_task_and_name(template, task, name)
         self.upstreams = _upstreams(model_upstream)
         self.cmcp_config = cmcp_config
+        self.delegate = dict(delegate or {})
+        if self.delegate and cmcp_config is None:
+            raise RunError("delegation goes through cMCP's agent.delegate tool: give a cMCP config")
         names = ["wrapper"]
         if self.upstreams:
             names.append("model-gateway")
         if cmcp_config is not None:
             names.append("cmcp")
+        if self.delegate:
+            names.append("ca2a")
         self.edges = {name: Edge(name, Ed25519PrivateKey.generate()) for name in names}
         self.contract = prepare_contract(
             template, requester, {n: e.key for n, e in self.edges.items()}
@@ -201,6 +212,8 @@ class RecordedRun:
         self.notes: list[str] = []
         self.bundle: pathlib.Path | None = None
         self.report: dict[str, Any] | None = None
+        #: The run_end block, once finished.
+        self.end: dict[str, Any] | None = None
         self._finished = False
 
         directory = self.directory = _run_directory(runs_dir)
@@ -224,6 +237,7 @@ class RecordedRun:
             contract=contract_digest(self.contract),
             manifest=self.contract.get("manifest"),
             command=committer.json(command) if command is not None else None,
+            parent=parent,
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
             # The quick tier attests nothing: its keys are made here, for this run.
             ext={ATTESTATION: "none"},
@@ -248,6 +262,14 @@ class RecordedRun:
                     **({"content": str(directory / "content" / f"{edge.name}.jsonl")}
                        if keep_content else {}),
                 }), 0o600)
+        self._delegate_token = ""
+        if self.delegate:
+            from agentrust_runtime.delegation import write_delegate_file
+
+            self._delegate_token = write_delegate_file(
+                directory / "edges" / DELEGATE_FILE, requester, self.delegate,
+                self.contract.get("scope", {}),
+            )
 
     def start(self) -> None:
         """Start the edges. On failure the run is finished (outcome failed) and
@@ -255,9 +277,16 @@ class RecordedRun:
         try:
             if "model-gateway" in self.edges:
                 _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory)
+            env: dict[str, str] = {}
+            if "ca2a" in self.edges:
+                _start_delegation(self.edges["ca2a"], self.directory)
+                # Only cMCP, which starts the agent.delegate tool, gets these; the
+                # agent does not (in the quick tier it could still read them).
+                env = {"AGENTRUST_DELEGATE_URL": self.edges["ca2a"].url,
+                       "AGENTRUST_DELEGATE_TOKEN": self._delegate_token}
             if "cmcp" in self.edges:
                 assert self.cmcp_config is not None
-                _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory)
+                _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env)
         except RunError as exc:
             self.notes.append(f"setup failed: {exc}")
             self.finish("failed")
@@ -299,10 +328,12 @@ class RecordedRun:
         # The edges have written their last blocks; run_end follows all of them.
         self._wrapper.close()
         last = {name: tip for name, tip in self._tips.read().items() if name != "wrapper"}
-        self._wrapper.append("run_end", {"outcome": outcome}, parents=sorted(last.values()))
+        self.end = self._wrapper.append(
+            "run_end", {"outcome": outcome}, parents=sorted(last.values()))
         for edge in self.edges.values():
             if edge.run_file is not None:
                 edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
+        (self.directory / "edges" / DELEGATE_FILE).unlink(missing_ok=True)
         self.bundle, self.report = _assemble(self.directory, self.contract)
 
 
@@ -317,15 +348,16 @@ def run_agent(
     keep_content: bool = True,
     task: str | None = None,
     name: str | None = None,
+    delegate: Mapping[str, str] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
-    docstring; *task* and *name* as for RecordedRun."""
+    docstring; *task*, *name* and *delegate* as for RecordedRun."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
-                           task=task, name=name, command=command)
+                           task=task, name=name, command=command, delegate=delegate)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -475,7 +507,21 @@ def _start_model_gateway(edge: Edge, upstreams: dict[str, str], directory: pathl
     _wait_until(edge, lambda: _accepts(port))
 
 
-def _start_cmcp(edge: Edge, config: pathlib.Path, directory: pathlib.Path) -> None:
+def _start_delegation(edge: Edge, directory: pathlib.Path) -> None:
+    port = _free_port()
+    edge.url = f"http://127.0.0.1:{port}"
+    assert edge.run_file is not None
+    edge.process = _spawn(edge.name, directory, [
+        sys.executable, "-m", "agentrust_runtime.delegation",
+        "--run-file", str(edge.run_file),
+        "--delegate-file", str(directory / "edges" / DELEGATE_FILE), "--port", str(port),
+    ])
+    _wait_until(edge, lambda: _accepts(port))
+
+
+def _start_cmcp(
+    edge: Edge, config: pathlib.Path, directory: pathlib.Path, env: Mapping[str, str]
+) -> None:
     import yaml
 
     try:
@@ -500,7 +546,7 @@ def _start_cmcp(edge: Edge, config: pathlib.Path, directory: pathlib.Path) -> No
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
         "start", "--config", str(derived),
-    ], cwd=config.resolve().parent)
+    ], cwd=config.resolve().parent, env={**os.environ, **env})
     _wait_until(edge, lambda: _healthy(f"{edge.url}/health"))
 
 
@@ -559,12 +605,13 @@ def _keep_cmcp_inputs(
 
 
 def _spawn(
-    name: str, directory: pathlib.Path, argv: list[str], cwd: pathlib.Path | None = None
+    name: str, directory: pathlib.Path, argv: list[str], cwd: pathlib.Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.Popen[bytes]:
     log = (directory / "logs" / f"{name}.log").open("ab")
     try:
         return subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=cwd,
-                                start_new_session=True)
+                                start_new_session=True, env=env)
     except OSError as exc:
         raise RunError(f"cannot start {name}: {exc}") from exc
     finally:
@@ -583,6 +630,9 @@ def _wait_until(edge: Edge, ready: Any) -> None:
         time.sleep(0.05)
 
 
+#: The ca2a edge's delegation settings (hosts, credential, holder key), 0600,
+#: deleted at the end of the run with the edge keys.
+DELEGATE_FILE = "ca2a-delegate.json"
 MANIFEST = "agent-manifest"
 MANIFEST_TRUST_ANCHOR = "agent-manifest-trust-anchor.json"
 CMCP_AUDIT = "cmcp-audit.db"

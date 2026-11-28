@@ -1,0 +1,148 @@
+"""A run hands a task to an agent hosted for other runs: two linked runs that
+verify as a group (docs/rfcs/run-groups.md in trace-spec)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+from agentrust_trace.group import verify_run_group
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+pytest.importorskip("ca2a_runtime")
+
+from agentrust_runtime import delegation  # noqa: E402
+from agentrust_runtime.delegation import tool  # noqa: E402
+from agentrust_runtime.host import AgentHost, create_app, narrowed  # noqa: E402
+from agentrust_runtime.run import run_agent  # noqa: E402
+from tests.conftest import serve  # noqa: E402
+
+AGENTS = pathlib.Path(__file__).resolve().parent / "agents"
+# The installed entry point beside this interpreter (see delegation/tool.py).
+SCRIPT = pathlib.Path(sys.executable).parent / "agentrust-delegate-tool"
+POLICY = ('@id("delegation-permitted")\n'
+          'permit (principal, action == Action::"Agent.delegate", resource);\n')
+
+
+def delegation_cmcp_setup(directory: pathlib.Path) -> pathlib.Path:
+    """A cMCP setup whose one server is the agent.delegate tool, pinned by its script."""
+    demo = pathlib.Path(__file__).resolve().parents[2] / "integrations" / "demos" / \
+        "demo-10-model-gateway"
+    policies = directory / "policies"
+    policies.mkdir(parents=True)
+    (policies / "allow.cedar").write_text(POLICY)
+    for name in ("manifest.json", "schema.cedarschema"):
+        (policies / name).write_text((demo / "policies" / name).read_text())
+    (directory / "servers.yaml").write_text(
+        f"servers:\n  - name: Agents\n    command: {SCRIPT}\n"
+        f"    measure_target: {tool.__file__}\n"
+        "    compliance_domain: internal\n    sensitivity_level: public\n"
+        "    requires_baa: false\n")
+    subprocess.run([sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
+                    "catalog", "generate", "--servers", "servers.yaml",
+                    "--approved-by", "test-setup"], cwd=directory, check=True,
+                   capture_output=True)
+    config = directory / "cmcp-config.yaml"
+    config.write_text("attestation:\n  provider: auto\n  enforcement_mode: enforcing\n"
+                      "  validity_seconds: 3600\n  allow_unmeasured_spawn: false\n"
+                      "policy_bundle_path: ./policies/\ncatalog_path: ./catalog.json\n")
+    return config
+
+
+def _bundle(directory: pathlib.Path) -> dict[str, Any]:
+    bundle = json.loads((directory / "bundle.json").read_text())
+    return {"contract": bundle["contract"], "blocks": bundle["blocks"]}
+
+
+@pytest.fixture
+def hosted(tmp_path: pathlib.Path, monkeypatch: Any) -> Any:
+    monkeypatch.setenv("CMCP_DEV_MODE", "1")
+    requester = Ed25519PrivateKey.generate()
+    host = AgentHost(
+        "worker", [sys.executable, str(AGENTS / "worker.py")],
+        {"requester": {"id": "workload:worker-host"}, "scope": {"tools": ["search", "fetch"]}},
+        Ed25519PrivateKey.generate(),
+        [requester.public_key().public_bytes_raw().hex()],
+        runs_dir=tmp_path / "runs")
+    url, stop = serve(create_app(host))
+    yield {"tmp": tmp_path, "requester": requester, "host": host, "url": url}
+    stop()
+
+
+def test_a_delegated_task_makes_two_runs_that_verify_as_a_group(hosted: dict[str, Any]) -> None:
+    tmp = hosted["tmp"]
+    result = run_agent(
+        {"requester": {"id": "workload:parent"}, "scope": {"tools": ["agent.delegate", "search"]}},
+        hosted["requester"],
+        [sys.executable, str(AGENTS / "delegator.py"), "worker", "find the tallest tree"],
+        runs_dir=tmp / "runs", cmcp_config=delegation_cmcp_setup(tmp / "cmcp"),
+        delegate={"worker": hosted["url"]}, task="Ask the worker about trees")
+    hosted["host"].wait()
+    assert result.exit_code == 0, (result.notes, (result.directory / "logs").iterdir())
+    assert result.report is not None
+    assert result.report["verification"]["classification"] == "verified"
+
+    [child_dir] = [d for d in (tmp / "runs").iterdir() if d != result.directory]
+    parent, child = _bundle(result.directory), _bundle(child_dir)
+    group = verify_run_group([parent, child], trusted_requesters=[
+        parent["contract"]["requester"]["key"]])
+    assert (group["classification"], group["codes"], group["gaps"]) == ("verified", [], [])
+
+    kinds = [b["kind"] for b in parent["blocks"] if b["edge"] == "ca2a"]
+    assert "delegation" in kinds and "delegation_result" in kinds
+    [start] = [b for b in child["blocks"] if b["kind"] == "run_start"]
+    assert start["body"]["parent"]["run"] == group["runs"][0]["run_id"]
+    # The child may use only what the parent may: search, not fetch.
+    assert child["contract"]["scope"]["tools"] == ["search"]
+    assert (child_dir / "answer.txt").read_text() == "done: find the tallest tree\n"
+
+
+def test_a_requester_the_host_does_not_trust_cannot_delegate(hosted: dict[str, Any]) -> None:
+    tmp = hosted["tmp"]
+    result = run_agent(
+        {"requester": {"id": "workload:stranger"}},
+        Ed25519PrivateKey.generate(),
+        [sys.executable, str(AGENTS / "delegator.py"), "worker", "anything"],
+        runs_dir=tmp / "runs", cmcp_config=delegation_cmcp_setup(tmp / "cmcp"),
+        delegate={"worker": hosted["url"]}, task="Try to use the worker")
+    assert result.exit_code == 1
+    assert list((tmp / "runs").iterdir()) == [result.directory]  # no child run
+    blocks = _bundle(result.directory)["blocks"]
+    [handed] = [b for b in blocks if b["kind"] == "delegation"]
+    assert "child_run" not in handed["body"]  # recorded, linking nothing
+    assert result.report is not None
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_delegation_needs_cmcp(tmp_path: pathlib.Path) -> None:
+    from agentrust_runtime.run import RunError
+
+    with pytest.raises(RunError, match="cMCP"):
+        run_agent({"requester": {"id": "x"}}, Ed25519PrivateKey.generate(), ["true"],
+                  runs_dir=tmp_path, delegate={"worker": "http://127.0.0.1:1"})
+
+
+def test_the_tool_refuses_calls_outside_a_delegating_run(monkeypatch: Any) -> None:
+    monkeypatch.delenv("AGENTRUST_DELEGATE_URL", raising=False)
+    reply = tool.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "agent.delegate",
+                                    "arguments": {"agent": "a", "task": "b"}}})
+    assert reply is not None and reply["result"]["isError"] is True
+    assert tool.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+
+def test_scope_is_narrowed_to_what_the_delegation_gave() -> None:
+    template = {"scope": {"tools": ["search", "fetch"]}}
+    assert narrowed(template, {"tools": ["search", "book"]}) == {"scope": {"tools": ["search"]}}
+    assert narrowed({}, {"models": ["m"]}) == {"scope": {"models": ["m"]}}
+    assert narrowed(template, None) == template
+
+
+def test_agent_names_are_checked(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(ValueError, match="agent name"):
+        delegation.write_delegate_file(tmp_path / "d.json", Ed25519PrivateKey.generate(),
+                                       {"Bad Name": "http://x"}, {})
