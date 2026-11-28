@@ -94,6 +94,14 @@ def test_a_delegated_task_makes_two_runs_that_verify_as_a_group(hosted: dict[str
 
     kinds = [b["kind"] for b in parent["blocks"] if b["edge"] == "ca2a"]
     assert "delegation" in kinds and "delegation_result" in kinds
+    # The hand-off relates to cMCP's call by equal commitments: the delegation's
+    # args are the call's, its result is the call's result.
+    [call] = [b for b in parent["blocks"] if b["kind"] == "tool_call"]
+    [answer] = [b for b in parent["blocks"] if b["kind"] == "tool_result"]
+    [handed] = [b for b in parent["blocks"] if b["kind"] == "delegation"]
+    [back] = [b for b in parent["blocks"] if b["kind"] == "delegation_result"]
+    assert handed["body"]["args"] == call["body"]["args"]
+    assert back["body"]["result"] == answer["body"]["result"]
     [start] = [b for b in child["blocks"] if b["kind"] == "run_start"]
     assert start["body"]["parent"]["run"] == group["runs"][0]["run_id"]
     # The child may use only what the parent may: search, not fetch.

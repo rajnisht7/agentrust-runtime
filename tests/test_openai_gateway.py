@@ -95,6 +95,22 @@ def test_tool_calls_commit_equally_streamed_or_not(both, stream):
     ]
 
 
+def test_tool_messages_handed_back_are_committed_as_text(both):
+    url, run = both()
+    messages = [
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "w", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "sunny"},
+        {"role": "tool", "tool_call_id": "b", "content": [{"type": "text", "text": "noon"}]},
+    ]
+    _client(url + "/openai").chat.completions.create(model="gpt-text", messages=messages)
+    [call] = run.calls()
+    committer = Committer(run.commitment_key)
+    assert call["body"]["returned"] == [committer.bytes(b"sunny"), committer.bytes(b"noon")]
+
+
 def test_a_stream_passes_through_byte_for_byte_and_usage_is_read(both):
     url, run = both()
     params = {"model": "gpt-tool", "messages": MESSAGES, "stream": True,

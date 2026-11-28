@@ -17,6 +17,7 @@ from agentrust_runtime.model_gateway.observe import (
     Observation,
     RequestedTool,
     StreamObserver,
+    text_of,
 )
 
 #: Content blocks in which the model asks for a tool.
@@ -32,6 +33,18 @@ class MessagesAdapter:
         value = _object(body)
         model = value.get("model") if value is not None else None
         return model if isinstance(model, str) and model else None
+
+    def request_returned(self, body: bytes) -> list[str]:
+        """The tool_result blocks of the last message, when it is the user's."""
+        messages = (_object(body) or {}).get("messages")
+        last = messages[-1] if isinstance(messages, list) and messages else None
+        if not isinstance(last, dict) or last.get("role") != "user":
+            return []
+        content = last.get("content")
+        blocks = content if isinstance(content, list) else []
+        texts = [text_of(b.get("content")) for b in blocks
+                 if isinstance(b, dict) and b.get("type") == "tool_result"]
+        return [t for t in texts if t is not None]
 
     def response(self, body: bytes) -> Observation:
         message = _object(body)

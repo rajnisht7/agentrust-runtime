@@ -32,6 +32,20 @@ class Observation:
     tools: list[RequestedTool] = field(default_factory=list)
     input_tokens: int | None = None
     output_tokens: int | None = None
+    #: The tool results the request handed back in its last turn, as text.
+    returned: list[str] = field(default_factory=list)
+
+
+def text_of(content: Any) -> str | None:
+    """A tool result's content as the text the model gets: a string as it is,
+    a list of parts as its text parts joined with newlines (as cMCP joins an MCP
+    result's text). None for anything else."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        return "\n".join(p for p in parts if isinstance(p, str))
+    return None
 
 
 class StreamObserver(Protocol):
@@ -52,6 +66,10 @@ class Adapter(Protocol):
 
     def request_model(self, body: bytes) -> str | None:
         """The model the request names, used when the response names none."""
+        ...
+
+    def request_returned(self, body: bytes) -> list[str]:
+        """The tool results the request hands back in its last turn, as text."""
         ...
 
     def response(self, body: bytes) -> Observation:

@@ -69,6 +69,10 @@ class ModelEdge:
                 if hashed:
                     provenance[f"/body/requested_tools/{i}/tool"] = "derived"
                 body["requested_tools"].append({"tool": name, "args": self._args(tool.args)})
+        if seen.returned:
+            # Under the run's key, as cMCP commits a result: equal text, equal commitment.
+            body["returned"] = [self._commit.bytes(t.encode("utf-8", "surrogatepass"))
+                                for t in seen.returned[:256]]
         usage = {
             k: v
             for k, v in (("input_tokens", seen.input_tokens), ("output_tokens", seen.output_tokens))

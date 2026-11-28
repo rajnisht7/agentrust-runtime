@@ -157,8 +157,11 @@ export function App() {
               ))}
           </div>
         )}
+        <div className="relative min-h-0 flex-1">
         {group && whole && (
-          <div className="min-h-0 flex-1">
+          // Over the run's view rather than instead of it: the run's graph stays
+          // laid out (only invisible), so it is drawn at its real size when shown.
+          <div className="absolute inset-0 z-10 bg-white dark:bg-neutral-950">
             {group.state === "done"
               ? <GroupView runs={group.runs} check={group} titleOf={titleFor}
                            onOpenRun={(name) => {
@@ -169,7 +172,8 @@ export function App() {
               : <p className="p-6 text-sm text-neutral-500">{group.state === "checking" ? "Reading the group…" : "The group could not be read."}</p>}
           </div>
         )}
-        <div className={`relative min-h-0 flex-1 ${group && whole ? "hidden" : ""}`}>
+        <div className={`absolute inset-0 ${group && whole ? "invisible" : ""}`}
+             aria-hidden={group && whole ? true : undefined}>
         {views.length ? views.map((v) => (
           <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
@@ -183,6 +187,7 @@ export function App() {
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.
           </p>
         )}
+        </div>
         </div>
       </main>
     </div>

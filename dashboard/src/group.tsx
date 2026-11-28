@@ -3,7 +3,7 @@ import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } 
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  askedBy, describe, LANE_ORDER, layout, verify, view,
+  askedBy, describe, labelled, LANE_ORDER, layout, verify, view,
   type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
@@ -104,9 +104,12 @@ export async function groupAnalysis(runs: RunData[], hide: ReadonlySet<string> =
     ...n, signals: fromViews.get(n.digest)?.signals ?? [], reasons: fromViews.get(n.digest)?.reasons ?? [],
   }));
   const kind = new Map(digests.map((d, i) => [d, (blocks[i] as Block).kind]));
-  const links: Link[] = laid.links.map((l) => (handover.has(`${l.from}>${l.to}`)
-    ? { ...l, label: kind.get(l.from) === "run_end" ? "handed back" : "handed over" } : l));
-  for (const v of views) links.push(...v.links.filter((l) => l.type === "gap" || l.type === "derived"));
+  const links: Link[] = labelled(laid.links.map((l) => (handover.has(`${l.from}>${l.to}`)
+    ? { ...l, label: kind.get(l.from) === "run_end" ? "handed back" : "handed over" }
+    : l)), (d) => signed.get(d));
+  for (const v of views) {
+    links.push(...v.links.filter((l) => l.type === "gap" || l.type === "derived" || l.via === "body"));
+  }
   const first = verified[0] as Verified;
   return {
     analysis: { ...first, open: verified.some((v) => v.open), lanes: laid.lanes, nodes, links },

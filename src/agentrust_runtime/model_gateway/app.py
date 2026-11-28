@@ -169,6 +169,7 @@ def create_app(
             await upstream_response.aclose()
         seen = adapter.response(data)
         seen.model = seen.model or adapter.request_model(body)
+        seen.returned = adapter.request_returned(body)
         try:
             await asyncio.to_thread(edge.record, body, data, seen, _since(started))
         except Exception:
@@ -207,6 +208,7 @@ async def _stream(
     def record() -> None:
         seen = observer.finish()
         seen.model = seen.model or adapter.request_model(request)
+        seen.returned = adapter.request_returned(request)
         edge.record(request, bytes(received), seen, _since(started))
 
     try:

@@ -32,7 +32,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
-from agentrust_trace.edge import ATTESTATION, RunContext, Sink, open_edge
+from agentrust_trace.edge import ATTESTATION, RunContext, Sink, committer_for, open_edge
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 #: An agent name, as `agent:<name>` in a credential's scope and on the command line.
@@ -126,6 +126,9 @@ class DelegationEdge:
         self.token: str = settings["token"]
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
+        # Commitments under the run's key, so they equal cMCP's for the same
+        # arguments and answer (and kept, when the run keeps content).
+        self._commit = committer_for(run)
         # The quick tier attests nothing: this edge's key was made for the run.
         self._live = open_edge(run, "ca2a", sink=sink, timer=timer, ext={ATTESTATION: "none"})
 
@@ -145,9 +148,13 @@ class DelegationEdge:
         if not isinstance(task, str) or not task.strip():
             return False, "the task is empty"
         credential = self.chain[-1].credential_id
-        given = {"scope": self.scope} if self.scope else {}
-        payload = json.dumps({"task": task, "parent": {"run": self.run_id,
-                                                       "credential": credential}, **given})
+        # The agent.delegate call's arguments, as cMCP commits them.
+        given: dict[str, Any] = {"args": self._commit.json({"agent": agent, "task": task})}
+        if self.scope:
+            given["scope"] = self.scope
+        parent = {"run": self.run_id, "credential": credential}
+        payload = json.dumps({"task": task, "parent": parent,
+                              **({"scope": self.scope} if self.scope else {})})
         try:
             reply = send_task(url, self.chain, capability(agent), uuid.uuid4().hex,
                               holder_key=self.holder, payload=payload.encode("utf-8"))
@@ -170,6 +177,8 @@ class DelegationEdge:
             return False, f"{agent}'s run {child_run} did not end within the wait"
         self._live.append("delegation_result", {
             "child_run": child_run, "child_end": ended["child_end"], "outcome": ended["outcome"],
+            # The answer as the tool returns it, which cMCP commits as its result.
+            "result": self._commit.bytes(ended["answer"].encode("utf-8", "surrogatepass")),
         }, parents=[block_digest(handed)])
         return ended["outcome"] == "completed", ended["answer"]
 

@@ -19,6 +19,7 @@ from agentrust_runtime.model_gateway.observe import (
     Observation,
     RequestedTool,
     StreamObserver,
+    text_of,
 )
 
 
@@ -29,6 +30,18 @@ class ChatCompletionsAdapter:
         value = _object(body)
         model = value.get("model") if value is not None else None
         return model if isinstance(model, str) and model else None
+
+    def request_returned(self, body: bytes) -> list[str]:
+        """The tool messages at the end of the conversation, in order."""
+        messages = _list((_object(body) or {}).get("messages"))
+        texts: list[str] = []
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                break
+            text = text_of(message.get("content"))
+            if text is not None:
+                texts.insert(0, text)
+        return texts
 
     def response(self, body: bytes) -> Observation:
         completion = _object(body)

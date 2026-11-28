@@ -78,6 +78,9 @@ export interface Link {
    * missing blocks, a missed heartbeat, a silence. */
   type: "chain" | "parent" | "gap" | "derived";
   label?: string;
+  /** A signed link carried in a block's body rather than its parents (an
+   * approval naming what it approves). */
+  via?: "body";
   severity?: Severity;
 }
 
@@ -466,7 +469,8 @@ export function askedBy(digests: string[], blocks: Block[]): Map<string, string>
       for (const t of b.body.requested_tools as { tool?: unknown; args?: unknown }[]) {
         if (typeof t.tool === "string" && typeof t.args === "string") requests.push({ digest: d, tool: t.tool, args: t.args });
       }
-    } else if (b.kind === "tool_call" && typeof b.body?.tool === "string" && typeof b.body?.args === "string") {
+    } else if ((b.kind === "tool_call" || b.kind === "policy_decision")
+               && typeof b.body?.tool === "string" && typeof b.body?.args === "string") {
       calls.push({ digest: d, tool: b.body.tool, args: b.body.args });
     }
   }
@@ -480,6 +484,66 @@ export function askedBy(digests: string[], blocks: Block[]): Map<string, string>
     }
   }
   return pairs;
+}
+
+/**
+ * What flows between blocks beyond each edge's own order, each link saying what
+ * it rests on. Derived (dashed) links rest on equal commitments: every edge of a
+ * run commits under the run's one key, so equal content gives equal commitments
+ * (behavior-trace RFC, "Equal commitments"). Signed ones rest on a block's body.
+ */
+export function flows(digests: string[], blocks: Block[]): Link[] {
+  const out: Link[] = [];
+  for (const [call, model] of askedBy(digests, blocks)) {
+    out.push({ from: model, to: call, type: "derived", label: "asked for" });
+  }
+  const results = new Map<string, string[]>();
+  const calls = new Map<string, string[]>();
+  blocks.forEach((b, i) => {
+    const d = digests[i] as string;
+    if (b.kind === "tool_result" && typeof b.body?.result === "string") {
+      results.set(b.body.result, [...(results.get(b.body.result) ?? []), d]);
+    }
+    if (b.kind === "tool_call" && typeof b.body?.args === "string") {
+      calls.set(b.body.args, [...(calls.get(b.body.args) ?? []), d]);
+    }
+  });
+  blocks.forEach((b, i) => {
+    const d = digests[i] as string;
+    if (b.kind === "model_call" && Array.isArray(b.body?.returned)) {
+      for (const r of new Set(b.body.returned as unknown[])) {
+        for (const from of results.get(String(r)) ?? []) {
+          out.push({ from, to: d, type: "derived", label: "handed back to the model" });
+        }
+      }
+    }
+    if (b.kind === "delegation" && typeof b.body?.args === "string") {
+      for (const from of calls.get(b.body.args) ?? []) {
+        out.push({ from, to: d, type: "derived", label: "hands to another agent" });
+      }
+    }
+    if (b.kind === "delegation_result" && typeof b.body?.result === "string") {
+      for (const to of results.get(b.body.result) ?? []) {
+        out.push({ from: d, to, type: "derived", label: "answer returned" });
+      }
+    }
+    if (b.kind === "approval" && typeof b.body?.approves === "string" && digests.includes(b.body.approves)) {
+      out.push({ from: b.body.approves, to: d, type: "parent", via: "body", label: String(b.body.decision ?? "approval") });
+    }
+  });
+  return out;
+}
+
+/** Signed links say what they are where the kinds they join tell it. */
+export function labelled(links: Link[], blockOf: (digest: string) => Block | undefined): Link[] {
+  return links.map((l) => {
+    if (l.label || (l.type !== "chain" && l.type !== "parent")) return l;
+    const [from, to] = [blockOf(l.from)?.kind, blockOf(l.to)?.kind];
+    if (from === "tool_call" && to === "tool_result") return { ...l, label: "result" };
+    if (from === "delegation" && to === "delegation_result") return { ...l, label: "outcome" };
+    if (from === "policy_decision" || to === "policy_decision") return { ...l, label: "decision" };
+    return l;
+  });
 }
 
 export interface EdgeTrust {
@@ -584,8 +648,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
   const keep = new Set([...verified.incidents.flatMap((i) => (i.block ? [i.block] : [])),
                         ...gaps.flatMap((g) => [g.from, g.to])]);
   const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep);
-  const asked = [...askedBy(verified.digests, verified.blocks)].map(([call, model]): Link => (
-    { from: model, to: call, type: "derived", label: "asked for (same arguments)" }));
+  const byDigest = new Map(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
   const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
   const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
   return {
@@ -593,7 +656,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
     lanes,
     nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest),
                                 reasons: reasons.get(n.digest) ?? [] })),
-    links: [...links, ...gaps, ...asked],
+    links: [...labelled(links, (d) => byDigest.get(d)), ...gaps, ...flows(verified.digests, verified.blocks)],
   };
 }
 

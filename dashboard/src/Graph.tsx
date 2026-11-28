@@ -148,6 +148,23 @@ function LaneLabels({ lanes }: { lanes: string[] }) {
   );
 }
 
+/** What each kind of line means, kept in a corner of the graph. */
+function Legend() {
+  const line = (stroke: string, dash?: string) => (
+    <svg width="28" height="8" aria-hidden><line x1="0" y1="4" x2="28" y2="4" stroke={stroke} strokeWidth="2"
+      strokeDasharray={dash} /></svg>
+  );
+  return (
+    <div className="pointer-events-none absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/90 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/90"
+         data-testid="legend">
+      <div className="flex items-center gap-1">{line("#a3a3a3")} next on the same edge (signed)</div>
+      <div className="flex items-center gap-1">{line("#2563eb")} signed: a block names the other</div>
+      <div className="flex items-center gap-1">{line("#7c3aed", "6 4")} derived: the same content, committed by both</div>
+      <div className="flex items-center gap-1">{line("#b91c1c", "2 5")} a hole in the record, not a link</div>
+    </div>
+  );
+}
+
 /** Separates an agent's label from its edge in a group's lane names. */
 export const AGENT_SEP = " · ";
 const AGENT_COLOURS = ["#1d4ed8", "#b45309", "#047857", "#7c3aed", "#be123c", "#0e7490"];
@@ -303,10 +320,10 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       l.type === "derived"
         ? {
             // Derived, not signed: dashed, as the proposal draws derived links.
-            id: `derived:${l.from}>${l.to}`,
+            id: `derived:${l.from}>${l.to}:${l.label ?? ""}`,
             source: l.from,
             target: l.to,
-            label: "asked for",
+            label: l.label ?? "derived",
             labelStyle: { fontSize: 10, fill: "#7c3aed" },
             labelBgStyle: { fillOpacity: 0.85 },
             style: { stroke: "#7c3aed", strokeWidth: 1.5, strokeDasharray: "6 4" },
@@ -327,7 +344,13 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
             id: `${l.from}>${l.to}`,
             source: l.from,
             target: l.to,
-            style: { stroke: l.type === "chain" ? "#a3a3a3" : "#2563eb", strokeWidth: l.type === "chain" ? 1 : 1.5 },
+            // A signed link: grey for the next block on the same edge, blue for a
+            // link to another edge's block or another run's; labelled when the
+            // kinds it joins say what passed along it.
+            ...(l.label ? { label: l.label, labelStyle: { fontSize: 10, fill: "#1d4ed8" },
+                            labelBgStyle: { fillOpacity: 0.85 } } : {}),
+            style: { stroke: l.type === "chain" && !l.label ? "#a3a3a3" : "#2563eb",
+                     strokeWidth: l.label ? 1.75 : l.type === "chain" ? 1 : 1.5 },
           });
     // A short run is fitted whole; a longer one opens on the chosen step.
     const near = within.length <= 40 && !opening ? within
@@ -345,6 +368,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     <div className="flex h-full">
     <LaneLabels lanes={analysis.lanes} />
     <div className="relative h-full min-w-0 flex-1" data-testid="graph">
+      <Legend />
       {shown && (
         <p className="absolute left-2 top-2 z-20 rounded bg-white/90 px-2 py-1 text-xs text-neutral-600 shadow dark:bg-neutral-900/90 dark:text-neutral-300"
            data-testid="graph-window">

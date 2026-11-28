@@ -98,6 +98,28 @@ def test_a_buffered_tool_request_commits_its_input(gateway):
     ]
 
 
+def test_tool_results_handed_back_are_committed_as_text(gateway):
+    """Each tool_result in the last user turn, as the text cMCP commits for it."""
+    url, run = gateway()
+    body = _request("fake-text")
+    body["messages"] = [
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant",
+         "content": [{"type": "tool_use", "id": "a", "name": "w", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "sunny"},
+            {"type": "tool_result", "tool_use_id": "b",
+             "content": [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}]},
+            {"type": "text", "text": "and?"},
+        ]},
+    ]
+    httpx.post(url + "/v1/messages", content=json.dumps(body).encode(), headers=HEADERS, timeout=30)
+    [call] = run.calls()
+    assert call["body"]["returned"] == [_commit(run, b"sunny"), _commit(run, b"line 1\nline 2")]
+    _post(url, "fake-text")  # a turn that hands nothing back records none
+    assert "returned" not in run.calls()[1]["body"]
+
+
 def test_an_error_response_is_passed_on_and_recorded(gateway):
     url, run = gateway()
     response = _post(url, "fake-error")

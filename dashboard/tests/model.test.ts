@@ -6,6 +6,7 @@ import {
   EXPORT_FORMAT,
   exportIncidents,
   fields,
+  flows,
   incidentsOf,
   layout,
   quietGaps,
@@ -261,9 +262,33 @@ group("layout", () => {
     const a = await analyse(run());
     const result = a.nodes.find((n) => n.block.kind === "tool_result")!;
     const call = a.nodes.find((n) => n.block.kind === "tool_call")!;
-    expect(a.links).toContainEqual({ from: call.digest, to: result.digest, type: "chain" });
+    // Signed, and labelled by the kinds it joins.
+    expect(a.links).toContainEqual({ from: call.digest, to: result.digest, type: "chain", label: "result" });
     const end = a.nodes.find((n) => n.block.kind === "run_end")!;
     expect(a.links.filter((l) => l.to === end.digest && l.type === "parent").length).toBeGreaterThan(0);
+  });
+
+  it("derives what flows between blocks from equal commitments, each link saying so", () => {
+    const c = (n: number) => `hmac-sha256:${String(n).padStart(64, "0")}`;
+    const b = (kind: string, edge: string, seq: number, body: Record<string, unknown>) =>
+      ({ kind, edge, seq, prev: null, parents: [], t: { observed_at: seq }, body }) as unknown as Block;
+    const blocks = [
+      b("model_call", "model-gateway", 0, { requested_tools: [{ tool: "agent_delegate", args: c(1) }] }),
+      b("tool_call", "cmcp", 0, { tool: "agent.delegate", args: c(1) }),
+      b("delegation", "ca2a", 0, { args: c(1) }),
+      b("delegation_result", "ca2a", 1, { result: c(2) }),
+      b("tool_result", "cmcp", 1, { tool: "agent.delegate", result: c(2) }),
+      b("model_call", "model-gateway", 1, { returned: [c(2)] }),
+      b("approval", "wrapper", 1, { approves: "d1", decision: "approved" }),
+    ];
+    const digests = ["d0", "d1", "d2", "d3", "d4", "d5", "d6"];
+    expect(flows(digests, blocks).map((l) => [l.from, l.to, l.type, l.label])).toEqual([
+      ["d0", "d1", "derived", "asked for"],
+      ["d1", "d2", "derived", "hands to another agent"],
+      ["d3", "d4", "derived", "answer returned"],
+      ["d4", "d5", "derived", "handed back to the model"],
+      ["d1", "d6", "parent", "approved"],
+    ]);
   });
 
   it("puts each block's reasons on its node", async () => {
