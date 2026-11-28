@@ -3,7 +3,7 @@ import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } 
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  askedBy, describe, labelled, LANE_ORDER, layout, verify, view,
+  askedBy, causes, describe, labelled, LANE_ORDER, layout, verify, view,
   type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
@@ -98,7 +98,7 @@ export async function groupAnalysis(runs: RunData[], hide: ReadonlySet<string> =
   const laid = layout(digests, blocks, hide, keep, (a, b) => {
     const [x, y] = [place(a), place(b)];
     return x[0] - y[0] || x[1] - y[1] || a.localeCompare(b);
-  });
+  }, causes(views.flatMap((v) => v.links)));
   const fromViews = new Map(views.flatMap((v) => v.nodes.map((n) => [n.digest, n] as const)));
   const nodes: Node[] = laid.nodes.map((n) => ({
     ...n, signals: fromViews.get(n.digest)?.signals ?? [], reasons: fromViews.get(n.digest)?.reasons ?? [],

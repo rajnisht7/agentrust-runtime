@@ -291,6 +291,20 @@ group("layout", () => {
     ]);
   });
 
+  it("places a derived effect after its cause, unless the signed order says otherwise", () => {
+    const b = (edge: string, seq: number, prev: string | null) =>
+      ({ kind: "x", edge, seq, prev, parents: [], t: { observed_at: seq }, body: {} }) as unknown as Block;
+    // s0 starts; a0, a1 on one edge; c0 on another, signed only after s0.
+    const digests = ["s0", "a0", "a1", "c0"];
+    const blocks = [b("wrapper", 0, null), b("a", 0, "s0"), b("a", 1, "a0"), b("c", 0, "s0")];
+    const rankOf = (after: Map<string, string[]>) => new Map(
+      layout(digests, blocks, new Set(), new Set(), undefined, after).nodes.map((n) => [n.digest, n.rank]));
+    expect(rankOf(new Map()).get("c0")).toBe(1); // signed links alone: right after the start
+    expect(rankOf(new Map([["c0", ["a1"]]])).get("c0")).toBe(3); // after its cause
+    // A hint that contradicts the signed order (a1 is signed after a0) is dropped.
+    expect(rankOf(new Map([["a0", ["a1"]]])).get("a0")).toBe(1);
+  });
+
   it("puts each block's reasons on its node", async () => {
     const a = await analyse(run({}, denyBundle));
     const denial = a.nodes.find((n) => n.block.body.decision === "deny")!;

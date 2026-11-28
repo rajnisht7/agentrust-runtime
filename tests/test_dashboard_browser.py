@@ -407,7 +407,11 @@ def test_details_show_what_each_block_did_from_checked_content(page: Any,
         assert "after its call (cmcp's clock)" in result
         steps = page.get_by_test_id("steps").inner_text()
         assert 'weather.get(city: "Paris", days: 3): allow' in steps
-        assert page.locator(".react-flow__edge-text", has_text="asked for").count() == 1
+        # A line's words show for the box looked at, so they do not pile up.
+        steps_list = page.get_by_test_id("steps")
+        steps_list.get_by_text('weather.get(city: "Paris", days: 3): allow').click()
+        asked = page.locator(".react-flow__edge-text", has_text="asked for")
+        sync_api.expect(asked).to_have_count(1)
     finally:
         stop()
     assert page.problems == []
@@ -1140,11 +1144,15 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         # Every flow between the two agents is a labelled line: cMCP's call hands
         # the task on (same arguments), the delegation names the child (signed),
         # the child's end comes back (signed) and its answer is the call's result.
+        # Each line in its flow's colour, its words hidden until a box is looked
+        # at, or all of them with the legend's option.
+        assert group.locator("g.react-flow__edge text").all_text_contents() == []
+        group.get_by_test_id("all-labels").check()
         drawn = group.locator("g.react-flow__edge text").all_text_contents()
         for label in ("hands to another agent", "handed over", "handed back", "answer returned",
                       "result", "outcome"):
             assert label in drawn, (label, drawn)
-        assert group.get_by_test_id("legend").is_visible()
+        group.get_by_test_id("all-labels").uncheck()
         steps = group.get_by_test_id("group-steps")
         # Hand-overs name the agents; with Details, what each was asked.
         sync_api.expect(steps).to_contain_text("handed a task to worker")

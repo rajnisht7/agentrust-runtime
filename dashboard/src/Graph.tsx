@@ -16,7 +16,7 @@ import {
   useViewport,
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { describe, type Analysis, type Node } from "./model";
+import { describe, type Analysis, type Link, type Node } from "./model";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -148,19 +148,51 @@ function LaneLabels({ lanes }: { lanes: string[] }) {
   );
 }
 
+/** Each kind of flow in its colour, so a line says what it is without words. */
+const FLOWS: [string, string][] = [
+  ["asked for", "#7c3aed"],
+  ["result", "#2563eb"],
+  ["handed back to the model", "#059669"],
+  ["hands to another agent", "#ea580c"],
+  ["handed over", "#ea580c"],
+  ["handed back", "#0891b2"],
+  ["answer returned", "#0891b2"],
+  ["outcome", "#c2410c"],
+];
+const FLOW_COLOUR = new Map(FLOWS);
+
+function flowColour(l: Link): string {
+  if (l.label && FLOW_COLOUR.has(l.label)) return FLOW_COLOUR.get(l.label) as string;
+  if (l.via === "body") return "#ca8a04"; // an approval
+  if (l.type === "derived") return "#7c3aed";
+  return l.type === "chain" ? "#a3a3a3" : "#2563eb";
+}
+
 /** What each kind of line means, kept in a corner of the graph. */
-function Legend() {
+function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels: (v: boolean) => void }) {
   const line = (stroke: string, dash?: string) => (
-    <svg width="28" height="8" aria-hidden><line x1="0" y1="4" x2="28" y2="4" stroke={stroke} strokeWidth="2"
+    <svg width="24" height="8" aria-hidden><line x1="0" y1="4" x2="24" y2="4" stroke={stroke} strokeWidth="2.5"
       strokeDasharray={dash} /></svg>
   );
+  const seen = [["asked for", "#7c3aed", true], ["result", "#2563eb", false],
+                ["handed back to the model", "#059669", true], ["hand-off to another agent", "#ea580c", false],
+                ["answer back from it", "#0891b2", false]] as const;
   return (
-    <div className="pointer-events-none absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/90 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/90"
+    <div className="absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
          data-testid="legend">
-      <div className="flex items-center gap-1">{line("#a3a3a3")} next on the same edge (signed)</div>
-      <div className="flex items-center gap-1">{line("#2563eb")} signed: a block names the other</div>
-      <div className="flex items-center gap-1">{line("#7c3aed", "6 4")} derived: the same content, committed by both</div>
-      <div className="flex items-center gap-1">{line("#b91c1c", "2 5")} a hole in the record, not a link</div>
+      {seen.map(([text, colour, derived]) => (
+        <div key={text} className="flex items-center gap-1">{line(colour, derived ? "6 4" : undefined)} {text}</div>
+      ))}
+      <div className="mt-1 flex items-center gap-1 border-t border-neutral-200 pt-1 dark:border-neutral-800">
+        {line("#525252")} signed {line("#525252", "6 4")} derived (same content)
+      </div>
+      <div className="flex items-center gap-1">{line("#a3a3a3")} next on the same edge</div>
+      <div className="flex items-center gap-1">{line("#b91c1c", "2 5")} a hole in the record</div>
+      <label className="mt-1 flex items-center gap-1 border-t border-neutral-200 pt-1 dark:border-neutral-800">
+        <input type="checkbox" checked={allLabels} onChange={(e) => setAllLabels(e.target.checked)}
+               data-testid="all-labels" />
+        every line's words (else: hover or choose a box)
+      </label>
     </div>
   );
 }
@@ -178,7 +210,8 @@ export const GRAPH_LIMIT = 600;
 const WINDOW = 150;
 /** Steps either side of the chosen one that the view opens on, at a readable zoom. */
 const FOCUS = 3;
-const X = 200;
+// Columns wide enough that a line's words fit between two boxes.
+const X = 250;
 const Y = 110;
 const KIND_COLOUR: Record<string, string> = {
   run_start: "#737373",
@@ -316,42 +349,37 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         },
       };
     });
-    const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) =>
-      l.type === "derived"
-        ? {
-            // Derived, not signed: dashed, as the proposal draws derived links.
-            id: `derived:${l.from}>${l.to}:${l.label ?? ""}`,
-            source: l.from,
-            target: l.to,
-            label: l.label ?? "derived",
-            labelStyle: { fontSize: 10, fill: "#7c3aed" },
-            labelBgStyle: { fillOpacity: 0.85 },
-            style: { stroke: "#7c3aed", strokeWidth: 1.5, strokeDasharray: "6 4" },
-          }
-        : l.type === "gap"
-        ? {
-            // Not a link: a hole in the record, drawn dotted and labelled so it is
-            // never mistaken for one.
-            id: `gap:${l.from}>${l.to}:${l.label}`,
-            source: l.from,
-            target: l.to,
-            label: l.label,
-            labelStyle: { fontSize: 11, fill: GAP_COLOUR[l.severity ?? "info"] },
-            labelBgStyle: { fillOpacity: 0.9 },
-            style: { stroke: GAP_COLOUR[l.severity ?? "info"], strokeWidth: 2, strokeDasharray: "2 5" },
-          }
-        : {
-            id: `${l.from}>${l.to}`,
-            source: l.from,
-            target: l.to,
-            // A signed link: grey for the next block on the same edge, blue for a
-            // link to another edge's block or another run's; labelled when the
-            // kinds it joins say what passed along it.
-            ...(l.label ? { label: l.label, labelStyle: { fontSize: 10, fill: "#1d4ed8" },
-                            labelBgStyle: { fillOpacity: 0.85 } } : {}),
-            style: { stroke: l.type === "chain" && !l.label ? "#a3a3a3" : "#2563eb",
-                     strokeWidth: l.label ? 1.75 : l.type === "chain" ? 1 : 1.5 },
-          });
+    const startDigests = new Set(analysis.nodes.filter((n) => n.block.kind === "run_start").map((n) => n.digest));
+    const edges: Edge[] = analysis.links.filter((l) => inWindow.has(l.from) && inWindow.has(l.to)).map((l) => {
+      if (l.type === "gap") {
+        // Not a link: a hole in the record, drawn dotted and always labelled so
+        // it is never mistaken for one.
+        return {
+          id: `gap:${l.from}>${l.to}:${l.label}`,
+          source: l.from,
+          target: l.to,
+          label: l.label,
+          labelStyle: { fontSize: 11, fill: GAP_COLOUR[l.severity ?? "info"] },
+          labelBgStyle: { fillOpacity: 0.95 },
+          style: { stroke: GAP_COLOUR[l.severity ?? "info"], strokeWidth: 2, strokeDasharray: "2 5" },
+        };
+      }
+      // A signed link is solid, a derived one (equal commitments) dashed; each
+      // kind of flow has its colour, and its words show where the viewer looks.
+      const colour = flowColour(l);
+      // An edge's first block names the run's start: signed, but it says only
+      // "this edge took part", so it is drawn faint, out of the way.
+      const fromStart = l.type === "chain" && startDigests.has(l.from);
+      return {
+        id: `${l.type}:${l.from}>${l.to}:${l.label ?? ""}`,
+        source: l.from,
+        target: l.to,
+        data: { text: l.label ?? null },
+        style: { stroke: colour, strokeWidth: l.type === "chain" && !l.label ? 1 : 1.75,
+                 ...(fromStart ? { opacity: 0.3 } : {}),
+                 ...(l.type === "derived" ? { strokeDasharray: "6 4" } : {}) },
+      };
+    });
     // A short run is fitted whole; a longer one opens on the chosen step.
     const near = within.length <= 40 && !opening ? within
       : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
@@ -363,12 +391,37 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     return { nodes, edges, shown, focus };
   }, [analysis, selected, highlight, sizes, onResize, opening, textOf]);
 
+  const [pointed, setPointed] = useState<string | null>(null);
+  const [allLabels, setAllLabels] = useState(false);
+  const looking = pointed ?? selected;
+  const shownEdges = useMemo(() => edges.map((e) => {
+    if (e.id.startsWith("gap:")) return e;
+    const text = (e.data as { text: string | null } | undefined)?.text ?? null;
+    const touching = looking !== null && (e.source === looking || e.target === looking);
+    const faint = e.style?.opacity === 0.3;
+    const stroke = (e.style?.stroke as string | undefined) ?? "#a3a3a3";
+    return {
+      ...e,
+      ...(text && (touching || allLabels) ? {
+        label: text,
+        labelStyle: { fontSize: 11, fontWeight: 600, fill: stroke },
+        labelBgStyle: { fill: "#ffffff", fillOpacity: 0.95 },
+        labelBgPadding: [4, 2] as [number, number],
+        labelBgBorderRadius: 3,
+      } : {}),
+      // Lines of the box looked at come forward; the rest step back.
+      zIndex: touching ? 1001 : 0,
+      // A faint line stays faint (an edge's first block naming the run's start).
+      style: { ...e.style, strokeWidth: touching && !faint ? 2.75 : e.style?.strokeWidth,
+               opacity: faint ? 0.3 : touching ? 1 : looking !== null ? 0.2 : 1 },
+    };
+  }), [edges, looking, allLabels]);
   return (
     <ReactFlowProvider>
     <div className="flex h-full">
     <LaneLabels lanes={analysis.lanes} />
     <div className="relative h-full min-w-0 flex-1" data-testid="graph">
-      <Legend />
+      <Legend allLabels={allLabels} setAllLabels={setAllLabels} />
       {shown && (
         <p className="absolute left-2 top-2 z-20 rounded bg-white/90 px-2 py-1 text-xs text-neutral-600 shadow dark:bg-neutral-900/90 dark:text-neutral-300"
            data-testid="graph-window">
@@ -377,14 +430,20 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         </p>
       )}
       {/* Fitted when the run opens, heartbeats are shown or hidden, or the window moves. */}
-      <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={edges} nodeTypes={NODE_TYPES}
+      <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={shownEdges} nodeTypes={NODE_TYPES}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodesChange={onNodesChange}
         onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
-        onNodeMouseEnter={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
+        onNodeMouseEnter={(e, n) => {
+          setPointed(n.id);
+          onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY);
+        }}
         onNodeMouseMove={(e, n) => onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY)}
-        onNodeMouseLeave={() => onHover?.(null, 0, 0)}
+        onNodeMouseLeave={() => {
+          setPointed(null);
+          onHover?.(null, 0, 0);
+        }}
         proOptions={{ hideAttribution: true }}>
         <Background />
         <Controls showInteractive={false} />

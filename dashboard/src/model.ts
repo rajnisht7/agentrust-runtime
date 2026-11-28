@@ -227,6 +227,10 @@ export function layout(
   hide: ReadonlySet<string> = new Set(),
   keep: ReadonlySet<string> = new Set(),
   compare: (a: string, b: string) => number = laneCompare,
+  /** Blocks to place after others (a derived cause before its effect): for the
+   * columns only, never drawn as links, and dropped if they would contradict
+   * the signed order. */
+  after: ReadonlyMap<string, readonly string[]> = new Map(),
 ): { lanes: string[]; nodes: Omit<Node, "signals" | "reasons">[]; links: Link[] } {
   const byDigest = new Map<string, Block>();
   digests.forEach((d, i) => {
@@ -270,30 +274,38 @@ export function layout(
     for (const p of b.parents ?? []) if (all.has(p) && p !== d) out.push([p, "parent"]);
     return out;
   };
+  const soft = (d: string) => (after.get(d) ?? []).filter((t) => all.has(t) && t !== d);
   // Order every block so a block comes after all it links to (Kahn's algorithm,
-  // iterative: a chain can be 100,000 blocks long).
-  const waiting = new Map<string, number>();
-  const dependents = new Map<string, string[]>();
-  for (const d of all.keys()) {
-    const out = outgoing(d);
-    waiting.set(d, out.length);
-    for (const [to] of out) {
-      const list = dependents.get(to);
-      if (list) list.push(d);
-      else dependents.set(to, [d]);
+  // iterative: a chain can be 100,000 blocks long), and after what it is placed
+  // after, unless that contradicts the signed links (then without it).
+  const sort = (withSoft: boolean) => {
+    const waiting = new Map<string, number>();
+    const dependents = new Map<string, string[]>();
+    for (const d of all.keys()) {
+      const out = [...outgoing(d).map(([to]) => to), ...(withSoft ? soft(d) : [])];
+      waiting.set(d, out.length);
+      for (const to of out) {
+        const list = dependents.get(to);
+        if (list) list.push(d);
+        else dependents.set(to, [d]);
+      }
     }
-  }
-  const order: string[] = [];
-  const ready = [...all.keys()].filter((d) => waiting.get(d) === 0);
-  while (ready.length) {
-    const d = ready.pop() as string;
-    order.push(d);
-    for (const next of dependents.get(d) ?? []) {
-      const left = (waiting.get(next) as number) - 1;
-      waiting.set(next, left);
-      if (left === 0) ready.push(next);
+    const sorted: string[] = [];
+    const ready = [...all.keys()].filter((d) => waiting.get(d) === 0);
+    while (ready.length) {
+      const d = ready.pop() as string;
+      sorted.push(d);
+      for (const next of dependents.get(d) ?? []) {
+        const left = (waiting.get(next) as number) - 1;
+        waiting.set(next, left);
+        if (left === 0) ready.push(next);
+      }
     }
-  }
+    return { sorted, dependents };
+  };
+  let { sorted: order, dependents } = sort(after.size > 0);
+  const useSoft = after.size > 0 && order.length === all.size;
+  if (after.size > 0 && !useSoft) ({ sorted: order, dependents } = sort(false));
   const placed = new Set(order);
   for (const d of all.keys()) if (!placed.has(d)) order.push(d); // only a malformed run
   // Links between visible blocks, passing through hidden ones.
@@ -312,7 +324,8 @@ export function layout(
     const list = [...targets];
     reach.set(d, list);
     if (!visible(d)) continue;
-    rank.set(d, Math.max(-1, ...list.map(([t]) => rank.get(t) ?? -1)) + 1);
+    const placedAfter = useSoft ? soft(d).map((t) => rank.get(t) ?? -1) : [];
+    rank.set(d, Math.max(-1, ...list.map(([t]) => rank.get(t) ?? -1), ...placedAfter) + 1);
     const gap = missing.get(d);
     for (const [t, type] of list) {
       links.push(type === "gap" ? { from: t, to: d, type, label: gap?.label, severity: "failure" } : { from: t, to: d, type });
@@ -534,6 +547,13 @@ export function flows(digests: string[], blocks: Block[]): Link[] {
   return out;
 }
 
+/** Derived flows as placement: each effect after its cause. */
+export function causes(links: Link[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const l of links) if (l.type === "derived") out.set(l.to, [...(out.get(l.to) ?? []), l.from]);
+  return out;
+}
+
 /** Signed links say what they are where the kinds they join tell it. */
 export function labelled(links: Link[], blockOf: (digest: string) => Block | undefined): Link[] {
   return links.map((l) => {
@@ -647,7 +667,9 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
   const gaps = quietGaps(verified.report, verified.digests, verified.blocks);
   const keep = new Set([...verified.incidents.flatMap((i) => (i.block ? [i.block] : [])),
                         ...gaps.flatMap((g) => [g.from, g.to])]);
-  const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep);
+  const flowing = flows(verified.digests, verified.blocks);
+  const { lanes, nodes, links } = layout(verified.digests, verified.blocks, hide, keep, laneCompare,
+                                         causes(flowing));
   const byDigest = new Map(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
   const reasons = new Map(verified.incidents.flatMap((i) => (i.block ? [[i.block, i.reasons] as const] : [])));
   const signals = ((verified.report?.signals ?? []) as Signal[]).filter((s) => typeof s.block === "string");
@@ -656,7 +678,7 @@ export function view(verified: Verified, hide: ReadonlySet<string> = new Set()):
     lanes,
     nodes: nodes.map((n) => ({ ...n, signals: signals.filter((s) => s.block === n.digest),
                                 reasons: reasons.get(n.digest) ?? [] })),
-    links: [...labelled(links, (d) => byDigest.get(d)), ...gaps, ...flows(verified.digests, verified.blocks)],
+    links: [...labelled(links, (d) => byDigest.get(d)), ...gaps, ...flowing],
   };
 }
 
