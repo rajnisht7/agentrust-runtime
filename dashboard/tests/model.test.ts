@@ -338,6 +338,23 @@ group("layout", () => {
     expect(failedBlock(b("run_end", "wrapper", { outcome: "completed", exit_code: 0 }))).toBe(false);
     expect(failedBlock(b("delegation_result", "ca2a", { outcome: "killed" }))).toBe(true);
     expect(failedBlock(b("tool_result", "cmcp", { status: "error" }))).toBe(true);
+    // A model call the provider answered with an error; one it answered.
+    const refused = b("model_call", "model-gateway", { model: "m", status: 429, error: true });
+    expect(failedBlock(refused)).toBe(true);
+    expect(describe(refused)).toBe("model m: error (HTTP 429)");
+    expect(failedBlock(b("model_call", "model-gateway", { model: "m", status: 200, error: false }))).toBe(false);
+    expect(describe(b("model_call", "model-gateway", { model: "m", status: 200, error: true }))).toBe("model m: error in its reply");
+    // A hand-off that started no run.
+    const refusedHandOff = b("delegation", "ca2a", { credential: "x" });
+    expect(failedBlock(refusedHandOff)).toBe(true);
+    expect(describe(refusedHandOff)).toBe("hand-off refused: no run started");
+    // An agent process that never ran: the end says why, from the same wrapper's lane.
+    const end = b("run_end", "wrapper", { outcome: "failed" });
+    const run = [b("run_start", "wrapper", { contract: "c", command: "c" }), stop, end];
+    expect(describe(end, run)).toBe("run ended: failed (the agent never ran: cmcp stopped while starting)");
+    expect(describe(end, run.slice(0, 1).concat(end))).toBe("run ended: failed (the agent never ran)");
+    // An agent run in process (no command) gives no exit and is not said to have never run.
+    expect(describe(end, [b("run_start", "wrapper", { contract: "c" }), end])).toBe("run ended: failed");
   });
 
   it("puts each block's reasons on its node", async () => {

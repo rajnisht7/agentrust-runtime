@@ -168,6 +168,7 @@ def create_app(
         finally:
             await upstream_response.aclose()
         seen = adapter.response(data)
+        seen.status, seen.error = status, status >= 400
         seen.model = seen.model or adapter.request_model(body)
         seen.returned = adapter.request_returned(body)
         try:
@@ -204,9 +205,12 @@ async def _stream(
     pending = b""
     held: list[bytes] = []
     attempted = False
+    broke = False
 
     def record() -> None:
         seen = observer.finish()
+        seen.status = response.status_code
+        seen.error = seen.error or broke or response.status_code >= 400
         seen.model = seen.model or adapter.request_model(request)
         seen.returned = adapter.request_returned(request)
         edge.record(request, bytes(received), seen, _since(started))
@@ -227,6 +231,7 @@ async def _stream(
             # The upstream broke off. Record what arrived; the client sees the
             # stream end without message_stop, which SDKs report as an error.
             logger.warning("model gateway: upstream stream failed: %s", exc)
+            broke = True
         if pending:
             held.append(pending)  # an unterminated last event, passed on as it came
         attempted = True

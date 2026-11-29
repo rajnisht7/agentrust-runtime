@@ -34,6 +34,10 @@ class Observation:
     output_tokens: int | None = None
     #: The tool results the request handed back in its last turn, as text.
     returned: list[str] = field(default_factory=list)
+    #: The provider's HTTP status, and whether it answered with an error (a
+    #: status of 400 or more, an error event in a stream, a stream cut off).
+    status: int | None = None
+    error: bool = False
 
 
 def text_of(content: Any) -> str | None:

@@ -83,6 +83,8 @@ def test_a_buffered_call_passes_through_and_is_signed(gateway):
         "request": _commit(run, sent),
         "response": _commit(run, response.content),
         "usage": {"input_tokens": 21, "output_tokens": 34},
+        "status": 200,
+        "error": False,
     }
     assert run.verify() == {"classification": "verified", "codes": []}
 
@@ -129,6 +131,7 @@ def test_an_error_response_is_passed_on_and_recorded(gateway):
     assert call["body"]["model"] == "fake-error"  # from the request: the response names none
     assert "usage" not in call["body"] and "requested_tools" not in call["body"]
     assert call["body"]["response"] == _commit(run, response.content)
+    assert (call["body"]["status"], call["body"]["error"]) == (400, True)
 
 
 def test_a_buffered_call_that_cannot_be_recorded_is_a_502(gateway):
@@ -154,6 +157,7 @@ def test_a_stream_passes_through_byte_for_byte(gateway, model):
     [call] = run.calls()
     assert call["body"]["response"] == _commit(run, upstream)
     assert call["body"]["usage"] == {"input_tokens": 21, "output_tokens": 34}
+    assert (call["body"]["status"], call["body"]["error"]) == (200, False)
     assert run.verify()["classification"] == "verified"
 
 
@@ -274,6 +278,8 @@ def test_an_upstream_error_event_is_passed_on_and_recorded(gateway):
     assert response.content == b"".join(fake_model.stream_events("fake-stream-error"))
     [call] = run.calls()
     assert call["body"]["model"] == "fake-stream-error"
+    # The status was 200; the error came in the stream.
+    assert (call["body"]["status"], call["body"]["error"]) == (200, True)
 
 
 def test_a_client_that_leaves_mid_stream_still_leaves_a_record(gateway):

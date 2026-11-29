@@ -225,10 +225,24 @@ export function howEnded(body: Record<string, unknown> | undefined): string | nu
   return null;
 }
 
+/** Why a failed run whose agent was a process gives no exit: the agent never
+ * ran (an edge stopped while starting, or its command could not start). Only
+ * the wrapper that started an agent process (run_start names its command)
+ * gives the agent's exit; the blocks are read in the same wrapper's lane. */
+function neverRan(end: Block, run: readonly Block[] | undefined): string | null {
+  if (!run || end.body?.outcome !== "failed") return null;
+  const mine = run.filter((b) => b.edge === end.edge);
+  if (!mine.some((b) => b.kind === "run_start" && b.body?.command !== undefined)) return null;
+  const stopped = mine.filter((b) => b.kind === "edge_stopped").map((b) => String(b.body?.edge));
+  return `the agent never ran${stopped.length ? `: ${stopped.join(", ")} stopped while starting` : ""}`;
+}
+
 /** A block that says something failed or ended badly: drawn with a red border. */
 export function failedBlock(b: Block): boolean {
   const body = b.body ?? {};
   return (b.kind === "tool_result" && body.status === "error")
+    || (b.kind === "model_call" && body.error === true)
+    || (b.kind === "delegation" && typeof body.child_run !== "string")
     || b.kind === "edge_stopped"
     || ((b.kind === "run_end" || b.kind === "delegation_result") && body.outcome !== "completed");
 }
@@ -763,15 +777,16 @@ export function readFile(name: string, value: unknown): RunData {
   return run;
 }
 
-/** One line for a block, in the step list. */
-export function describe(block: Block): string {
+/** One line for a block, in the step list. *run*, the blocks around it, lets
+ * a run's end say why it failed when the agent never ran. */
+export function describe(block: Block, run?: readonly Block[]): string {
   const body = block.body ?? {};
   const str = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
   switch (block.kind) {
     case "run_start":
       return body.parent ? "run started, delegated by another run" : "run started";
     case "run_end": {
-      const how = howEnded(body);
+      const how = howEnded(body) ?? neverRan(block, run);
       return `run ended: ${str(body.outcome)}${how ? ` (${how})` : ""}`;
     }
     case "edge_stopped": {
@@ -782,7 +797,9 @@ export function describe(block: Block): string {
       const asked = Array.isArray(body.requested_tools)
         ? body.requested_tools.map((t) => str((t as Record<string, unknown>)?.tool))
         : [];
-      return `model ${str(body.model)}${asked.length ? `, asks for ${asked.join(", ")}` : ""}`;
+      const error = body.error !== true ? ""
+        : typeof body.status === "number" && body.status >= 400 ? `: error (HTTP ${body.status})` : ": error in its reply";
+      return `model ${str(body.model)}${error}${asked.length ? `, asks for ${asked.join(", ")}` : ""}`;
     }
     case "tool_call":
       return `${str(body.tool)}: ${str(body.decision)}`;
@@ -791,7 +808,7 @@ export function describe(block: Block): string {
     case "policy_decision":
       return `${str(body.tool)}: ${str(body.decision)}`;
     case "delegation":
-      return body.child_run ? "handed a task to another run" : "a hand-off that started no run";
+      return body.child_run ? "handed a task to another run" : "hand-off refused: no run started";
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":

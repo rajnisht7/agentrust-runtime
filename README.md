@@ -48,6 +48,10 @@ For each run the wrapper:
    and the run report (verification and deviation signals);
 5. deletes the edge keys, so no one can add blocks to the run later.
 
+Each `model_call` gives the provider's HTTP `status` and whether it answered with an
+`error` (a status of 400 or more, an error event in a stream, or a stream that broke
+off); the verifier reports such a call as the info signal `model_error`.
+
 How processes ended is signed too. `run_end` gives the agent's `exit_code`, or the
 `exit_signal` that ended it. While the run goes on, the wrapper watches each edge's
 process; one that ends before the wrapper stops it (it crashed, or was stopped from

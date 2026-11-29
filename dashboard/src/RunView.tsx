@@ -185,6 +185,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
   const hide = useMemo(() => new Set(heartbeats ? [] : ["heartbeat"]), [heartbeats]);
   const analysis = useMemo(() => (verified ? view(verified, hide) : null), [verified, hide]);
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
+  const blocks = useMemo(() => analysis?.nodes.map((n) => n.block) ?? [], [analysis]);
   const available = served;
   // Details: the run's kept content, each value checked against its signed
   // commitment here; loaded when Details is turned on, then, as a live run
@@ -311,7 +312,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
               <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
                 render={(n) => (
                   <StepRow node={n} selected={selected === n.digest} onSelect={setSelected}
-                    text={details && context ? summary(n.block, context) : null}
+                    text={(details && context ? summary(n.block, context) : null) ?? describe(n.block, blocks)}
                     onHover={(x, y) => setHovered(details ? { digest: n.digest, x, y } : null)}
                     onLeave={() => setHovered(null)} />
                 )} />

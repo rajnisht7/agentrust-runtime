@@ -329,6 +329,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   }, []);
   const { nodes, edges, shown, focus } = useMemo(() => {
     let within = analysis.nodes;
+    const all = analysis.nodes.map((n) => n.block);
     let shown: [number, number, number] | null = null;
     const centre = analysis.nodes.find((n) => n.digest === selected)?.rank ?? 0;
     if (within.length > GRAPH_LIMIT) {
@@ -370,7 +371,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       const data: BlockData = {
         kind: n.block.kind,
         colour: KIND_COLOUR[n.block.kind] ?? "#525252",
-        text: textOf ? textOf(n) : describe(n.block),
+        text: textOf ? textOf(n) : describe(n.block, all),
         signals: signalled
           ? { text: n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", "), hard }
           : null,

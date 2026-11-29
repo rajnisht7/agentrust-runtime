@@ -80,6 +80,9 @@ class ModelEdge:
         }
         if usage:
             body["usage"] = usage
+        if seen.status is not None and 100 <= seen.status <= 599:
+            body["status"] = seen.status
+            body["error"] = seen.error
         block = self._live.append(
             "model_call", body, provenance=provenance or None, duration_ms=duration_ms
         )

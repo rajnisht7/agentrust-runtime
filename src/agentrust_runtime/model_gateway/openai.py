@@ -82,6 +82,8 @@ class _ChatStream:
         chunk = _object(data)
         if chunk is None:
             return "forward"
+        if "error" in chunk:
+            self._seen.error = True
         self._seen.model = _str(chunk.get("model")) or self._seen.model
         _usage(self._seen, chunk.get("usage"))
         asks = False

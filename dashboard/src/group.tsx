@@ -210,7 +210,7 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
       const task = taskOf(bandOf.get(agentOfLane(n.block.edge)));
       return `started, delegated by ${parent?.label ?? "a run not in this group"}${task ? `; asked: ${task}` : ""}`;
     }
-    return (details && context && summary(block, context)) || describe(block);
+    return (details && context && summary(block, context)) || describe(block, [...drawn.signed.values()]);
   }, [drawn, details, tasks, context, bandOf]);
   if (!drawn) return <p className="p-6 text-sm text-neutral-500" data-testid="group-view">Verifying the group…</p>;
   const { analysis, bands } = drawn;
@@ -220,12 +220,16 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
         ? "group incomplete" : "group fails"}: ${[...check.result.codes, ...check.result.gaps]
           .map((c) => GROUP_WORD[c] ?? c).join("; ") || `${bands.length} linked runs agree`}`
     : check.state === "checking" ? "checking the group…" : "the group could not be read";
+  // Each run's own hard rules, so the group's links agreeing does not hide them.
+  const hard = bands.filter((b) => b.status.state === "hard").map((b) => b.label);
+  const hardWords = hard.length ? `${hard.join(", ")}: hard rule fired` : "";
   return (
     <div className="flex h-full flex-col" data-testid="group-view">
       <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
         <div className="flex items-center gap-3">
           <h2 className="text-sm font-semibold">{bands.length} agents' runs, as one flow</h2>
           <span className="text-xs" data-testid="group-verdict">{verdict}</span>
+          {hardWords && <span className="text-xs font-semibold text-red-700 dark:text-red-400" data-testid="group-hard">{hardWords}</span>}
           <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
             title="Hover over a block to see what it did, from the signed record and the content kept with it"
             className={`ml-auto rounded border px-2 py-1 text-xs ${details
@@ -241,7 +245,8 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
             <li key={b.label} className="flex items-center gap-1">
               <span className="inline-block h-2 w-2 rounded-full" style={{ background: agentColour(i) }} />
               <span className="font-semibold" style={{ color: agentColour(i) }}>{b.label}</span>
-              <span className="text-neutral-500">{STATUS_WORD[b.status.state]}</span>
+              <span className={b.status.state === "hard" || b.status.state === "failed" ? "text-red-700 dark:text-red-400" : "text-neutral-500"}>
+                {STATUS_WORD[b.status.state]}</span>
               <button className="underline decoration-dotted" onClick={() => onOpenRun(b.run.name)}
                       title={titleOf(b.run.name)}>open run</button>
             </li>

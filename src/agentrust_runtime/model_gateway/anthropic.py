@@ -110,6 +110,8 @@ class _MessagesStream:
             _usage(self._seen, event.get("usage"))
         elif kind == "message_stop":
             return "hold"
+        elif kind == "error":
+            self._seen.error = True
         return "forward"
 
     def finish(self) -> Observation:

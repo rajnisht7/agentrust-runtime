@@ -72,6 +72,8 @@ def test_a_buffered_call_passes_through_and_is_signed(both, openai_upstream):
         "request": _commit(run, sent),
         "response": _commit(run, response.content),
         "usage": {"input_tokens": 17, "output_tokens": 29},
+        "status": 200,
+        "error": False,
     }
     assert run.verify() == {"classification": "verified", "codes": []}
 
@@ -201,6 +203,7 @@ def test_an_error_is_passed_on_and_recorded(both):
     [call] = run.calls()
     assert call["body"]["model"] == "gpt-error"  # from the request
     assert "usage" not in call["body"] and "requested_tools" not in call["body"]
+    assert (call["body"]["status"], call["body"]["error"]) == (400, True)
 
 
 def test_an_unrecorded_call_fails_and_is_not_retried(both):
@@ -319,3 +322,13 @@ def test_the_adapter_ignores_what_it_cannot_read():
     assert stream.event(None, b'{"choices": [{"delta": {"tool_calls": [{"index": 0}]}}]}') == "hold"
     assert stream.finish().tools == []  # a call that never got a name
     assert adapter.request_model(b'{"model": 3}') is None
+
+
+def test_an_error_chunk_in_a_stream_marks_the_call_an_error():
+    from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
+
+    stream = ChatCompletionsAdapter().stream()
+    stream.event(None, b'{"model": "gpt-text", "choices": []}')
+    assert stream.finish().error is False
+    stream.event(None, b'{"error": {"message": "overloaded"}}')
+    assert stream.finish().error is True

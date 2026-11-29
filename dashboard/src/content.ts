@@ -353,6 +353,11 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
     }
     case "model_call": {
       signed("model", String(body.model));
+      if (typeof body.status === "number") {
+        signed("provider answered", body.error === true
+          ? `with an error (HTTP ${body.status}${body.status < 400 ? ", the error came in the stream or the stream broke off" : ""}): the agent got no answer from this call`
+          : `HTTP ${body.status}`);
+      }
       if (typeof block.t?.duration_ms === "number") signed("took", seconds(block.t.duration_ms));
       const usage = body.usage as Record<string, unknown> | undefined;
       if (usage) {
