@@ -80,13 +80,27 @@ def test_a_finished_run_is_its_bundle(setup: dict[str, Any], tmp_path: pathlib.P
 
 def test_a_live_run_is_its_complete_lines(dashboard) -> None:
     url, root = dashboard
-    _live_run(root)
+    directory = _live_run(root)
+    written = (directory / "blocks" / "wrapper.jsonl").stat().st_mtime
     assert httpx.get(url + "/api/runs").json() == [
         {"name": NAME, "finished": False, "outcome": None, "edges": ["wrapper"], "label": None,
-         "run_id": None, "parent": None}]  # its one block is not a run_start
+         "run_id": None, "parent": None,  # its one block is not a run_start
+         # When it last wrote a block, and when a heartbeat is missed: 10 s x 3.
+         "written_at": written, "silent_after": 30}]
     assert httpx.get(url + f"/api/runs/{NAME}").json() == {
         "name": NAME, "finished": False, "contract": {"tier": "quick"}, "blocks": [BLOCK],
         "report": None}
+
+
+@pytest.mark.parametrize(("beat", "after"), [
+    ({"every_seconds": 5}, 15), ({"every_seconds": 2, "missed_after": 4}, 8),
+    ({"every_seconds": "5"}, None), ({"every_seconds": 0}, None)])
+def test_a_quiet_run_is_reckoned_by_its_contracts_heartbeat(dashboard, beat, after) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "contract.json").write_text(json.dumps({"tier": "quick", "heartbeat": beat}))
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert listed["silent_after"] == after
 
 
 def test_a_line_that_is_not_json_is_passed_on_as_null(dashboard) -> None:
@@ -382,15 +396,23 @@ def test_symlinked_block_files_stay_out_of_the_stream(dashboard, tmp_path) -> No
 def test_the_run_list_streams_changes(dashboard) -> None:
     url, root = dashboard
     with httpx.stream("GET", url + "/api/events", timeout=10) as got:
-        events = _events(got)
-        assert next(events) == ("runs", [])
+        raw = _events(got)
+
+        def events():  # each list comes just after the server's clock
+            while True:
+                event, now = next(raw)
+                assert event == "now" and abs(now - time.time()) < 5
+                yield next(raw)
+
+        listed_events = events()
+        assert next(listed_events) == ("runs", [])
         _live_run(root)
-        event, listed = next(events)
+        event, listed = next(listed_events)
         while not listed:  # the directory can be seen before its block file
-            event, listed = next(events)
+            event, listed = next(listed_events)
         assert event == "runs" and listed[0]["name"] == NAME
         (root / NAME / "bundle.json").write_text("{}")
-        assert next(events)[1][0]["finished"] is True
+        assert next(listed_events)[1][0]["finished"] is True
 
 
 def test_an_unknown_run_is_a_404(dashboard) -> None:

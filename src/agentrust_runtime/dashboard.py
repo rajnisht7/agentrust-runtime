@@ -37,10 +37,12 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
+from agentrust_trace.signals import HEARTBEAT_DEFAULTS
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -209,9 +211,33 @@ class Runs:
         if isinstance(last, dict) and last.get("kind") == "run_end":
             outcome = (last.get("body") or {}).get("outcome")
         run_id, parent = self.start(name, directory)
-        return {"name": name, "finished": finished, "outcome": outcome,
-                "edges": [p.stem for p in self.block_files(directory)],
-                "label": self.label(directory), "run_id": run_id, "parent": parent}
+        files = self.block_files(directory)
+        found = {"name": name, "finished": finished, "outcome": outcome,
+                 "edges": [p.stem for p in files],
+                 "label": self.label(directory), "run_id": run_id, "parent": parent}
+        if not finished:
+            found.update(self.quiet(directory, files))
+        return found
+
+    def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:
+        """For a run with no end yet: when a block was last written (this
+        machine's clock, from the files), and after how many seconds of no
+        blocks a heartbeat is missed (the contract's heartbeat, or the defaults,
+        as the deviation signals reckon it)."""
+        written = []
+        for path in files:
+            try:
+                written.append(path.stat().st_mtime)
+            except OSError:
+                pass
+        contract = _json(directory / "contract.json")
+        beat = contract.get("heartbeat") if isinstance(contract, dict) else None
+        beat = {**HEARTBEAT_DEFAULTS, **(beat if isinstance(beat, dict) else {})}
+        every, after = beat["every_seconds"], beat["missed_after"]
+        valid = all(isinstance(v, int) and not isinstance(v, bool) and v > 0
+                    for v in (every, after))
+        return {"written_at": max(written) if written else None,
+                "silent_after": every * after if valid else None}
 
     def start(self, name: str, directory: pathlib.Path) -> tuple[str | None, Any]:
         """The run's id and the parent its run_start names, as written: for
@@ -480,6 +506,9 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             while not await request.is_disconnected():
                 now = await asyncio.to_thread(runs.summaries)
                 if now != last:
+                    # This machine's clock as the list is sent: the page tells how
+                    # long a run has written nothing from it, not from its own clock.
+                    yield _sse("now", time.time())
                     yield _sse("runs", now)
                     last = now
                 await asyncio.sleep(poll)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { readFile, verify, type RunData, type Status, type Verified } from "./model";
+import { quietFor, readFile, span, verify, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
@@ -17,13 +17,20 @@ interface Summary {
   /** The run's id and the run its run_start says delegated it: for placing it. */
   run_id: string | null;
   parent: { run: string; credential: string } | null;
+  /** A run with no end yet: when a block was last written and after how many
+   * seconds without one a heartbeat is missed, on the dashboard machine's clock. */
+  written_at?: number | null;
+  silent_after?: number | null;
 }
+
+type Quiet = { seconds: number; after: number } | null;
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
 const SERVED = location.protocol === "http:" || location.protocol === "https:";
 
 export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
+  const [serverClock, setServerClock] = useState<ServerClock | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [opened, setOpened] = useState<RunData | null>(null);
   // Each file opened is a new run: its view starts over at "Verifying", so the
@@ -39,9 +46,23 @@ export function App() {
   useEffect(() => {
     if (!SERVED) return;
     const source = new EventSource("api/events");
+    source.addEventListener("now", (e) =>
+      setServerClock({ server: JSON.parse((e as MessageEvent).data), at: performance.now() }));
     source.addEventListener("runs", (e) => setRuns(JSON.parse((e as MessageEvent).data)));
     return () => source.close();
   }, []);
+  // While a run has no end, tick, so how long it has been quiet stays current.
+  const unfinished = runs?.some((r) => !r.finished) ?? false;
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    if (!unfinished) return;
+    const timer = setInterval(() => setNow(performance.now()), 5000);
+    return () => clearInterval(timer);
+  }, [unfinished]);
+  const quietOf = (name: string): Quiet => {
+    const r = runs?.find((s) => s.name === name);
+    return r ? quietFor(r, serverClock, now) : null;
+  };
 
   async function open(file: File) {
     try {
@@ -133,7 +154,7 @@ export function App() {
                   className="min-w-0 flex-1 py-2 pr-3 text-left"
                 >
                   {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
-                  <RunSummary summary={r} checked={checked.get(r.name)} />
+                  <RunSummary summary={r} checked={checked.get(r.name)} quiet={quietOf(r.name)} />
                   {children > 0 && (
                     <div className="text-[10px] text-orange-700 dark:text-orange-400">
                       {children} sub-run{children === 1 ? "" : "s"}{open ? "" : " (collapsed)"}
@@ -164,7 +185,7 @@ export function App() {
           // laid out (only invisible), so it is drawn at its real size when shown.
           <div className="absolute inset-0 z-10 bg-white dark:bg-neutral-950">
             {group.state === "done"
-              ? <GroupView runs={group.runs} check={group} titleOf={titleFor}
+              ? <GroupView runs={group.runs} check={group} titleOf={titleFor} quietOf={quietOf}
                            onOpenRun={(name) => {
                              setWhole(false);
                              setOpened(null);
@@ -181,7 +202,8 @@ export function App() {
             <RunView run={v.run} served={v.served} label={v.label}
                      links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
-                     knownNames={v.served ? checked.get(v.run.name)?.names : undefined} />
+                     knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
+                     quiet={v.served ? quietOf(v.run.name) : null} />
           </div>
         )) : (
           <p className="p-6 text-sm text-neutral-500">
@@ -306,10 +328,19 @@ const LIST_STATUS: Record<Status["state"], [string, string]> = {
   none: ["verified", "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"],
 };
 
-function RunSummary({ summary, checked }: { summary: Summary; checked: Checked | undefined }) {
+const QUIET_STYLE = "border border-amber-600 text-amber-800 dark:text-amber-300";
+
+/** What is known about a quiet run, and only that. */
+export function quietWords(quiet: NonNullable<Quiet>): string {
+  return `No end yet, and no block written for ${span(quiet.seconds)} (a heartbeat is missed after ` +
+    `${span(quiet.after)}). This says only that nothing was recorded: a stopped process, ` +
+    `a sleeping machine or a stalled disk look the same.`;
+}
+
+function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Checked | undefined; quiet: Quiet }) {
   const time = startedAt(summary.name);
   const title = titleOf(checked?.names ?? NO_NAMES, summary.label);
-  const [label, style] = !summary.finished ? LIST_STATUS.live
+  const [label, style] = !summary.finished ? (quiet ? [`no end, quiet ${span(quiet.seconds)}`, QUIET_STYLE] : LIST_STATUS.live)
     : checked ? LIST_STATUS[checked.status.state] : ["checking…", "text-neutral-500"];
   const count = checked && (checked.status.state === "hard" || checked.status.state === "info")
     ? ` (${checked.status.count})` : "";
@@ -318,10 +349,12 @@ function RunSummary({ summary, checked }: { summary: Summary; checked: Checked |
     <>
       <div className="flex items-center gap-2">
         <span className="truncate font-semibold" data-testid="run-title">{title ?? time ?? summary.name}</span>
-        <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status">{label}{count}</span>
+        <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status"
+              title={quiet ? quietWords(quiet) : undefined}>{label}{count}</span>
       </div>
       <div className="text-neutral-500">
-        {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended") : "running"}
+        {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended")
+          : quiet ? `nothing recorded for ${span(quiet.seconds)}` : "running"}
         {" · "}{summary.edges.join(", ")}
       </div>
       {(title || time) && (

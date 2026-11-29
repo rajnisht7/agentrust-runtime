@@ -27,6 +27,7 @@ import {
   type Analysis,
   type Trust,
   type Verified,
+  span,
 } from "./model";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
@@ -37,8 +38,10 @@ const ROW = 26;
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
-export function RunView({ run, served, label = null, onReady, knownNames, links }: {
+export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
+  /** A run with no end that has written nothing for longer than a missed heartbeat. */
+  quiet?: { seconds: number; after: number } | null;
   /** Names the run list already checked for this run, shown until rechecked here. */
   knownNames?: Names;
   /** The runs this one delegated to or was delegated by, and their group check. */
@@ -251,7 +254,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
             ? "border-violet-600 bg-violet-600 text-white" : "border-neutral-300 dark:border-neutral-700"}`}>
           Details {details ? "on" : "off"}
         </button>
-        <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} />
+        <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} quiet={quiet} />
       </header>
       <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
       {links}
@@ -1017,11 +1020,20 @@ function coverageLabel(c: Coverage): string {
   return `${c.tier} tier, ${c.present.length} of ${c.pinned.length} edges`;
 }
 
-function StatusBox({ status, coverage, onClick }: { status: Status; coverage: Coverage; onClick: () => void }) {
+function StatusBox({ status, coverage, onClick, quiet }: {
+  status: Status; coverage: Coverage; onClick: () => void; quiet: { seconds: number; after: number } | null;
+}) {
+  const silent = status.state === "live" && quiet;
   return (
     <button onClick={onClick} data-testid="status" data-state={status.state} title="Show the incidents"
       className={`max-w-sm shrink-0 rounded border px-3 py-2 text-left text-sm ${STATUS_STYLE[status.state]}`}>
-      <div className="font-semibold">{statusText(status, coverage)}</div>
+      <div className="font-semibold">{silent ? `No end yet: nothing recorded for ${span(quiet.seconds)}` : statusText(status, coverage)}</div>
+      {silent && (
+        <div className="mt-1 text-xs" data-testid="quiet">
+          A heartbeat is missed after {span(quiet.after)}. This says only that nothing was recorded:
+          a stopped process, a sleeping machine or a stalled disk look the same.
+        </div>
+      )}
       {status.state === "failed" && (
         <ul className="mt-1 text-xs">{status.reasons.map((r) => <li key={r}>{r}</li>)}</ul>
       )}

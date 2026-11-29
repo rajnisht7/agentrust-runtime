@@ -3,7 +3,7 @@ import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } 
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, verify, view,
+  askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, span, verify, view,
   type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
@@ -127,11 +127,13 @@ const STATUS_WORD: Record<Status["state"], string> = {
 };
 
 /** Every agent of a group in one view: who did what, and who handed what to whom. */
-export function GroupView({ runs, check, onOpenRun, titleOf }: {
+export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   runs: RunData[];
   check: GroupCheck;
   onOpenRun: (name: string) => void;
   titleOf: (name: string) => string;
+  /** How long a run with no end has written nothing, past a missed heartbeat. */
+  quietOf?: (name: string) => { seconds: number; after: number } | null;
 }) {
   const [heartbeats, setHeartbeats] = useState(false);
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
@@ -245,8 +247,14 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
             <li key={b.label} className="flex items-center gap-1">
               <span className="inline-block h-2 w-2 rounded-full" style={{ background: agentColour(i) }} />
               <span className="font-semibold" style={{ color: agentColour(i) }}>{b.label}</span>
-              <span className={b.status.state === "hard" || b.status.state === "failed" ? "text-red-700 dark:text-red-400" : "text-neutral-500"}>
-                {STATUS_WORD[b.status.state]}</span>
+              {(() => {
+                const quiet = b.status.state === "live" ? quietOf?.(b.run.name) : null;
+                return quiet
+                  ? <span className="text-amber-700 dark:text-amber-400" title={`No end yet, and no block written for ${span(quiet.seconds)}; this says only that nothing was recorded`}>
+                      no end, quiet {span(quiet.seconds)}</span>
+                  : <span className={b.status.state === "hard" || b.status.state === "failed" ? "text-red-700 dark:text-red-400" : "text-neutral-500"}>
+                      {STATUS_WORD[b.status.state]}</span>;
+              })()}
               <button className="underline decoration-dotted" onClick={() => onOpenRun(b.run.name)}
                       title={titleOf(b.run.name)}>open run</button>
             </li>

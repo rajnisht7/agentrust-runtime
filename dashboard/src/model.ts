@@ -835,3 +835,34 @@ export function fields(block: Block): [string, unknown, string | null][] {
   walk(block.body, "/body");
   return out;
 }
+
+/** The dashboard machine's clock when the run list was sent, and when (on
+ * the page's own monotonic clock) it arrived. */
+export interface ServerClock {
+  server: number;
+  at: number;
+}
+
+/**
+ * How long a run with no end has had no block written, when that is longer
+ * than a missed heartbeat. Only facts go in: when the files were last written
+ * and the server's time, both on the dashboard machine's clock, plus the time
+ * since then on the page's monotonic clock. It says nothing was written, never
+ * why: a stopped process, a sleeping machine and a stalled disk look the same.
+ */
+export function quietFor(
+  run: { finished: boolean; written_at?: number | null; silent_after?: number | null },
+  clock: ServerClock | null,
+  now: number,
+): { seconds: number; after: number } | null {
+  if (run.finished || clock === null || typeof run.written_at !== "number" || typeof run.silent_after !== "number") return null;
+  const seconds = clock.server - run.written_at + (now - clock.at) / 1000;
+  return seconds > run.silent_after ? { seconds, after: run.silent_after } : null;
+}
+
+/** A length of time in whole seconds, minutes or hours, rounded down. */
+export function span(seconds: number): string {
+  if (seconds < 120) return `${Math.floor(seconds)} s`;
+  if (seconds < 7200) return `${Math.floor(seconds / 60)} min`;
+  return `${Math.floor(seconds / 3600)} h`;
+}

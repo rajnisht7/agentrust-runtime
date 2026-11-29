@@ -148,6 +148,33 @@ def test_the_page_opened_from_disk_verifies_a_bundle_file(page: Any, recorded: p
     assert page.problems == []
 
 
+def test_a_run_that_has_written_nothing_for_long_says_only_that(
+        page: Any, recorded: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    """No end, and no block for longer than a missed heartbeat: the page says
+    how long nothing was written, on the server's clock, and claims no more."""
+    quiet = tmp_path / "quiet" / recorded.name
+    (quiet / "blocks").mkdir(parents=True)
+    shutil.copy(recorded / "contract.json", quiet / "contract.json")
+    ten_minutes_ago = time.time() - 600
+    for path in (recorded / "blocks").glob("*.jsonl"):
+        first = path.read_text().splitlines(keepends=True)[:1]
+        (quiet / "blocks" / path.name).write_text("".join(first))
+        os.utime(quiet / "blocks" / path.name, (ten_minutes_ago, ten_minutes_ago))
+    url, stop = serve(create_app(quiet.parent, poll=0.1))
+    try:
+        _open_run(page, url, quiet.name)
+        status = page.get_by_test_id("status")
+        sync_api.expect(status).to_contain_text("No end yet: nothing recorded for 10 min",
+                                                timeout=10000)
+        sync_api.expect(page.get_by_test_id("quiet")).to_contain_text(
+            "A heartbeat is missed after 30 s")
+        # One cause among others, never a verdict.
+        assert "stopped process" in page.get_by_test_id("quiet").inner_text()
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("no end, quiet 10 min")
+    finally:
+        stop()
+
+
 def test_a_live_run_updates_then_verifies(page: Any, recorded: pathlib.Path,
                                           tmp_path: pathlib.Path) -> None:
     """Replays a real run's files as they were written."""

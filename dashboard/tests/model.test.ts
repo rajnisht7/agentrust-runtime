@@ -10,6 +10,8 @@ import {
   flows,
   laneOf,
   NO_ANSWER,
+  quietFor,
+  span,
   incidentsOf,
   layout,
   quietGaps,
@@ -548,4 +550,18 @@ group("trust banner", () => {
     const trust = trustOf(contract, [blk("cmcp", 1, "tool_call", { attestation: "tpm2" })]);
     expect(trust.edges.find((e) => e.edge === "cmcp")?.attestation).toEqual([]);
   });
+});
+
+// A run with no end that has gone quiet.
+const clock = { server: 1000, at: 50_000 }; // the server's time, when the list arrived
+it("counts from the server's clock, then the page's own, and says nothing before a missed heartbeat", () => {
+  const run = { finished: false, written_at: 980, silent_after: 30 };
+  expect(quietFor(run, clock, 50_000)).toBeNull(); // 20 s: within
+  expect(quietFor(run, clock, 61_000)).toEqual({ seconds: 31, after: 30 }); // 20 s + 11 s on the page
+  expect(quietFor({ ...run, finished: true }, clock, 999_999)).toBeNull();
+  expect(quietFor(run, null, 999_999)).toBeNull(); // no server clock yet: nothing claimed
+  expect(quietFor({ ...run, silent_after: null }, clock, 999_999)).toBeNull();
+});
+it("words lengths of time rounded down", () => {
+  expect([span(31), span(119.9), span(120), span(7199), span(7200)]).toEqual(["31 s", "119 s", "2 min", "119 min", "2 h"]);
 });
