@@ -570,6 +570,17 @@ export function flows(digests: string[], blocks: Block[]): Link[] {
         out.push({ from: d, to, type: "derived", label: "answer returned" });
       }
     }
+    // A hand-off with no recorded result whose agent.delegate call came back as
+    // an error: the delegating agent got no answer (a host that stopped answering,
+    // a child that never ended). The call's result says why, with Details on.
+    if (b.kind === "delegation" && typeof b.body?.args === "string" && typeof b.body?.child_run === "string"
+        && !blocks.some((r) => r.kind === "delegation_result" && r.body?.child_run === b.body?.child_run)) {
+      for (const call of calls.get(b.body.args) ?? []) {
+        const failed = blocks.findIndex((r) => r.kind === "tool_result" && r.body?.status === "error"
+          && (r.parents ?? []).includes(call));
+        if (failed >= 0) out.push({ from: d, to: digests[failed] as string, type: "derived", label: NO_ANSWER });
+      }
+    }
     if (b.kind === "approval" && typeof b.body?.approves === "string" && digests.includes(b.body.approves)) {
       out.push({ from: b.body.approves, to: d, type: "parent", via: "body", label: String(b.body.decision ?? "approval") });
     }
@@ -583,6 +594,9 @@ export function causes(links: Link[]): Map<string, string[]> {
   for (const l of links) if (l.type === "derived") out.set(l.to, [...(out.get(l.to) ?? []), l.from]);
   return out;
 }
+
+/** The line from a hand-off that got no answer to the failed call it served. */
+export const NO_ANSWER = "no answer: the hand-off call failed";
 
 /** Signed links say what they are where the kinds they join tell it. */
 export function labelled(links: Link[], blockOf: (digest: string) => Block | undefined): Link[] {

@@ -309,6 +309,28 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         });
       }
       break;
+    case "delegation": {
+      const child = typeof body.child_run === "string" ? body.child_run : null;
+      signed("hands to", child ? `run ${child.slice(0, 19)}…` : "no run: the hand-off was refused or never started one");
+      signed("credential", String(body.credential));
+      const scope = body.scope as { tools?: unknown[]; models?: unknown[] } | undefined;
+      if (scope) signed("scope given", [scope.tools && `tools: ${scope.tools.join(", ") || "none"}`,
+                                       scope.models && `models: ${scope.models.join(", ") || "none"}`].filter(Boolean).join("; "));
+      const blocks = [...ctx.byDigest.entries()];
+      const asked = blocks.find(([, b]) => b.kind === "tool_call" && typeof body.args === "string" && b.body?.args === body.args);
+      if (asked) derived("asked for by", `${String(asked[1].body?.tool)} (cmcp #${asked[1].seq}): the same arguments`);
+      if (child) {
+        const result = blocks.find(([, b]) => b.kind === "delegation_result" && b.body?.child_run === child);
+        derived("answer", result ? `came back: the run ended ${String(result[1].body?.outcome)}`
+          : "none recorded: the delegating call failed or the run never ended (see the call's result)");
+      }
+      break;
+    }
+    case "delegation_result": {
+      signed("outcome", String(body.outcome));
+      signed("child's end", typeof body.child_end === "string" ? `${body.child_end.slice(0, 19)}…` : "not recorded");
+      break;
+    }
     case "edge_stopped": {
       signed("edge", String(body.edge));
       signed("how it ended", howEnded(body) ?? "not recorded");

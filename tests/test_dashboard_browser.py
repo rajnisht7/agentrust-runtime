@@ -1156,6 +1156,10 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
                       "result", "outcome"):
             assert label in drawn, (label, drawn)
         group.get_by_test_id("all-labels").uncheck()
+        # Clicking the open legend's header folds it again.
+        group.get_by_test_id("legend-close").click()
+        assert group.get_by_test_id("legend").count() == 0
+        assert group.get_by_test_id("legend-open").is_visible()
         steps = group.get_by_test_id("group-steps")
         # Hand-overs name the agents; with Details, what each was asked.
         sync_api.expect(steps).to_contain_text("handed a task to worker")

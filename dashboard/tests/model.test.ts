@@ -9,6 +9,7 @@ import {
   fields,
   flows,
   laneOf,
+  NO_ANSWER,
   incidentsOf,
   layout,
   quietGaps,
@@ -291,6 +292,23 @@ group("layout", () => {
       ["d4", "d5", "derived", "handed back to the model"],
       ["d1", "d6", "parent", "approved"],
     ]);
+  });
+
+  it("draws a hand-off that got no answer to the failed call it served", () => {
+    const c = (n: number) => `hmac-sha256:${String(n).padStart(64, "0")}`;
+    const b = (kind: string, edge: string, body: Record<string, unknown>, parents: string[] = []) =>
+      ({ kind, edge, seq: 0, prev: null, parents, t: { observed_at: 0 }, body }) as unknown as Block;
+    const blocks = [
+      b("tool_call", "cmcp", { tool: "agent.delegate", args: c(1) }),
+      b("delegation", "ca2a", { args: c(1), child_run: "sha256:child" }),
+      b("tool_result", "cmcp", { tool: "agent.delegate", status: "error" }, ["d0"]),
+    ];
+    const digests = ["d0", "d1", "d2"];
+    expect(flows(digests, blocks).filter((l) => l.label === NO_ANSWER).map((l) => [l.from, l.to]))
+      .toEqual([["d1", "d2"]]);
+    // With its result recorded, the hand-off was answered: no such line.
+    const answered = [...blocks, b("delegation_result", "ca2a", { child_run: "sha256:child", outcome: "failed" })];
+    expect(flows([...digests, "d3"], answered).some((l) => l.label === NO_ANSWER)).toBe(false);
   });
 
   it("places a derived effect after its cause, unless the signed order says otherwise", () => {

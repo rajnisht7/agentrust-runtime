@@ -16,7 +16,7 @@ import {
   useViewport,
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { describe, failedBlock, type Analysis, type Link, type Node } from "./model";
+import { describe, failedBlock, NO_ANSWER, type Analysis, type Link, type Node } from "./model";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -161,6 +161,7 @@ const FLOWS: [string, string][] = [
   ["answer returned", "#0891b2"],
   ["outcome", "#c2410c"],
   ["stopped here", "#dc2626"],
+  [NO_ANSWER, "#dc2626"],
 ];
 const FLOW_COLOUR = new Map(FLOWS);
 
@@ -203,21 +204,26 @@ function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels:
   );
   const seen = [["asked for", "#7c3aed", true], ["result", "#2563eb", false],
                 ["handed back to the model", "#059669", true], ["hand-off to another agent", "#ea580c", false],
-                ["answer back from it", "#0891b2", false], ["an edge stopped here", "#dc2626", false]] as const;
+                ["answer back from it", "#0891b2", false], ["an edge stopped here", "#dc2626", false],
+                ["no answer from a hand-off", "#dc2626", true]] as const;
   if (!open) {
     return (
-      <button onClick={() => setOpen(true)} data-testid="legend-open"
+      <button onClick={() => setOpen(true)} data-testid="legend-open" aria-expanded="false"
               className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"
               title="What each line's colour and dash mean">
-        {line("#7c3aed", "6 4")}{line("#2563eb")}{line("#ea580c")} lines
+        {line("#7c3aed", "6 4")}{line("#2563eb")}{line("#ea580c")} lines <span className="text-neutral-500">▾</span>
       </button>
     );
   }
   return (
     <div className="absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
          data-testid="legend">
-      <button onClick={() => setOpen(false)} className="float-right ml-2 text-neutral-500" aria-label="Fold the legend"
-              data-testid="legend-close">×</button>
+      {/* The same header as the folded button: clicking it again folds it. */}
+      <button onClick={() => setOpen(false)} data-testid="legend-close" aria-expanded="true"
+              className="mb-1 flex w-full items-center gap-1 border-b border-neutral-200 pb-1 text-left dark:border-neutral-800"
+              title="Fold the legend">
+        {line("#7c3aed", "6 4")}{line("#2563eb")}{line("#ea580c")} lines <span className="ml-auto text-neutral-500">▴</span>
+      </button>
       {seen.map(([text, colour, derived]) => (
         <div key={text} className="flex items-center gap-1">{line(colour, derived ? "6 4" : undefined)} {text}</div>
       ))}
