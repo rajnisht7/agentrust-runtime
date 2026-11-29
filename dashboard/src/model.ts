@@ -860,6 +860,34 @@ export function quietFor(
   return seconds > run.silent_after ? { seconds, after: run.silent_after } : null;
 }
 
+/** A quiet run, and what the dashboard machine could tell of the process
+ * recording it: "gone" (it has exited), "held" (its record is still locked),
+ * "unknown" (that cannot be told for certain there). */
+export interface Quiet {
+  seconds: number;
+  after: number;
+  process: "gone" | "held" | "unknown" | null;
+}
+
+/** What is known about a quiet run, in a few words and in full. */
+export function quietWords(q: Quiet): { short: string; title: string; detail: string } {
+  const silent = `Nothing was recorded for ${span(q.seconds)} (a heartbeat is missed after ${span(q.after)}).`;
+  if (q.process === "gone") {
+    return {
+      short: "no end, process exited",
+      title: "Truncated: no end, and its process has exited",
+      detail: `The process recording this run held a lock on its record until it ended. The lock is free and no ` +
+        `end was written, so none ever will be. ${silent} Checked on this machine's local disk.`,
+    };
+  }
+  const why = q.process === "held"
+    ? "Its record is still locked, as the process recording it does while it runs: it may be paused, waiting or stuck."
+    : "Whether the process recording it is still running cannot be told here: its record is not on this " +
+      "machine's local disk, or its files were changed after they were written.";
+  return { short: `no end, quiet ${span(q.seconds)}`, title: `No end yet: nothing recorded for ${span(q.seconds)}`,
+           detail: `${silent} ${why}` };
+}
+
 /** A length of time in whole seconds, minutes or hours, rounded down. */
 export function span(seconds: number): string {
   if (seconds < 120) return `${Math.floor(seconds)} s`;

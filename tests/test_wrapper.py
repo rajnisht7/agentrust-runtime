@@ -5,9 +5,11 @@ the verifier."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import pathlib
+import shutil
 import signal
 import stat
 import subprocess
@@ -731,3 +733,72 @@ def test_a_name_the_template_already_holds_may_be_given_again(setup: dict[str, A
                  setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs", name="same")
     assert json.loads((result.directory / "contract.json").read_text())["name"] == "same"
     assert not (result.directory / "task.json").exists()  # no task text was given
+
+
+# ── The lock on the record: is the process recording a run still there? ─────
+
+
+def _start_detached(setup: dict[str, Any],
+                    plan: list[Any]) -> tuple[subprocess.Popen[str], pathlib.Path]:
+    """A wrapper in its own process group, and its run directory once it exists."""
+    key = setup["tmp"] / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    contract = setup["tmp"] / "task.json"
+    contract.write_text(json.dumps(_template()))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agentrust_runtime.cli", "run", "--contract", str(contract),
+         "--requester-key", str(key), "--runs-dir", str(setup["tmp"] / "runs"),
+         "--model-upstream", setup["upstream"], "--cmcp-config", str(setup["cmcp_config"]),
+         "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps(plan)}, stderr=subprocess.DEVNULL,
+        text=True, start_new_session=True)
+    _wait_for(setup, "hang")
+    [directory] = (setup["tmp"] / "runs").iterdir()
+    return proc, directory
+
+
+def _until(check: Any, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_the_record_is_locked_until_its_process_is_gone_and_its_edges_never_hold_it(
+        setup: dict[str, Any]) -> None:
+    from agentrust_runtime.dashboard import recording_process
+
+    proc, directory = _start_detached(setup, [["model", "fake-text"], ["hang"]])
+    try:
+        assert recording_process(directory) == "held"
+        os.kill(proc.pid, signal.SIGKILL)  # no chance to write an end or let go
+        proc.wait(timeout=10)
+        # Its edges live on, orphaned (each in its own session): they never held it.
+        edges = subprocess.run(["pgrep", "-f", str(directory)], capture_output=True, text=True)
+        assert edges.stdout.split(), "the edges should outlive the wrapper here"
+        assert recording_process(directory) == "gone"
+        assert not (directory / "bundle.json").exists()
+    finally:
+        subprocess.run(["pkill", "-KILL", "-f", str(directory)], check=False)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)  # the agent, in the wrapper's group
+
+
+def test_a_record_put_in_place_of_the_locked_one_is_locked_again(setup: dict[str, Any]) -> None:
+    from agentrust_runtime.dashboard import recording_process
+
+    proc, directory = _start_detached(setup, [["model", "fake-text"], ["hang"]])
+    try:
+        record = directory / "blocks" / "wrapper.jsonl"
+        copy = directory / "blocks" / ".copy"
+        shutil.copyfile(record, copy)
+        os.replace(copy, record)  # a new file at the path, unlocked
+        _until(lambda: recording_process(directory) == "held", timeout=5)  # within a watch
+    finally:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=60)
+    # It let go once its bundle was written.
+    assert (directory / "bundle.json").exists()
+    assert recording_process(directory) == "gone"

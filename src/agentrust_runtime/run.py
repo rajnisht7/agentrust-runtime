@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -220,10 +221,16 @@ class RecordedRun:
         self._finished = False
         self._watching = threading.Event()
         self._watcher: threading.Thread | None = None
+        self._lock: int | None = None
 
         directory = self.directory = _run_directory(runs_dir)
         for sub in ("blocks", "edges", "logs", "tips", *(("content",) if keep_content else ())):
             (directory / sub).mkdir(mode=0o700)
+        # Held until the bundle is written: the kernel frees it whenever this
+        # process ends, so a free lock on a run with no end means its process is gone.
+        os.close(os.open(directory / "blocks" / "wrapper.jsonl",
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600))
+        self._hold_lock()
         _write(directory / "contract.json", json.dumps(self.contract, indent=2) + "\n", 0o644)
         if task is not None and salt is not None:
             kept = {"statement": task, "salt": _b64(salt)}
@@ -304,9 +311,40 @@ class RecordedRun:
     WATCH_SECONDS = 0.5
 
     def _watch(self) -> None:
-        """Sign an edge_stopped block the moment an edge's process ends on its own."""
+        """Sign an edge_stopped block the moment an edge's process ends on its
+        own, and keep the record locked."""
         while not self._watching.wait(self.WATCH_SECONDS):
             self._record_stops()
+            self._hold_lock()
+
+    def _hold_lock(self) -> None:
+        """Hold an exclusive flock on the file now at blocks/wrapper.jsonl: taken
+        at the start, and taken again if that file was replaced, so no copy put in
+        its place can be found unlocked while this process runs. Opened
+        close-on-exec, so the edges and the agent never hold it."""
+        path = self.directory / "blocks" / "wrapper.jsonl"
+        try:
+            here = os.stat(path, follow_symlinks=False)
+            if self._lock is not None:
+                held = os.fstat(self._lock)
+                if (held.st_dev, held.st_ino) == (here.st_dev, here.st_ino):
+                    return
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return  # gone or not a file: nothing to hold
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)  # someone else holds it: they show the run as locked, never as gone
+            return
+        old, self._lock = self._lock, fd
+        if old is not None:
+            os.close(old)
+
+    def _release_lock(self) -> None:
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
 
     def _record_stops(self) -> None:
         """For each edge whose process has ended and was not stopped by the
@@ -375,7 +413,10 @@ class RecordedRun:
             if edge.run_file is not None:
                 edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
         (self.directory / "edges" / DELEGATE_FILE).unlink(missing_ok=True)
-        self.bundle, self.report = _assemble(self.directory, self.contract)
+        try:
+            self.bundle, self.report = _assemble(self.directory, self.contract)
+        finally:
+            self._release_lock()  # the run has its end and its bundle
 
 
 def run_agent(

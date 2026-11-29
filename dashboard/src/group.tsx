@@ -3,8 +3,8 @@ import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } 
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, span, verify, view,
-  type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
+  askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, quietWords, verify, view,
+  type Analysis, type Block, type Link, type Node, type Quiet, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
 import { Detail, DetailsNote, InfoBox } from "./RunView";
@@ -133,7 +133,7 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   onOpenRun: (name: string) => void;
   titleOf: (name: string) => string;
   /** How long a run with no end has written nothing, past a missed heartbeat. */
-  quietOf?: (name: string) => { seconds: number; after: number } | null;
+  quietOf?: (name: string) => Quiet | null;
 }) {
   const [heartbeats, setHeartbeats] = useState(false);
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
@@ -250,8 +250,8 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
               {(() => {
                 const quiet = b.status.state === "live" ? quietOf?.(b.run.name) : null;
                 return quiet
-                  ? <span className="text-amber-700 dark:text-amber-400" title={`No end yet, and no block written for ${span(quiet.seconds)}; this says only that nothing was recorded`}>
-                      no end, quiet {span(quiet.seconds)}</span>
+                  ? <span className={quiet.process === "gone" ? "text-red-700 dark:text-red-400" : "text-amber-700 dark:text-amber-400"}
+                          title={quietWords(quiet).detail}>{quietWords(quiet).short}</span>
                   : <span className={b.status.state === "hard" || b.status.state === "failed" ? "text-red-700 dark:text-red-400" : "text-neutral-500"}>
                       {STATUS_WORD[b.status.state]}</span>;
               })()}

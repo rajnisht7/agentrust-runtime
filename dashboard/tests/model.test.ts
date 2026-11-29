@@ -11,6 +11,7 @@ import {
   laneOf,
   NO_ANSWER,
   quietFor,
+  quietWords,
   span,
   incidentsOf,
   layout,
@@ -564,4 +565,17 @@ it("counts from the server's clock, then the page's own, and says nothing before
 });
 it("words lengths of time rounded down", () => {
   expect([span(31), span(119.9), span(120), span(7199), span(7200)]).toEqual(["31 s", "119 s", "2 min", "119 min", "2 h"]);
+});
+it("says a quiet run's process exited only when its lock proved it", () => {
+  const q = { seconds: 660, after: 30 };
+  expect(quietWords({ ...q, process: "gone" })).toMatchObject({
+    short: "no end, process exited", title: "Truncated: no end, and its process has exited" });
+  for (const process of ["held", "unknown", null] as const) {
+    const words = quietWords({ ...q, process });
+    expect(words.short).toBe("no end, quiet 11 min");
+    expect(words.title).toBe("No end yet: nothing recorded for 11 min");
+    expect(words.detail).not.toContain("exited");
+  }
+  expect(quietWords({ ...q, process: "held" }).detail).toContain("still locked");
+  expect(quietWords({ ...q, process: "unknown" }).detail).toContain("cannot be told here");
 });

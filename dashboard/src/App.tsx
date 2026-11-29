@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { quietFor, readFile, span, verify, type RunData, type ServerClock, type Status, type Verified } from "./model";
+import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
@@ -21,9 +21,9 @@ interface Summary {
    * seconds without one a heartbeat is missed, on the dashboard machine's clock. */
   written_at?: number | null;
   silent_after?: number | null;
+  /** For a quiet run, what this machine could tell of the process recording it. */
+  process?: "gone" | "held" | "unknown";
 }
-
-type Quiet = { seconds: number; after: number } | null;
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
 const SERVED = location.protocol === "http:" || location.protocol === "https:";
@@ -59,9 +59,10 @@ export function App() {
     const timer = setInterval(() => setNow(performance.now()), 5000);
     return () => clearInterval(timer);
   }, [unfinished]);
-  const quietOf = (name: string): Quiet => {
+  const quietOf = (name: string): Quiet | null => {
     const r = runs?.find((s) => s.name === name);
-    return r ? quietFor(r, serverClock, now) : null;
+    const q = r ? quietFor(r, serverClock, now) : null;
+    return q && { ...q, process: r?.process ?? null };
   };
 
   async function open(file: File) {
@@ -330,17 +331,11 @@ const LIST_STATUS: Record<Status["state"], [string, string]> = {
 
 const QUIET_STYLE = "border border-amber-600 text-amber-800 dark:text-amber-300";
 
-/** What is known about a quiet run, and only that. */
-export function quietWords(quiet: NonNullable<Quiet>): string {
-  return `No end yet, and no block written for ${span(quiet.seconds)} (a heartbeat is missed after ` +
-    `${span(quiet.after)}). This says only that nothing was recorded: a stopped process, ` +
-    `a sleeping machine or a stalled disk look the same.`;
-}
-
-function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Checked | undefined; quiet: Quiet }) {
+function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Checked | undefined; quiet: Quiet | null }) {
   const time = startedAt(summary.name);
   const title = titleOf(checked?.names ?? NO_NAMES, summary.label);
-  const [label, style] = !summary.finished ? (quiet ? [`no end, quiet ${span(quiet.seconds)}`, QUIET_STYLE] : LIST_STATUS.live)
+  const [label, style] = !summary.finished
+    ? (quiet ? [quietWords(quiet).short, quiet.process === "gone" ? LIST_STATUS.truncated[1] : QUIET_STYLE] : LIST_STATUS.live)
     : checked ? LIST_STATUS[checked.status.state] : ["checking…", "text-neutral-500"];
   const count = checked && (checked.status.state === "hard" || checked.status.state === "info")
     ? ` (${checked.status.count})` : "";
@@ -350,7 +345,7 @@ function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Ch
       <div className="flex items-center gap-2">
         <span className="truncate font-semibold" data-testid="run-title">{title ?? time ?? summary.name}</span>
         <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status"
-              title={quiet ? quietWords(quiet) : undefined}>{label}{count}</span>
+              title={quiet ? quietWords(quiet).detail : undefined}>{label}{count}</span>
       </div>
       <div className="text-neutral-500">
         {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended")

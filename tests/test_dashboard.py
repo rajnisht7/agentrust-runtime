@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import httpx
 from agentrust_trace.behavior import block_digest
 import pytest
 
+from agentrust_runtime import dashboard as dashboard_module
 from agentrust_runtime.dashboard import create_app
 from tests.conftest import serve
 from tests.test_wrapper import WEATHER, _go
@@ -529,3 +531,97 @@ def test_a_stopped_edges_log_tail_is_served_and_names_are_checked(dashboard) -> 
         "edge": "model-gateway", "tail": None}
     for bad in ("..%2Fcontract", "wrapper", "cmcp.log"):
         assert httpx.get(url + f"/api/runs/{NAME}/log/{bad}").status_code == 404
+
+
+# ── Whether the process recording a quiet run is still there ─────────────────
+
+
+def _record(root: pathlib.Path) -> pathlib.Path:
+    """A run directory as the wrapper makes it: 0700 folders, a 0600 record."""
+    directory = root / NAME
+    (directory / "blocks").mkdir(mode=0o700, parents=True)
+    directory.chmod(0o700)
+    record = directory / "blocks" / "wrapper.jsonl"
+    record.write_text(json.dumps(BLOCK) + "\n")
+    record.chmod(0o600)
+    os.utime(record)  # its last write after the chmod, as an append leaves it
+    return directory
+
+
+def test_a_free_lock_on_a_local_disk_means_the_process_is_gone(tmp_path: pathlib.Path) -> None:
+    assert dashboard_module.recording_process(_record(tmp_path)) == "gone"
+
+
+def test_a_held_lock_means_the_record_is_still_locked(tmp_path: pathlib.Path) -> None:
+    directory = _record(tmp_path)
+    fd = os.open(directory / "blocks" / "wrapper.jsonl", os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert dashboard_module.recording_process(directory) == "held"
+    finally:
+        os.close(fd)
+    assert dashboard_module.recording_process(directory) == "gone"  # the probe let go too
+
+
+@pytest.mark.parametrize("tamper", ["network", "group-writable", "symlink", "backdated",
+                                    "not-a-file", "missing"])
+def test_a_lock_that_cannot_be_trusted_is_never_read_as_gone(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, tamper: str) -> None:
+    directory = _record(tmp_path)
+    record = directory / "blocks" / "wrapper.jsonl"
+    if tamper == "network":
+        monkeypatch.setattr(dashboard_module, "filesystem", lambda _path: "nfs4")
+    elif tamper == "group-writable":
+        directory.chmod(0o770)
+    elif tamper == "symlink":
+        elsewhere = tmp_path / "elsewhere.jsonl"
+        elsewhere.write_text("")
+        record.unlink()
+        record.symlink_to(elsewhere)
+    elif tamper == "backdated":  # a copy with its old times put back
+        os.utime(record, (time.time() - 600, time.time() - 600))
+    elif tamper == "not-a-file":
+        record.unlink()
+        os.mkfifo(record, 0o600)
+    else:
+        record.unlink()
+    assert dashboard_module.recording_process(directory) == "unknown"
+
+
+def test_the_filesystem_is_read_from_the_mount_table(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    table = tmp_path / "mountinfo"
+    table.write_text(
+        "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
+        "40 22 0:50 / /mnt/my\\040runs rw shared:20 - nfs4 server:/export rw\n"
+        "41 22 0:51 / /mnt/my\\040runs/local rw shared:21 - xfs /dev/sdb1 rw\n"
+        "42 22 0:52 / /mnt/myother rw shared:22 - tmpfs tmpfs rw\n")
+    monkeypatch.setattr(dashboard_module, "_MOUNTINFO", table)
+    kinds = {p: dashboard_module.filesystem(pathlib.Path(p)) for p in
+             ("/mnt/my runs/x", "/mnt/my runs/local/y", "/mnt/myrunsx", "/mnt/myother/z", "/home")}
+    assert kinds == {"/mnt/my runs/x": "nfs4", "/mnt/my runs/local/y": "xfs",
+                     "/mnt/myrunsx": "ext4", "/mnt/myother/z": "tmpfs", "/home": "ext4"}
+    monkeypatch.setattr(dashboard_module, "_MOUNTINFO", tmp_path / "none")
+    assert dashboard_module.filesystem(pathlib.Path("/home")) is None  # not Linux: never gone
+
+
+def test_a_quiet_run_says_what_could_be_told_of_its_process(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "contract.json").write_text(
+        json.dumps({"tier": "quick", "heartbeat": {"every_seconds": 1, "missed_after": 1}}))
+    directory.chmod(0o700)
+    (directory / "blocks").chmod(0o700)
+    record = directory / "blocks" / "wrapper.jsonl"
+    record.chmod(0o600)
+    os.utime(record)
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert "process" not in listed  # not quiet yet: the lock is not asked
+    fd = os.open(record, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        time.sleep(1.2)
+        assert httpx.get(url + "/api/runs").json()[0]["process"] == "held"
+    finally:
+        os.close(fd)
+    assert httpx.get(url + "/api/runs").json()[0]["process"] == "gone"

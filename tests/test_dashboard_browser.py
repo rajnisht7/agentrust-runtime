@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from agentrust_runtime import dashboard as dashboard_module
 from agentrust_runtime.dashboard import STATIC, create_app
 from tests.conftest import serve
 from tests.test_wrapper import WEATHER, _go
@@ -148,29 +149,49 @@ def test_the_page_opened_from_disk_verifies_a_bundle_file(page: Any, recorded: p
     assert page.problems == []
 
 
-def test_a_run_that_has_written_nothing_for_long_says_only_that(
-        page: Any, recorded: pathlib.Path, tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("case", ["exited", "backdated"])
+def test_a_quiet_run_says_what_is_known_of_its_process(
+        page: Any, recorded: pathlib.Path, tmp_path: pathlib.Path, case: str,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """No end, and no block for longer than a missed heartbeat: the page says
-    how long nothing was written, on the server's clock, and claims no more."""
+    the process has exited only when its lock proves it, else how long nothing
+    was written, on the server's clock, and no more."""
     quiet = tmp_path / "quiet" / recorded.name
-    (quiet / "blocks").mkdir(parents=True)
-    shutil.copy(recorded / "contract.json", quiet / "contract.json")
+    (quiet / "blocks").mkdir(mode=0o700, parents=True)
+    quiet.chmod(0o700)
+    shutil.copy(recorded / "contract.json", quiet / "contract.json")  # signed: names no heartbeat
+    if case == "exited":  # a heartbeat missed after 1 s, so the test need not wait long
+        monkeypatch.setattr(dashboard_module, "HEARTBEAT_DEFAULTS",
+                            {**dashboard_module.HEARTBEAT_DEFAULTS, "every_seconds": 1,
+                             "missed_after": 1})
     ten_minutes_ago = time.time() - 600
     for path in (recorded / "blocks").glob("*.jsonl"):
         first = path.read_text().splitlines(keepends=True)[:1]
         (quiet / "blocks" / path.name).write_text("".join(first))
-        os.utime(quiet / "blocks" / path.name, (ten_minutes_ago, ten_minutes_ago))
+        (quiet / "blocks" / path.name).chmod(0o600)
+        if case == "backdated":  # times put back: no longer plainly the file the run wrote
+            os.utime(quiet / "blocks" / path.name, (ten_minutes_ago, ten_minutes_ago))
+        else:
+            os.utime(quiet / "blocks" / path.name)
+    if case == "exited":
+        time.sleep(1.5)
     url, stop = serve(create_app(quiet.parent, poll=0.1))
     try:
         _open_run(page, url, quiet.name)
         status = page.get_by_test_id("status")
-        sync_api.expect(status).to_contain_text("No end yet: nothing recorded for 10 min",
-                                                timeout=10000)
-        sync_api.expect(page.get_by_test_id("quiet")).to_contain_text(
-            "A heartbeat is missed after 30 s")
-        # One cause among others, never a verdict.
-        assert "stopped process" in page.get_by_test_id("quiet").inner_text()
-        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("no end, quiet 10 min")
+        note = page.get_by_test_id("quiet")
+        if case == "exited":
+            sync_api.expect(status).to_contain_text("Truncated: no end, and its process has exited",
+                                                    timeout=10000)
+            sync_api.expect(note).to_contain_text("The lock is free and no end was written")
+            sync_api.expect(page.get_by_test_id("run-status")).to_have_text(
+                "no end, process exited")
+        else:
+            sync_api.expect(status).to_contain_text("No end yet: nothing recorded for 10 min",
+                                                    timeout=10000)
+            sync_api.expect(note).to_contain_text("a heartbeat is missed after 30 s")
+            sync_api.expect(note).to_contain_text("cannot be told here")
+            sync_api.expect(page.get_by_test_id("run-status")).to_have_text("no end, quiet 10 min")
     finally:
         stop()
 

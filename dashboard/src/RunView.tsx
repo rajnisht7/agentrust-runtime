@@ -27,7 +27,8 @@ import {
   type Analysis,
   type Trust,
   type Verified,
-  span,
+  type Quiet,
+  quietWords,
 } from "./model";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
@@ -41,7 +42,7 @@ const ROW = 26;
 export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
   /** A run with no end that has written nothing for longer than a missed heartbeat. */
-  quiet?: { seconds: number; after: number } | null;
+  quiet?: Quiet | null;
   /** Names the run list already checked for this run, shown until rechecked here. */
   knownNames?: Names;
   /** The runs this one delegated to or was delegated by, and their group check. */
@@ -1021,19 +1022,15 @@ function coverageLabel(c: Coverage): string {
 }
 
 function StatusBox({ status, coverage, onClick, quiet }: {
-  status: Status; coverage: Coverage; onClick: () => void; quiet: { seconds: number; after: number } | null;
+  status: Status; coverage: Coverage; onClick: () => void; quiet: Quiet | null;
 }) {
-  const silent = status.state === "live" && quiet;
+  const words = status.state === "live" && quiet ? quietWords(quiet) : null;
+  const style = STATUS_STYLE[words && quiet?.process === "gone" ? "truncated" : status.state];
   return (
     <button onClick={onClick} data-testid="status" data-state={status.state} title="Show the incidents"
-      className={`max-w-sm shrink-0 rounded border px-3 py-2 text-left text-sm ${STATUS_STYLE[status.state]}`}>
-      <div className="font-semibold">{silent ? `No end yet: nothing recorded for ${span(quiet.seconds)}` : statusText(status, coverage)}</div>
-      {silent && (
-        <div className="mt-1 text-xs" data-testid="quiet">
-          A heartbeat is missed after {span(quiet.after)}. This says only that nothing was recorded:
-          a stopped process, a sleeping machine or a stalled disk look the same.
-        </div>
-      )}
+      className={`max-w-sm shrink-0 rounded border px-3 py-2 text-left text-sm ${style}`}>
+      <div className="font-semibold">{words ? words.title : statusText(status, coverage)}</div>
+      {words && <div className="mt-1 text-xs" data-testid="quiet">{words.detail}</div>}
       {status.state === "failed" && (
         <ul className="mt-1 text-xs">{status.reasons.map((r) => <li key={r}>{r}</li>)}</ul>
       )}

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -145,6 +146,77 @@ def _first_line(path: pathlib.Path) -> Any:
         return None
 
 
+#: Filesystems whose locks only this machine's kernel keeps: a lock there is
+#: held by a process on this machine or by none. Network and FUSE filesystems
+#: (nfs, cifs, smb3, fuse.*, 9p, virtiofs, ceph, ...) are left out: their locks
+#: can be local to one client, or freed by a server while the process lives.
+LOCAL_FILESYSTEMS = frozenset({
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "tmpfs", "overlay"})
+_MOUNTINFO = pathlib.Path("/proc/self/mountinfo")
+_CHANGED_AFTER_WRITE = 2.0  # seconds: an append sets mtime and ctime together
+
+
+def filesystem(path: pathlib.Path) -> str | None:
+    """The type of the filesystem *path* is on, from the kernel's mount table
+    (Linux); None where that cannot be read."""
+    try:
+        target = os.path.realpath(path)
+        table = _MOUNTINFO.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    best, kind = "", None
+    for line in table.splitlines():
+        head, sep, tail = line.partition(" - ")
+        fields = head.split()
+        if not sep or len(fields) < 5 or not tail.split():
+            continue
+        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+        inside = target == point or target.startswith(point.rstrip("/") + "/")
+        if inside and len(point) >= len(best):  # the last of equal mounts is on top
+            best, kind = point, tail.split()[0]
+    return kind
+
+
+def recording_process(directory: pathlib.Path) -> str:
+    """Whether the process recording a run is still there, from the lock it
+    holds on blocks/wrapper.jsonl until the run's bundle is written:
+
+    "gone": the lock is free, on a local filesystem, in a folder only its owner
+    can change, on the file the run wrote (not one put in its place since).
+    "held": the record is locked, as by the process recording it.
+    "unknown": none of that can be told for certain here.
+    """
+    if filesystem(directory / "blocks") not in LOCAL_FILESYSTEMS:
+        return "unknown"
+    try:
+        run = os.lstat(directory)
+        blocks = os.lstat(directory / "blocks")
+        fd = os.open(directory / "blocks" / "wrapper.jsonl",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return "unknown"
+    try:
+        file = os.fstat(fd)
+        trusted = (
+            all(stat.S_ISDIR(d.st_mode) and d.st_uid == file.st_uid and not d.st_mode & 0o022
+                for d in (run, blocks))
+            and stat.S_ISREG(file.st_mode) and not file.st_mode & 0o022
+            # Changed after its last write (its times set back, its mode
+            # changed): not plainly the file the run wrote.
+            and file.st_ctime - file.st_mtime < _CHANGED_AFTER_WRITE)
+        if not trusted:
+            return "unknown"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "held"
+        except OSError:
+            return "unknown"
+        return "gone"  # closing the file below lets the lock go at once
+    finally:
+        os.close(fd)
+
+
 def _json(path: pathlib.Path) -> Any:
     data = _read(path)
     if data is None:
@@ -176,6 +248,7 @@ class Runs:
         self.root = root
         # Each run's id and parent, from its run_start, which never changes.
         self._starts: dict[str, tuple[str, Any]] = {}
+        self._gone: set[str] = set()
 
     def directory(self, name: str) -> pathlib.Path | None:
         if not _RUN_NAME.match(name):
@@ -236,8 +309,17 @@ class Runs:
         every, after = beat["every_seconds"], beat["missed_after"]
         valid = all(isinstance(v, int) and not isinstance(v, bool) and v > 0
                     for v in (every, after))
-        return {"written_at": max(written) if written else None,
-                "silent_after": every * after if valid else None}
+        found: dict[str, Any] = {"written_at": max(written) if written else None,
+                                 "silent_after": every * after if valid else None}
+        if written and valid and time.time() - max(written) > every * after:
+            # Quiet past a missed heartbeat: only now is the lock worth asking.
+            if directory.name not in self._gone:
+                if (process := recording_process(directory)) == "gone":
+                    self._gone.add(directory.name)  # a process that ended stays ended
+                found["process"] = process
+            else:
+                found["process"] = "gone"
+        return found
 
     def start(self, name: str, directory: pathlib.Path) -> tuple[str | None, Any]:
         """The run's id and the parent its run_start names, as written: for
