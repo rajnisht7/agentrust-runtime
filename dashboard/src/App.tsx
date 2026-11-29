@@ -128,6 +128,7 @@ export function App() {
                   onClick={() => {
                     setOpened(null);
                     setSelected(r.name);
+                    setWhole(true); // a run chosen in the list opens on its group, if it has one
                   }}
                   className="min-w-0 flex-1 py-2 pr-3 text-left"
                 >

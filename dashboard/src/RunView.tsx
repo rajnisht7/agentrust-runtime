@@ -59,6 +59,24 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [audit, setAudit] = useState<AuditView | null>(null);
+  // Rule and tool names cMCP's verified audit entries give, by the hash a block
+  // holds when a name is not an identifier.
+  const [named, setNamed] = useState<ReadonlyMap<string, string>>(new Map());
+  useEffect(() => {
+    let current = true;
+    const texts = new Set<string>();
+    for (const s of audit?.sessions ?? []) {
+      for (const e of s.entries) {
+        if (!e.hashOk) continue;
+        for (const v of [e.value.policy_rule_matched, e.value.tool_name]) if (typeof v === "string" && v) texts.add(v);
+      }
+    }
+    void Promise.all([...texts].map(async (text) => [await sha256Name(text), text] as const))
+      .then((pairs) => current && setNamed(new Map(pairs)));
+    return () => {
+      current = false;
+    };
+  }, [audit]);
   const [names, setNames] = useState<Names>(knownNames ?? NO_NAMES);
   const failed = verified?.status.state === "failed";
   // The names the record gives, once it verifies: what the wrapper kept is
@@ -182,8 +200,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
       askedBy: askedBy(verified.digests, verified.blocks),
       modelEdge: verified.blocks.some((b) => b.edge === "model-gateway"),
       task: details ? names.task : null,
+      named,
     };
-  }, [verified, kept, details, available, names.task]);
+  }, [verified, kept, details, available, names.task, named]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
@@ -968,7 +987,8 @@ export function statusText(status: Status, coverage: Coverage): string {
     case "info":
       return `Informational signals fired (${status.count})`;
     case "none":
-      return `0 signals · ${coverageLabel(coverage)}`;
+      // A fact, not a judgement: the record verifies and no rule fired.
+      return `Verified · 0 signals · ${coverageLabel(coverage)}`;
   }
 }
 
@@ -1082,4 +1102,10 @@ function Findings({ run, verified }: { run: RunData; verified: Verified }) {
       <p className="mt-1 text-neutral-500">Choose a step or an incident to see its block.</p>
     </div>
   );
+}
+
+/** "sha256:" of a name's UTF-8 bytes, as the edges hash a name that is not an identifier. */
+async function sha256Name(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return `sha256:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }

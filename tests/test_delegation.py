@@ -154,3 +154,37 @@ def test_agent_names_are_checked(tmp_path: pathlib.Path) -> None:
     with pytest.raises(ValueError, match="agent name"):
         delegation.write_delegate_file(tmp_path / "d.json", Ed25519PrivateKey.generate(),
                                        {"Bad Name": "http://x"}, {})
+
+
+def test_a_hosted_agent_can_delegate_in_turn(hosted: dict[str, Any]) -> None:
+    """Three levels: the parent hands to a relay, whose runs hand on to the worker."""
+    tmp = hosted["tmp"]
+    relay_key = Ed25519PrivateKey.generate()
+    worker = hosted["host"].node
+    relay_hex = relay_key.public_key().public_bytes_raw().hex()
+    worker.trusted_root_issuers = frozenset({*worker.trusted_root_issuers, relay_hex})
+    relay = AgentHost(
+        "relay", [sys.executable, str(AGENTS / "delegator.py"), "worker"],
+        {"requester": {"id": "workload:relay-host"}}, relay_key,
+        [hosted["requester"].public_key().public_bytes_raw().hex()],
+        runs_dir=tmp / "runs", cmcp_config=delegation_cmcp_setup(tmp / "cmcp-relay"),
+        delegate={"worker": hosted["url"]})
+    relay_url, stop = serve(create_app(relay))
+    try:
+        result = run_agent(
+            {"requester": {"id": "workload:parent"}, "scope": {"tools": ["agent.delegate"]}},
+            hosted["requester"],
+            [sys.executable, str(AGENTS / "delegator.py"), "relay", "pass it on"],
+            runs_dir=tmp / "runs", cmcp_config=delegation_cmcp_setup(tmp / "cmcp"),
+            delegate={"relay": relay_url}, task="Three levels")
+        relay.wait()
+        hosted["host"].wait()
+    finally:
+        stop()
+    assert result.exit_code == 0, result.notes
+    runs = [_bundle(d) for d in sorted((tmp / "runs").iterdir())]
+    assert len(runs) == 3
+    [root] = [r for r in runs
+              if "parent" not in next(b for b in r["blocks"] if b["kind"] == "run_start")["body"]]
+    group = verify_run_group(runs, trusted_requesters=[root["contract"]["requester"]["key"]])
+    assert (group["classification"], group["codes"], group["gaps"]) == ("verified", [], [])

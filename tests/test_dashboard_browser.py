@@ -1147,6 +1147,9 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         # Each line in its flow's colour, its words hidden until a box is looked
         # at, or all of them with the legend's option.
         assert group.locator("g.react-flow__edge text").all_text_contents() == []
+        # The legend starts folded (it would cover boxes) and opens on a click.
+        assert group.get_by_test_id("legend").count() == 0
+        group.get_by_test_id("legend-open").click()
         group.get_by_test_id("all-labels").check()
         drawn = group.locator("g.react-flow__edge text").all_text_contents()
         for label in ("hands to another agent", "handed over", "handed back", "answer returned",
@@ -1171,6 +1174,10 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         assert re.search(r"parents\s+none", detail), detail
         page.get_by_test_id("show-run").click()
         _status(page, child.name)
+        # Choosing a run in the list opens its whole group again.
+        rows.nth(1).get_by_role("button").click()
+        sync_api.expect(page.get_by_test_id("group-view")).to_be_visible()
+        page.get_by_test_id("show-run").click()
         # The run's graph, laid out while the group covered it, is drawn at its
         # real size once shown (it was blank when hidden with display: none).
         box = page.get_by_test_id("run-view").locator(".react-flow__node").first.bounding_box()

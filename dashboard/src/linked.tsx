@@ -160,7 +160,9 @@ export function LinkedRuns({ runs, name, check, titleOf, onOpen }: {
 }) {
   const me = runs.find((r) => r.name === name);
   const parent = me?.parent ? runs.find((r) => r.run_id === me.parent?.run) : undefined;
-  const children = me?.run_id ? runs.filter((r) => r.parent?.run === me.run_id) : [];
+  // In the order they started (run names begin with the start time).
+  const children = me?.run_id ? runs.filter((r) => r.parent?.run === me.run_id)
+    .sort((a, b) => a.name.localeCompare(b.name)) : [];
   const link = (r: Placed) => (
     <button key={r.name} onClick={() => onOpen(r.name)} title={titleOf(r.name)}
             className="inline-block max-w-[16rem] truncate align-bottom underline decoration-dotted"

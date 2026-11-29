@@ -254,6 +254,10 @@ export interface Context {
   modelEdge: boolean;
   /** The task text the wrapper kept, already checked against the contract. */
   task?: string | null;
+  /** Names a block holds only as "sha256:" of their text (a rule or tool name
+   * that is not an identifier), with the text cMCP's verified audit chain gives
+   * for them: the hash of that text is the signed value. */
+  named?: ReadonlyMap<string, string>;
 }
 
 function seconds(ms: number): string {
@@ -274,6 +278,11 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
   const max = full ? Infinity : 280;
   const signed = (label: string, value: string) => out.push({ label, value, source: "signed" });
   const derived = (label: string, value: string) => out.push({ label, value, source: "derived" });
+  // A name signed only as its hash, named by cMCP's verified audit chain.
+  const namedBy = (value: unknown) => {
+    const text = typeof value === "string" ? ctx.named?.get(value) : undefined;
+    if (text) derived("policy says", `${text} (cMCP's audit chain names it; its SHA-256 is the signed value)`);
+  };
   const kept = (label: string, commitment: unknown, show: (b: Uint8Array) => string | null) => {
     const bytes = typeof commitment === "string" ? ctx.kept.values.get(commitment) : undefined;
     if (!bytes) {
@@ -352,6 +361,7 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       signed("decision", String(body.decision));
       signed("policy", typeof body.rule === "string" ? body.rule
         : body.decision === "deny" ? "none recorded: no policy matched (Cedar's default deny)" : "none recorded");
+      namedBy(body.rule);
       kept("arguments", body.args, (b) => {
         const value = parse(b);
         return value === undefined ? text(b) : compact(value);
@@ -393,6 +403,7 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       signed("tool", String(body.tool));
       signed("decision", String(body.decision));
       signed("policy", typeof body.rule === "string" ? body.rule : "none recorded");
+      namedBy(body.rule);
       if (typeof body.args === "string") {
         kept("arguments", body.args, (b) => {
           const value = parse(b);

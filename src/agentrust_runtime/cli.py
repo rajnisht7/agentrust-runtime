@@ -60,6 +60,8 @@ def main(argv: list[str] | None = None) -> int:
     host.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
     host.add_argument("--no-content", action="store_true")
     host.add_argument("--port", type=int, default=8800)
+    host.add_argument("--delegate", action="append", metavar="NAME=URL",
+                      help="let each child run hand tasks on to the agent NAME at URL; repeatable")
     host.add_argument("agent_command", nargs=argparse.REMAINDER,
                       help="-- then the agent's command; the task is added as its last argument")
 
@@ -153,7 +155,8 @@ def _host(args: argparse.Namespace) -> int:
             load_key(args.requester_key.read_text(encoding="utf-8")),
             [_public_hex(v) for v in args.trust_requester],
             runs_dir=args.runs_dir, model_upstream=args.model_upstream,
-            cmcp_config=args.cmcp_config, keep_content=not args.no_content)
+            cmcp_config=args.cmcp_config, keep_content=not args.no_content,
+            delegate=_peers(args.delegate))
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP

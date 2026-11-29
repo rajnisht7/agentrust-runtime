@@ -344,7 +344,7 @@ group("status box", () => {
     for (const s of states) {
       expect(statusText(s, coverage)).not.toMatch(/\b(safe|green|clean|aligned|distracted|deviated)\b/i);
     }
-    expect(statusText({ state: "none" }, coverage)).toBe("0 signals · quick tier, 3 of 3 edges");
+    expect(statusText({ state: "none" }, coverage)).toBe("Verified · 0 signals · quick tier, 3 of 3 edges");
   });
 });
 

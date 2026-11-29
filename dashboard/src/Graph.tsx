@@ -131,6 +131,8 @@ function LaneLabels({ lanes }: { lanes: string[] }) {
     <div className={`relative ${grouped ? "w-44" : "w-28"} shrink-0 overflow-hidden border-r border-neutral-200 dark:border-neutral-800`}
          aria-label="Lanes">
       {lanes.map((lane, i) => {
+        // Zoomed far out, lanes are closer than a label is tall: every n-th only.
+        if (i % Math.max(1, Math.ceil((grouped ? 30 : 16) / (Y * zoom))) !== 0) return null;
         const [agent, edge] = lane.includes(AGENT_SEP) ? lane.split(AGENT_SEP) : [null, lane];
         return (
           <div key={lane} className="absolute right-2 text-right text-xs font-semibold" data-testid="lane-label"
@@ -169,7 +171,31 @@ function flowColour(l: Link): string {
 }
 
 /** What each kind of line means, kept in a corner of the graph. */
+const LEGEND_KEY = "agentrust.legend";
+
+/** Folded into a small button until opened (it would cover boxes), and
+ * remembered in this browser. */
+function useLegendOpen(): [boolean, (open: boolean) => void] {
+  const [open, setOpen] = useState(() => {
+    try {
+      return localStorage.getItem(LEGEND_KEY) === "open";
+    } catch {
+      return false;
+    }
+  });
+  const set = useCallback((value: boolean) => {
+    setOpen(value);
+    try {
+      localStorage.setItem(LEGEND_KEY, value ? "open" : "closed");
+    } catch {
+      // storage off: for this page only
+    }
+  }, []);
+  return [open, set];
+}
+
 function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels: (v: boolean) => void }) {
+  const [open, setOpen] = useLegendOpen();
   const line = (stroke: string, dash?: string) => (
     <svg width="24" height="8" aria-hidden><line x1="0" y1="4" x2="24" y2="4" stroke={stroke} strokeWidth="2.5"
       strokeDasharray={dash} /></svg>
@@ -177,9 +203,20 @@ function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels:
   const seen = [["asked for", "#7c3aed", true], ["result", "#2563eb", false],
                 ["handed back to the model", "#059669", true], ["hand-off to another agent", "#ea580c", false],
                 ["answer back from it", "#0891b2", false]] as const;
+  if (!open) {
+    return (
+      <button onClick={() => setOpen(true)} data-testid="legend-open"
+              className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"
+              title="What each line's colour and dash mean">
+        {line("#7c3aed", "6 4")}{line("#2563eb")}{line("#ea580c")} lines
+      </button>
+    );
+  }
   return (
     <div className="absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
          data-testid="legend">
+      <button onClick={() => setOpen(false)} className="float-right ml-2 text-neutral-500" aria-label="Fold the legend"
+              data-testid="legend-close">×</button>
       {seen.map(([text, colour, derived]) => (
         <div key={text} className="flex items-center gap-1">{line(colour, derived ? "6 4" : undefined)} {text}</div>
       ))}
@@ -210,6 +247,8 @@ export const GRAPH_LIMIT = 600;
 const WINDOW = 150;
 /** Steps either side of the chosen one that the view opens on, at a readable zoom. */
 const FOCUS = 3;
+/** The most columns a run is fitted whole in; a wider one opens on its first steps. */
+const FIT_COLUMNS = 8;
 // Columns wide enough that a line's words fit between two boxes.
 const X = 250;
 const Y = 110;
@@ -381,9 +420,13 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       };
     });
     // A short run is fitted whole; a longer one opens on the chosen step.
-    const near = within.length <= 40 && !opening ? within
+    // Few blocks in a few columns: all of it; else (a long or wide run) the
+    // first steps, at a readable zoom.
+    const near = within.length <= 40 && lastRank(within) <= FIT_COLUMNS && !opening ? within
       : within.filter((n) => Math.abs(n.rank - centre) <= FOCUS);
-    const focus = [...near.map((n) => ({ id: n.digest })), ...end.map((n) => ({ id: n.id }))];
+    // The "no run_end" marker sits after the last step: part of the first view
+    // only when the whole run is, or a live run opens zoomed out to its far end.
+    const focus = [...near.map((n) => ({ id: n.digest })), ...(near === within ? end.map((n) => ({ id: n.id })) : [])];
     const nodes = [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
       const size = measured.current.get(node.id);
       return size ? { ...node, measured: size } : node;
@@ -405,7 +448,8 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       ...(text && (touching || allLabels) ? {
         label: text,
         labelStyle: { fontSize: 11, fontWeight: 600, fill: stroke },
-        labelBgStyle: { fill: "#ffffff", fillOpacity: 0.95 },
+        // The theme's label background (light or dark), nearly opaque.
+        labelBgStyle: { fillOpacity: 0.95 },
         labelBgPadding: [4, 2] as [number, number],
         labelBgBorderRadius: 3,
       } : {}),

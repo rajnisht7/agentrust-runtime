@@ -93,7 +93,12 @@ credential (issued by the requester's key at the start of the run), records a
 records a `delegation_result` naming the child's `run_end`, and returns the
 answer. A refused hand-off is recorded too, naming no child.
 
-The two bundles verify as a group with `agentrust_trace.group.verify_run_group`.
+`agentrust host --delegate NAME=URL` lets each child run hand tasks on in turn
+(three levels and more; the next host must trust the first host's key).
+Hand-offs made through one cMCP run one at a time, even when the agent asks for
+several at once: cMCP calls a stdio tool server one request at a time.
+
+The bundles verify as a group with `agentrust_trace.group.verify_run_group`.
 In the quick tier the agent could reach the `ca2a` edge without cMCP (it could
 read the token from cMCP's environment); the record would still show the
 delegation, without cMCP's tool call.
