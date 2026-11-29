@@ -210,6 +210,29 @@ export function coverageOf(contract: unknown, blocks: Block[]): Coverage {
   };
 }
 
+/** The lane a block is drawn in: its edge's, except that the wrapper's record of
+ * an edge stopping is drawn in that edge's lane, right after its last block. In
+ * a group a lane is "<agent> · <edge>", and the agent part is kept. */
+export function laneOf(b: Block): string {
+  const stopped = b.kind === "edge_stopped" && typeof b.body?.edge === "string" ? b.body.edge : null;
+  return stopped && b.edge.endsWith("wrapper") ? b.edge.slice(0, -"wrapper".length) + stopped : b.edge;
+}
+
+/** How a process ended, in words: "exit 3" or "killed by SIGTERM". */
+export function howEnded(body: Record<string, unknown> | undefined): string | null {
+  if (typeof body?.exit_signal === "string") return `killed by ${body.exit_signal}`;
+  if (typeof body?.exit_code === "number") return `exit ${body.exit_code}`;
+  return null;
+}
+
+/** A block that says something failed or ended badly: drawn with a red border. */
+export function failedBlock(b: Block): boolean {
+  const body = b.body ?? {};
+  return (b.kind === "tool_result" && body.status === "error")
+    || b.kind === "edge_stopped"
+    || ((b.kind === "run_end" || b.kind === "delegation_result") && body.outcome !== "completed");
+}
+
 export function laneCompare(a: string, b: string): number {
   const i = LANE_ORDER.indexOf(a);
   const j = LANE_ORDER.indexOf(b);
@@ -337,7 +360,7 @@ export function layout(
     const children = (dependents.get(d) ?? []).map((c) => rank.get(c) ?? 1);
     rank.set(d, Math.max(0, Math.min(...children) - 1));
   }
-  const lanes = [...new Set([...byDigest.values()].map((b) => b.edge))].sort(compare);
+  const lanes = [...new Set([...byDigest.values()].map(laneOf))].sort(compare);
   // The list order: a topological order of the drawn links, so no step comes
   // before a block it is linked to; among the steps free to come next, the
   // earliest on its edge's clock goes first (then lane, seq, input order). The
@@ -345,7 +368,7 @@ export function layout(
   const given = new Map([...all.keys()].map((d, i) => [d, i]));
   const placed2 = order.filter((d) => visible(d)).map((d) => {
     const block = all.get(d) as Block;
-    const node = { digest: d, block, lane: lanes.indexOf(block.edge), rank: rank.get(d) ?? 0 };
+    const node = { digest: d, block, lane: lanes.indexOf(laneOf(block)), rank: rank.get(d) ?? 0 };
     const m = missing.get(d);
     return m ? { ...node, missing: m.kind } : node;
   });
@@ -433,15 +456,22 @@ export function quietGaps(report: RunReport | null, digests: string[], blocks: B
   for (const [d, b] of at) if (!last.has(b.edge) || b.seq > (last.get(b.edge) as [number, string])[0]) last.set(b.edge, [b.seq, d]);
   const seconds = (ms: unknown) => (typeof ms === "number" ? `${Math.round(ms / 1000)} s` : "a while");
   const gaps: Link[] = [];
+  // Edges the wrapper saw stop: their stop marker says why they went quiet.
+  const stopped = new Set([...at.values()].filter((b) => b.kind === "edge_stopped" && b.edge === "wrapper")
+    .map((b) => String(b.body?.edge)));
   for (const s of (report?.signals ?? []) as Signal[]) {
     const to = s.block;
     const block = typeof to === "string" ? at.get(to) : undefined;
     if (!block || typeof to !== "string") continue;
     if (s.signal === "heartbeat_missed") {
       const edge = typeof s.edge === "string" ? s.edge : block.edge;
-      const from = edge === block.edge ? block.prev : last.get(edge)?.[1];
+      const atEnd = edge !== block.edge;
+      if (atEnd && stopped.has(edge)) continue;
+      const from = atEnd ? last.get(edge)?.[1] : block.prev;
       if (from && at.has(from)) {
-        gaps.push({ from, to, type: "gap", severity: "hard", label: `no heartbeat from ${edge} for ${seconds(s.gap_ms)}` });
+        gaps.push({ from, to, type: "gap", severity: "hard", label: atEnd
+          ? `${edge} went silent for ${seconds(s.gap_ms)} before the end: crashed or hung (no last heartbeat)`
+          : `no heartbeat from ${edge} for ${seconds(s.gap_ms)}` });
       }
     } else if (s.signal === "silence" && typeof s.after === "string" && at.has(s.after)) {
       gaps.push({ from: s.after, to, type: "gap", severity: "info", label: `silence for ${seconds(s.gap_ms)}` });
@@ -562,6 +592,7 @@ export function labelled(links: Link[], blockOf: (digest: string) => Block | und
     if (from === "tool_call" && to === "tool_result") return { ...l, label: "result" };
     if (from === "delegation" && to === "delegation_result") return { ...l, label: "outcome" };
     if (from === "policy_decision" || to === "policy_decision") return { ...l, label: "decision" };
+    if (to === "edge_stopped" && l.type === "parent") return { ...l, label: "stopped here" };
     return l;
   });
 }
@@ -725,8 +756,14 @@ export function describe(block: Block): string {
   switch (block.kind) {
     case "run_start":
       return body.parent ? "run started, delegated by another run" : "run started";
-    case "run_end":
-      return `run ended: ${str(body.outcome)}`;
+    case "run_end": {
+      const how = howEnded(body);
+      return `run ended: ${str(body.outcome)}${how ? ` (${how})` : ""}`;
+    }
+    case "edge_stopped": {
+      const how = howEnded(body);
+      return `${str(body.edge)} stopped on its own${how ? `: ${how}` : ""}`;
+    }
     case "model_call": {
       const asked = Array.isArray(body.requested_tools)
         ? body.requested_tools.map((t) => str((t as Record<string, unknown>)?.tool))

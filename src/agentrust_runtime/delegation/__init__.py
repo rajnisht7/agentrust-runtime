@@ -46,6 +46,15 @@ _OUTCOMES = ("completed", "blocked", "failed", "killed", "abandoned")
 _ANSWER_MAX = 64 * 1024
 
 
+def _failed(agent: str, ended: Mapping[str, Any]) -> str:
+    """What the delegating agent is told when the child run did not complete."""
+    how = (f" (exit {ended['exit_code']})" if "exit_code" in ended
+           else f" (killed by {ended['exit_signal']})" if "exit_signal" in ended else "")
+    said = ended.get("answer", "").strip()
+    return (f"{agent}'s run ended: {ended['outcome']}{how}"
+            + (f". It printed: {said}" if said else ". It printed nothing."))
+
+
 def capability(agent: str) -> str:
     """The cA2A capability a host grants for running *agent*."""
     return f"agent:{agent}"
@@ -115,7 +124,11 @@ class DelegationEdge:
         timer: bool = True,
         poll_seconds: float = 1.0,
         wait_seconds: float = 6 * 3600,
+        unreachable_seconds: float = 60.0,
     ) -> None:
+        """*wait_seconds*: the longest a child run may take. *unreachable_seconds*:
+        how long its host may go unanswered before the wait gives up, so a host
+        that died does not hold the delegating agent; it gets an error instead."""
         from ca2a_runtime.delegation.credential import DelegationCredential
 
         self.run_id = run.run_id
@@ -126,6 +139,7 @@ class DelegationEdge:
         self.token: str = settings["token"]
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
+        self.unreachable_seconds = unreachable_seconds
         # Commitments under the run's key, so they equal cMCP's for the same
         # arguments and answer (and kept, when the run keeps content).
         self._commit = committer_for(run)
@@ -172,19 +186,26 @@ class DelegationEdge:
             return False, f"{agent} accepted the task but named no run for it"
         handed = self._live.append(
             "delegation", {"credential": credential, "child_run": child_run, **given})
-        ended = self._wait(url, child_run, token)
+        ended, why = self._wait(url, child_run, token)
         if ended is None:
-            return False, f"{agent}'s run {child_run} did not end within the wait"
+            # No end to record: the delegation stays without a result (the group
+            # check reports it unfinished). The agent gets an error, not a hang.
+            return False, f"{agent}'s run {child_run} has no recorded end: {why}"
+        ok = ended["outcome"] == "completed"
+        text = ended["answer"] if ok else _failed(agent, ended)
         self._live.append("delegation_result", {
             "child_run": child_run, "child_end": ended["child_end"], "outcome": ended["outcome"],
-            # The answer as the tool returns it, which cMCP commits as its result.
-            "result": self._commit.bytes(ended["answer"].encode("utf-8", "surrogatepass")),
+            # The text the tool returns, which cMCP commits as its result.
+            "result": self._commit.bytes(text.encode("utf-8", "surrogatepass")),
         }, parents=[block_digest(handed)])
-        return ended["outcome"] == "completed", ended["answer"]
+        return ok, text
 
-    def _wait(self, url: str, child_run: str, token: str) -> dict[str, Any] | None:
-        """Poll the host until the child run ends; its end, outcome and answer."""
+    def _wait(self, url: str, child_run: str,
+              token: str) -> tuple[dict[str, Any] | None, str]:
+        """Poll the host until the child run ends: its end, outcome, how its
+        process ended and its answer; or None and why not."""
         deadline = time.monotonic() + self.wait_seconds
+        heard = time.monotonic()
         request = urllib.request.Request(
             f"{url.rstrip('/')}{STATUS_PATH}{child_run}",
             headers={"Authorization": f"Bearer {token}"})
@@ -192,14 +213,20 @@ class DelegationEdge:
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
                     status = json.loads(response.read(_ANSWER_MAX * 2))
+                heard = time.monotonic()
             except (urllib.error.URLError, OSError, ValueError):
                 status = None
+                if time.monotonic() - heard > self.unreachable_seconds:
+                    return None, (f"its host stopped answering (nothing for "
+                                  f"{self.unreachable_seconds:.0f} s)")
             if (isinstance(status, dict) and status.get("state") == "ended"
                     and isinstance(status.get("child_end"), str)
                     and _DIGEST.fullmatch(status["child_end"])
                     and status.get("outcome") in _OUTCOMES):
                 answer = status.get("answer")
+                how = {k: status[k] for k in ("exit_code", "exit_signal") if k in status}
                 return {"child_end": status["child_end"], "outcome": status["outcome"],
-                        "answer": answer[:_ANSWER_MAX] if isinstance(answer, str) else ""}
+                        "answer": answer[:_ANSWER_MAX] if isinstance(answer, str) else "",
+                        **how}, ""
             time.sleep(self.poll_seconds)
-        return None
+        return None, f"it did not end within {self.wait_seconds:.0f} s"

@@ -3,7 +3,7 @@ import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } 
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
-  askedBy, causes, describe, labelled, LANE_ORDER, layout, verify, view,
+  askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, verify, view,
   type Analysis, type Block, type Link, type Node, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
@@ -199,7 +199,12 @@ export function GroupView({ runs, check, onOpenRun, titleOf }: {
       const task = taskOf(child);
       return `handed a task to ${child.label}${task ? `: ${task}` : ""}`;
     }
-    if (block.kind === "delegation_result" && child) return `${child.label} ended: ${String(block.body?.outcome)}`;
+    if (block.kind === "delegation_result" && child) {
+      // How the child's process ended, from its own signed run_end.
+      const end = (child.run.blocks as Block[]).find((b) => b?.kind === "run_end");
+      const how = howEnded(end?.body);
+      return `${child.label} ended: ${String(block.body?.outcome)}${how && block.body?.outcome !== "completed" ? ` (${how})` : ""}`;
+    }
     if (block.kind === "run_start" && block.body?.parent) {
       const parent = byRun.get(String((block.body.parent as { run?: unknown }).run));
       const task = taskOf(bandOf.get(agentOfLane(n.block.edge)));

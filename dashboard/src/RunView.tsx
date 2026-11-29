@@ -59,6 +59,24 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [audit, setAudit] = useState<AuditView | null>(null);
+  // With Details on, the end of each stopped edge's own log (local, unsigned).
+  const [logs, setLogs] = useState<ReadonlyMap<string, string>>(new Map());
+  const stoppedEdges = useMemo(() => [...new Set((verified?.blocks ?? [])
+    .filter((b) => b.kind === "edge_stopped" && b.edge === "wrapper").map((b) => String(b.body?.edge)))].join(","),
+  [verified]);
+  useEffect(() => {
+    if (!details || !served || !stoppedEdges) return;
+    let current = true;
+    void Promise.all(stoppedEdges.split(",").map((edge) =>
+      fetch(`api/runs/${encodeURIComponent(run.name)}/log/${encodeURIComponent(edge)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((got: { tail: string | null } | null) => [edge, got?.tail ?? null] as const)
+        .catch(() => [edge, null] as const)))
+      .then((all) => current && setLogs(new Map(all.flatMap(([e, t]) => (t ? [[e, t] as const] : [])))));
+    return () => {
+      current = false;
+    };
+  }, [details, served, stoppedEdges, run.name]);
   // Rule and tool names cMCP's verified audit entries give, by the hash a block
   // holds when a name is not an identifier.
   const [named, setNamed] = useState<ReadonlyMap<string, string>>(new Map());
@@ -201,8 +219,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links 
       modelEdge: verified.blocks.some((b) => b.edge === "model-gateway"),
       task: details ? names.task : null,
       named,
+      logs: details ? logs : undefined,
     };
-  }, [verified, kept, details, available, names.task, named]);
+  }, [verified, kept, details, available, names.task, named, logs]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
@@ -330,6 +349,7 @@ const SOURCE_TAG: Record<string, [string, string]> = {
   kept: ["matches record", "Kept content whose commitment this page recomputed and found equal to the signed one"],
   derived: ["derived", "Computed from signed facts by the rule the text states"],
   claim: ["in signed claim", "Read from cMCP's TRACE claim, whose signature this page checked"],
+  local: ["local, not signed", "Kept in the run directory by the wrapper (an edge's own log); nothing in the record covers it"],
 };
 
 function LineRow({ line }: { line: Line }) {

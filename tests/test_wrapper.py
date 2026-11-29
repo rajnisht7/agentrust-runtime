@@ -97,7 +97,7 @@ def test_a_full_run_records_every_edge_and_verifies(setup: dict[str, Any]) -> No
         "fake-tool", "fake-text"]
     start, end = _of(bundle, "wrapper", "run_start")[0], _of(bundle, "wrapper")[-1]
     assert start["body"]["contract"] == contract_digest(bundle["contract"])
-    assert end["kind"] == "run_end" and end["body"] == {"outcome": "completed"}
+    assert end["kind"] == "run_end" and end["body"] == {"outcome": "completed", "exit_code": 0}
 
     # run_end follows every edge's last block.
     last = {e: block_digest(_of(bundle, e)[-1]) for e in ("cmcp", "model-gateway")}
@@ -166,8 +166,33 @@ def test_only_the_edges_asked_for(setup: dict[str, Any], model: bool, cmcp: bool
 def test_the_agents_exit_code_and_outcome(setup: dict[str, Any], code: int, outcome: str) -> None:
     result = _go(setup, [["exit", code]], cmcp=False)
     assert result.exit_code == code
-    assert _of(_bundle(result), "wrapper")[-1]["body"] == {"outcome": outcome}
+    # How the agent's process ended, signed: agent_failed for a non-zero code.
+    assert _of(_bundle(result), "wrapper")[-1]["body"] == {"outcome": outcome, "exit_code": code}
     assert result.report["verification"]["classification"] == "verified"
+    failed = [s for s in result.report["signals"] if s["signal"] == "agent_failed"]
+    assert failed == ([] if code == 0 else [{**failed[0], "exit_code": code}])
+
+
+@pytest.mark.parametrize("signame", ["TERM", "KILL"])  # stopped, and crashed
+def test_an_edge_that_stops_partway_is_signed_where_it_stopped(
+    setup: dict[str, Any], signame: str
+) -> None:
+    result = _go(setup, [
+        ["tool", "weather.get", WEATHER],
+        ["shell", f'pkill -{signame} -f "${{AGENTRUST_RUN_DIR}}/[c]mcp-config.yaml"'],
+        ["sleep", 2], ["model", "fake-text"],
+    ])
+    assert result.exit_code == 0  # the agent carried on
+    bundle = _bundle(result)
+    [stopped] = [b for b in _of(bundle, "wrapper") if b["kind"] == "edge_stopped"]
+    assert stopped["body"] == {"edge": "cmcp", "exit_signal": f"SIG{signame}"}
+    # Its parent is cMCP's last block: where the line breaks off.
+    last = _of(bundle, "cmcp")[-1]
+    assert stopped["parents"] == [block_digest(last)]
+    assert result.report["verification"]["classification"] == "verified"
+    stops = [s["edge"] for s in result.report["signals"] if s["signal"] == "edge_stopped"]
+    assert stops == ["cmcp"]
+    assert any("cmcp stopped on its own" in n for n in result.notes)
 
 
 def test_an_agent_that_cannot_start(setup: dict[str, Any]) -> None:
@@ -187,6 +212,10 @@ def test_a_setup_failure_starts_no_agent(setup: dict[str, Any]) -> None:
     assert _of(bundle, "wrapper")[-1]["body"] == {"outcome": "failed"}
     assert result.report["verification"]["classification"] == "verified"
     assert "Catalog invalid" in (result.directory / "logs" / "cmcp.log").read_text()
+    # cMCP died while starting: signed, so the run says which edge failed and how.
+    [stopped] = [b for b in _of(bundle, "wrapper") if b["kind"] == "edge_stopped"]
+    assert stopped["body"]["edge"] == "cmcp" and stopped["body"]["exit_code"] != 0
+    assert any(s["signal"] == "edge_stopped" for s in result.report["signals"])
 
 
 def _cli_run(setup: dict[str, Any], plan: list[Any], *extra: str) -> subprocess.Popen[str]:
@@ -226,7 +255,8 @@ def test_a_signal_to_the_wrapper_reaches_the_agent(setup: dict[str, Any], signum
     _, err = proc.communicate(timeout=60)
     assert proc.returncode == 128 + signum
     bundle = _only_bundle(setup)
-    assert _of(bundle, "wrapper")[-1]["body"] == {"outcome": "killed"}
+    assert _of(bundle, "wrapper")[-1]["body"] == {
+        "outcome": "killed", "exit_signal": signal.Signals(signum).name}
     assert bundle["report"]["verification"]["classification"] == "verified"
     assert "run: verified" in err
 
@@ -241,7 +271,8 @@ def test_an_agent_that_handles_sigint_and_carries_on_was_not_killed(
     proc.communicate(timeout=60)
     assert proc.returncode == 0
     assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 1, "sigterm": 0}
-    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "completed"}
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {
+        "outcome": "completed", "exit_code": 0}
 
 
 def test_ctrl_c_at_the_terminal_reaches_the_agent_once(setup: dict[str, Any]) -> None:
@@ -278,7 +309,8 @@ def test_ctrl_c_at_the_terminal_reaches_the_agent_once(setup: dict[str, Any]) ->
         os.close(master)
     assert proc.returncode == 0
     assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 1, "sigterm": 0}
-    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "completed"}
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {
+        "outcome": "completed", "exit_code": 0}
 
 
 def test_sigterm_to_the_wrapper_is_killed_even_if_the_agent_exits_cleanly(
@@ -290,7 +322,7 @@ def test_sigterm_to_the_wrapper_is_killed_even_if_the_agent_exits_cleanly(
     proc.communicate(timeout=60)
     assert _agent_log(setup)[-1] == {"step": "interrupted", "sigint": 0, "sigterm": 1}
     assert proc.returncode == 128 + signal.SIGTERM
-    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "killed"}
+    assert _of(_only_bundle(setup), "wrapper")[-1]["body"] == {"outcome": "killed", "exit_code": 0}
 
 
 def test_the_cli_prints_a_summary_and_returns_the_agents_code(setup: dict[str, Any]) -> None:

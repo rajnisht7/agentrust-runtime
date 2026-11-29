@@ -48,6 +48,18 @@ For each run the wrapper:
    and the run report (verification and deviation signals);
 5. deletes the edge keys, so no one can add blocks to the run later.
 
+How processes ended is signed too. `run_end` gives the agent's `exit_code`, or the
+`exit_signal` that ended it. While the run goes on, the wrapper watches each edge's
+process; one that ends before the wrapper stops it (it crashed, or was stopped from
+outside) gets an `edge_stopped` block at once, naming the edge and how it ended,
+after that edge's last block. The verifier reports it as the hard signal
+`edge_stopped`, and a failed agent as `agent_failed`. The dashboard draws the stop
+in that edge's lane where it broke off, and with Details on shows the last lines of
+the edge's own log (kept in the run directory, not signed). A delegated agent that
+fails, is killed or whose host stops answering never fails the delegating agent: it
+gets an error result saying what happened (the wait for a silent host gives up
+after a minute).
+
 Each edge also keeps what it committed to (prompts, replies, tool arguments and
 results) in `content/` in the run directory (0600), for the run's owner: the
 blocks hold only keyed commitments, so this is what lets the dashboard show what

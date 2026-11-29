@@ -494,3 +494,16 @@ def test_a_symlinked_policy_folder_is_not_read(dashboard, tmp_path) -> None:
     (directory / "policies").symlink_to(elsewhere)
     assert httpx.get(url + f"/api/runs/{NAME}/inputs").json() == {
         "policies": {}, "catalog": None, "manifest": None, "trust_anchor": None}
+
+
+def test_a_stopped_edges_log_tail_is_served_and_names_are_checked(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "logs" / "cmcp.log").write_text("x" * 5000 + "\nstarting\nTraceback: boom\n")
+    got = httpx.get(url + f"/api/runs/{NAME}/log/cmcp").json()
+    assert got["edge"] == "cmcp" and got["tail"].endswith("Traceback: boom\n")
+    assert len(got["tail"]) <= 4096 and not got["tail"].startswith("x")  # whole lines only
+    assert httpx.get(url + f"/api/runs/{NAME}/log/model-gateway").json() == {
+        "edge": "model-gateway", "tail": None}
+    for bad in ("..%2Fcontract", "wrapper", "cmcp.log"):
+        assert httpx.get(url + f"/api/runs/{NAME}/log/{bad}").status_code == 404

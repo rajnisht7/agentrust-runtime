@@ -41,6 +41,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -92,6 +93,8 @@ class Edge:
     process: subprocess.Popen[bytes] | None = None
     run_file: pathlib.Path | None = None
     stopped_early: int | None = None
+    #: Whether its stop was signed as an edge_stopped block.
+    stop_recorded: bool = False
 
 
 @dataclass
@@ -215,6 +218,8 @@ class RecordedRun:
         #: The run_end block, once finished.
         self.end: dict[str, Any] | None = None
         self._finished = False
+        self._watching = threading.Event()
+        self._watcher: threading.Thread | None = None
 
         directory = self.directory = _run_directory(runs_dir)
         for sub in ("blocks", "edges", "logs", "tips", *(("content",) if keep_content else ())):
@@ -289,8 +294,37 @@ class RecordedRun:
                 _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env)
         except RunError as exc:
             self.notes.append(f"setup failed: {exc}")
+            self._record_stops()  # an edge that died while starting, signed
             self.finish("failed")
             raise
+        self._watcher = threading.Thread(target=self._watch, name="edge-watcher", daemon=True)
+        self._watcher.start()
+
+    #: How often the wrapper checks that its edges are still running.
+    WATCH_SECONDS = 0.5
+
+    def _watch(self) -> None:
+        """Sign an edge_stopped block the moment an edge's process ends on its own."""
+        while not self._watching.wait(self.WATCH_SECONDS):
+            self._record_stops()
+
+    def _record_stops(self) -> None:
+        """For each edge whose process has ended and was not stopped by the
+        wrapper: edge_stopped, after its last block, with how it ended."""
+        for edge in self.edges.values():
+            if edge.process is None or edge.stop_recorded:
+                continue
+            code = edge.process.poll()
+            if code is None:
+                continue
+            edge.stop_recorded = True
+            tip = self._tips.read().get(edge.name)
+            try:
+                self._wrapper.append("edge_stopped", {"edge": edge.name, **_how(code)},
+                                     parents=[tip] if tip else [])
+            except ValueError as exc:  # the run has ended: nothing follows run_end
+                logger.warning("could not record that %s stopped: %s", edge.name, exc)
+            self.notes.append(f"{edge.name} stopped on its own ({_how_text(code)}); see its log")
 
     @property
     def env(self) -> dict[str, str]:
@@ -309,12 +343,18 @@ class RecordedRun:
             env["AGENTRUST_CMCP_URL"] = self.edges["cmcp"].url + "/mcp"
         return env
 
-    def finish(self, outcome: str) -> None:
+    def finish(self, outcome: str, agent_exit: int | None = None) -> None:
         """Stop the edges, write run_end after their last blocks, delete the edge
-        keys, and assemble the bundle. Only the first call does anything."""
+        keys, and assemble the bundle. Only the first call does anything.
+        *agent_exit*, the agent process's return code (negative: the signal that
+        ended it), goes into run_end as exit_code or exit_signal."""
         if self._finished:
             return
         self._finished = True
+        self._watching.set()
+        if self._watcher is not None and self._watcher is not threading.current_thread():
+            self._watcher.join()
+        self._record_stops()  # one that ended since the last check
         cmcp = self.edges.get("cmcp")
         if cmcp is not None and cmcp.process is not None and cmcp.process.poll() is None:
             note = _close_cmcp_session(cmcp, self.directory)
@@ -328,8 +368,9 @@ class RecordedRun:
         # The edges have written their last blocks; run_end follows all of them.
         self._wrapper.close()
         last = {name: tip for name, tip in self._tips.read().items() if name != "wrapper"}
+        how = _how(agent_exit) if agent_exit is not None else {}
         self.end = self._wrapper.append(
-            "run_end", {"outcome": outcome}, parents=sorted(last.values()))
+            "run_end", {"outcome": outcome, **how}, parents=sorted(last.values()))
         for edge in self.edges.values():
             if edge.run_file is not None:
                 edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
@@ -364,10 +405,11 @@ def run_agent(
     except RunError:
         pass  # finished already, with the reason in notes
     else:
+        returned: int | None = None
         try:
-            exit_code, outcome = _run_agent(command, {**os.environ, **recorded.env})
+            exit_code, outcome, returned = _run_agent(command, {**os.environ, **recorded.env})
         finally:
-            recorded.finish(outcome)
+            recorded.finish(outcome, returned)
     return RunResult(exit_code=exit_code, directory=recorded.directory, bundle=recorded.bundle,
                      report=recorded.report, notes=recorded.notes)
 
@@ -455,11 +497,28 @@ def _in_terminal_foreground() -> bool:
         return False
 
 
-def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str]:
+def _how(code: int) -> dict[str, Any]:
+    """A process's return code as run_end and edge_stopped give it: exit_code, or,
+    for a negative code (a signal ended it), exit_signal by name."""
+    if code < 0:
+        try:
+            return {"exit_signal": signal.Signals(-code).name}
+        except ValueError:
+            return {"exit_signal": f"SIG{-code}"}
+    return {"exit_code": min(code, 255)}
+
+
+def _how_text(code: int) -> str:
+    how = _how(code)
+    return f"exit {how['exit_code']}" if "exit_code" in how else f"killed by {how['exit_signal']}"
+
+
+def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str, int | None]:
     """Run the agent, passing SIGTERM, and SIGINT not sent through the terminal,
-    on to it. Returns its exit code (128 + signal when a signal ended it) and the
-    run's outcome: killed if a signal ended it or the wrapper was told to stop,
-    otherwise completed or failed by its exit code.
+    on to it. Returns its exit code (128 + signal when a signal ended it), the
+    run's outcome (killed if a signal ended it or the wrapper was told to stop,
+    otherwise completed or failed by its exit code), and the process's own return
+    code (negative for a signal; None if it never started), for run_end.
 
     A Ctrl-C at the terminal reaches the agent directly. Passing it on as well
     would deliver it twice, which an interactive agent reads as "quit" rather
@@ -469,7 +528,7 @@ def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str]:
         agent = subprocess.Popen(command, env=env)
     except OSError as exc:
         logger.error("could not start the agent: %s", exc)
-        return 127, "failed"
+        return 127, "failed", None
     interrupted: list[int] = []
 
     def forward(signum: int, _frame: FrameType | None) -> None:
@@ -486,10 +545,10 @@ def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str]:
         for s, handler in previous.items():
             signal.signal(s, handler)
     if code < 0:
-        return 128 - code, "killed"
+        return 128 - code, "killed", code
     if signal.SIGTERM in interrupted:
-        return code if code else 128 + signal.SIGTERM, "killed"
-    return code, "completed" if code == 0 else "failed"
+        return code if code else 128 + signal.SIGTERM, "killed", code
+    return code, "completed" if code == 0 else "failed", code
 
 
 def _start_model_gateway(edge: Edge, upstreams: dict[str, str], directory: pathlib.Path) -> None:

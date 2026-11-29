@@ -9,10 +9,10 @@
 // Nothing is guessed: content that was not kept, or does not match, is shown
 // as not kept.
 
-import type { Block } from "./model";
+import { howEnded, type Block } from "./model";
 import { clock } from "./time";
 
-export type Source = "signed" | "kept" | "derived" | "claim";
+export type Source = "signed" | "kept" | "derived" | "claim" | "local";
 
 export interface Line {
   label: string;
@@ -258,6 +258,9 @@ export interface Context {
    * that is not an identifier), with the text cMCP's verified audit chain gives
    * for them: the hash of that text is the signed value. */
   named?: ReadonlyMap<string, string>;
+  /** The end of each stopped edge's own log, as the wrapper kept it in the run
+   * directory: what the process said before it stopped. Not signed. */
+  logs?: ReadonlyMap<string, string>;
 }
 
 function seconds(ms: number): string {
@@ -306,8 +309,20 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         });
       }
       break;
+    case "edge_stopped": {
+      signed("edge", String(body.edge));
+      signed("how it ended", howEnded(body) ?? "not recorded");
+      signed("what", "its process ended before the wrapper stopped it; nothing it would have observed after this is in the record");
+      const last = (block.parents ?? []).map((p) => ctx.byDigest.get(p)).find(Boolean);
+      derived("where", last ? `after its last block (${last.kind} #${last.seq})` : "before it wrote any block");
+      const log = ctx.logs?.get(String(body.edge));
+      if (log) out.push({ label: "its log, last lines", value: full ? log : clip(log.trim().split("\n").slice(-6).join("\n"), max), source: "local" });
+      break;
+    }
     case "run_end": {
       signed("outcome", String(body.outcome));
+      const how = howEnded(body);
+      if (how) signed("agent's process", how);
       const start = [...ctx.byDigest.values()].find((b) => b.kind === "run_start");
       if (start && typeof start.t?.observed_at === "number" && typeof block.t?.observed_at === "number") {
         derived("run length", `${seconds(block.t.observed_at - start.t.observed_at)} from run_start (wrapper's clock)`);

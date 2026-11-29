@@ -5,8 +5,10 @@ import {
   describe,
   EXPORT_FORMAT,
   exportIncidents,
+  failedBlock,
   fields,
   flows,
+  laneOf,
   incidentsOf,
   layout,
   quietGaps,
@@ -305,6 +307,21 @@ group("layout", () => {
     expect(rankOf(new Map([["a0", ["a1"]]])).get("a0")).toBe(1);
   });
 
+  it("shows how processes ended: an edge's stop in its own lane, failures in words and red", () => {
+    const b = (kind: string, edge: string, body: Record<string, unknown>) =>
+      ({ kind, edge, seq: 0, prev: null, parents: [], t: { observed_at: 0 }, body }) as unknown as Block;
+    const stop = b("edge_stopped", "wrapper", { edge: "cmcp", exit_signal: "SIGKILL" });
+    expect(laneOf(stop)).toBe("cmcp");
+    expect(laneOf({ ...stop, edge: "researcher · wrapper" })).toBe("researcher · cmcp"); // in a group
+    expect(laneOf(b("edge_stopped", "cmcp", { edge: "cmcp" }))).toBe("cmcp");
+    expect(describe(stop)).toBe("cmcp stopped on its own: killed by SIGKILL");
+    expect(describe(b("run_end", "wrapper", { outcome: "failed", exit_code: 3 }))).toBe("run ended: failed (exit 3)");
+    expect(failedBlock(stop)).toBe(true);
+    expect(failedBlock(b("run_end", "wrapper", { outcome: "completed", exit_code: 0 }))).toBe(false);
+    expect(failedBlock(b("delegation_result", "ca2a", { outcome: "killed" }))).toBe(true);
+    expect(failedBlock(b("tool_result", "cmcp", { status: "error" }))).toBe(true);
+  });
+
   it("puts each block's reasons on its node", async () => {
     const a = await analyse(run({}, denyBundle));
     const denial = a.nodes.find((n) => n.block.body.decision === "deny")!;
@@ -421,7 +438,7 @@ group("gaps drawn on the graph", () => {
     expect(quietGaps(report, v.digests, v.blocks)).toEqual([
       { from: call, to: result, type: "gap", severity: "hard", label: "no heartbeat from cmcp for 31 s" },
       { from: v.digests[v.blocks.indexOf(lastModel)], to: end, type: "gap", severity: "hard",
-        label: "no heartbeat from model-gateway for 64 s" },
+        label: "model-gateway went silent for 64 s before the end: crashed or hung (no last heartbeat)" },
     ]); // the silence over the same two blocks is folded into the missed heartbeat
     const alone = { ...report, signals: [report.signals[2]] };
     expect(quietGaps(alone, v.digests, v.blocks)).toEqual([

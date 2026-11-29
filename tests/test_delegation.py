@@ -188,3 +188,60 @@ def test_a_hosted_agent_can_delegate_in_turn(hosted: dict[str, Any]) -> None:
               if "parent" not in next(b for b in r["blocks"] if b["kind"] == "run_start")["body"]]
     group = verify_run_group(runs, trusted_requesters=[root["contract"]["requester"]["key"]])
     assert (group["classification"], group["codes"], group["gaps"]) == ("verified", [], [])
+
+
+def test_a_child_that_fails_gives_its_parent_an_error_not_a_crash(
+        tmp_path: pathlib.Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("CMCP_DEV_MODE", "1")
+    requester = Ed25519PrivateKey.generate()
+    failing = AgentHost(
+        "flaky", [sys.executable, "-c", "import sys; print('boom'); sys.exit(2)"],
+        {"requester": {"id": "workload:flaky-host"}}, Ed25519PrivateKey.generate(),
+        [requester.public_key().public_bytes_raw().hex()], runs_dir=tmp_path / "runs")
+    url, stop = serve(create_app(failing))
+    try:
+        result = run_agent(
+            {"requester": {"id": "workload:parent"}}, requester,
+            [sys.executable, str(AGENTS / "delegator.py"), "flaky", "try this"],
+            runs_dir=tmp_path / "runs", cmcp_config=delegation_cmcp_setup(tmp_path / "cmcp"),
+            delegate={"flaky": url}, task="Delegate to a flaky agent")
+        failing.wait()
+    finally:
+        stop()
+    # The delegating agent got a tool error and carried on (it exits 1 on its own
+    # because its one task failed); its run is whole.
+    assert result.exit_code == 1
+    assert result.report is not None
+    assert result.report["verification"]["classification"] == "verified"
+    parent = _bundle(result.directory)
+    [back] = [b for b in parent["blocks"] if b["kind"] == "delegation_result"]
+    [answer] = [b for b in parent["blocks"] if b["kind"] == "tool_result"]
+    assert back["body"]["outcome"] == "failed" and answer["body"]["status"] == "error"
+    assert back["body"]["result"] == answer["body"]["result"]  # the text the agent got
+    log = (result.directory / "content" / "cmcp.jsonl").read_text()
+    assert any(b"flaky's run ended: failed (exit 2). It printed: boom" in _data(line)
+               for line in log.splitlines())
+    [child_dir] = [d for d in (tmp_path / "runs").iterdir() if d != result.directory]
+    child = _bundle(child_dir)
+    end = [b for b in child["blocks"] if b["kind"] == "run_end"][0]
+    assert end["body"] == {"outcome": "failed", "exit_code": 2}
+    group = verify_run_group([parent, child], trusted_requesters=[
+        parent["contract"]["requester"]["key"]])
+    assert group["classification"] == "verified"
+
+
+def _data(line: str) -> bytes:
+    import base64
+
+    data = json.loads(line)["data"]
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def test_a_host_that_stops_answering_ends_the_wait() -> None:
+    """A host that died must not hold the delegating agent: the wait gives up."""
+    edge = delegation.DelegationEdge.__new__(delegation.DelegationEdge)
+    edge.wait_seconds, edge.unreachable_seconds, edge.poll_seconds = 30.0, 0.3, 0.05
+    started = __import__("time").monotonic()
+    ended, why = edge._wait("http://127.0.0.1:9", "sha256:" + "0" * 64, "token")
+    assert ended is None and "stopped answering" in why
+    assert __import__("time").monotonic() - started < 5

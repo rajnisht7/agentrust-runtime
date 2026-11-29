@@ -16,7 +16,7 @@ import {
   useViewport,
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { describe, type Analysis, type Link, type Node } from "./model";
+import { describe, failedBlock, type Analysis, type Link, type Node } from "./model";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -160,6 +160,7 @@ const FLOWS: [string, string][] = [
   ["handed back", "#0891b2"],
   ["answer returned", "#0891b2"],
   ["outcome", "#c2410c"],
+  ["stopped here", "#dc2626"],
 ];
 const FLOW_COLOUR = new Map(FLOWS);
 
@@ -202,7 +203,7 @@ function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels:
   );
   const seen = [["asked for", "#7c3aed", true], ["result", "#2563eb", false],
                 ["handed back to the model", "#059669", true], ["hand-off to another agent", "#ea580c", false],
-                ["answer back from it", "#0891b2", false]] as const;
+                ["answer back from it", "#0891b2", false], ["an edge stopped here", "#dc2626", false]] as const;
   if (!open) {
     return (
       <button onClick={() => setOpen(true)} data-testid="legend-open"
@@ -262,6 +263,7 @@ const KIND_COLOUR: Record<string, string> = {
   policy_decision: "#0d9488",
   delegation: "#c2410c",
   delegation_result: "#c2410c",
+  edge_stopped: "#dc2626",
 };
 
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured
@@ -356,6 +358,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     const blocks: FlowNode[] = within.map((n) => {
       if (n.missing) return placeholder(n.digest, xOf(n.rank), n.lane * Y + (n.missing === "parent" ? Y / 2 : 0), n.missing);
       const signalled = n.reasons.length > 0;
+      const failed = failedBlock(n.block);
       const hard = n.reasons.some((r) => r.severity !== "info");
       const size = sizes.get(n.digest) ?? null;
       const data: BlockData = {
@@ -382,8 +385,11 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         draggable: false,
         style: {
           width: size?.width ?? BOX_WIDTH,
-          borderWidth: n.digest === selected ? 3 : signalled && highlight ? 3 : 1,
-          borderColor: hard ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
+          // Something that failed or ended badly: red, and an edge's stop dashed,
+          // drawn where its lane breaks off.
+          borderWidth: n.digest === selected ? 3 : (signalled && highlight) || failed ? 2 : 1,
+          borderStyle: n.block.kind === "edge_stopped" ? "dashed" : "solid",
+          borderColor: hard || failed ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
           opacity: highlight && !signalled ? 0.35 : 1,
         },
       };

@@ -158,23 +158,25 @@ class AgentHost:
 
     def _run(self, recorded: RecordedRun, task: str, state: dict[str, Any]) -> None:
         answer = recorded.directory / ANSWER_FILE
-        outcome = "failed"
+        outcome, returned = "failed", None
         try:
             recorded.start()
         except RunError:
             pass  # finished already, outcome failed, the reason in its notes
         else:
             try:
-                outcome = _run_child([*self.command, task], {**os.environ, **recorded.env}, answer)
+                outcome, returned = _run_child([*self.command, task],
+                                               {**os.environ, **recorded.env}, answer)
             finally:
-                recorded.finish(outcome)
+                recorded.finish(outcome, returned)
         end = recorded.end
         text = answer.read_text(encoding="utf-8", errors="replace")[:_ANSWER_MAX] \
             if answer.exists() else ""
+        how = {k: end["body"][k] for k in ("exit_code", "exit_signal") if end and k in end["body"]}
         with self._lock:
             state.update(state="ended", answer=text,
                          child_end=block_digest(end) if end else None,
-                         outcome=end["body"]["outcome"] if end else "failed")
+                         outcome=end["body"]["outcome"] if end else "failed", **how)
 
     def wait(self) -> None:
         """Wait for every child run started so far to end (tests, shutdown)."""
@@ -182,18 +184,20 @@ class AgentHost:
             thread.join()
 
 
-def _run_child(command: list[str], env: Mapping[str, str], answer: pathlib.Path) -> str:
-    """Run the agent, what it prints kept as its answer (0600). Its outcome."""
+def _run_child(command: list[str], env: Mapping[str, str],
+               answer: pathlib.Path) -> tuple[str, int | None]:
+    """Run the agent, what it prints kept as its answer (0600). Its outcome and
+    its return code (negative for a signal; None if it never started)."""
     fd = os.open(answer, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as out:
         try:
             code = subprocess.run(command, env=dict(env), stdout=out,
                                   stdin=subprocess.DEVNULL, check=False).returncode
         except OSError:
-            return "failed"
+            return "failed", None
     if code < 0:
-        return "killed"
-    return "completed" if code == 0 else "failed"
+        return "killed", code
+    return ("completed" if code == 0 else "failed"), code
 
 
 def create_app(host: AgentHost) -> Starlette:

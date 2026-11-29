@@ -67,6 +67,10 @@ _BLOCK_FILE = re.compile(r"^[a-z][a-z0-9-]{0,63}\.jsonl$")
 _PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
 _POLICY_FILE = re.compile(rf"^(?:{_PART}/){{0,8}}{_PART}$")
 LABEL_FILE = "label.json"
+#: An edge whose log may be read: the edges' names.
+_EDGE_NAME = re.compile(r"^(model-gateway|cmcp|ca2a|egress-proxy|sandbox)$")
+#: How much of the end of an edge's log is shown.
+LOG_TAIL_BYTES = 4096
 #: The longest label, as for the contract's signed name.
 MAX_LABEL = 200
 _NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AgenTrust dashboard</title>
@@ -344,6 +348,30 @@ class Runs:
             entries = []
         return {"entries": entries, "claim": _json(directory / "cmcp-trace-claim.json")}
 
+    def log(self, name: str, edge: str) -> dict[str, Any] | None:
+        """The end of an edge's log (logs/<edge>.log), as text: what the process
+        said before it stopped. Kept locally by the wrapper; never signed."""
+        directory = self.directory(name)
+        if directory is None or not _EDGE_NAME.match(edge):
+            return None
+        path = directory / "logs" / f"{edge}.log"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return {"edge": edge, "tail": None}
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return {"edge": edge, "tail": None}
+            start = max(0, info.st_size - LOG_TAIL_BYTES)
+            handle.seek(start)
+            data = handle.read(LOG_TAIL_BYTES)
+        text = data.decode("utf-8", errors="replace")
+        if start:
+            text = text[text.find("\n") + 1:]  # from the first whole line
+        return {"edge": edge, "tail": text}
+
     def run(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
         return self.snapshot(directory)[0] if directory is not None else None
@@ -413,6 +441,12 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         claim once the session closed. Entries are passed as the exact text
         cMCP stored, since the page hashes those bytes."""
         found = await asyncio.to_thread(runs.audit, request.path_params["name"])
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
+    async def run_log(request: Request) -> Response:
+        """{"edge", "tail"}: the end of an edge's log, for a stopped edge's details."""
+        found = await asyncio.to_thread(runs.log, request.path_params["name"],
+                                        request.path_params["edge"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_events(request: Request) -> Response:
@@ -489,6 +523,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),
+        Route("/api/runs/{name}/log/{edge}", run_log),
         Route("/api/runs/{name}/label", run_label, methods=["POST"]),
         Route("/api/events", list_events),
     ]
