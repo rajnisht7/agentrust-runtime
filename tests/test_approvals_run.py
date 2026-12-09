@@ -1,0 +1,269 @@
+"""Approvals through the wrapper, end to end: real edge processes, the scripted
+agent on the official clients, and the bundle checked by the verifier."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pathlib
+import threading
+import time
+from typing import Any
+
+import pytest
+from agentrust_trace.behavior import block_digest
+from agentrust_trace.signals import run_report
+
+from agentrust_runtime import asks
+from agentrust_runtime.cli import main as cli
+from agentrust_runtime.run import APPROVALS_RULES, Approvals, RunError, task_commitment
+from agentrust_runtime.run import run_agent as run
+from tests.test_wrapper import AGENT, _agent_log, _bundle, _of, _template
+
+
+def _run(setup: dict[str, Any], plan: list[Any], approvals: Approvals, **kw: Any) -> Any:
+    os.environ["AGENT_PLAN"] = json.dumps(plan)
+    return run(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+               model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"],
+               approvals=approvals, **kw)
+
+
+def answer_in_run(runs: pathlib.Path, *answers: tuple[bool, str | None]) -> threading.Thread:
+    """Find the run's approvals.jsonl, then answer its asks in order."""
+
+    def go() -> None:
+        deadline = time.monotonic() + 60
+        path = None
+        while path is None and time.monotonic() < deadline:
+            found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
+            path = found[-1] if found else None
+            time.sleep(0.05)
+        if path is None:
+            return
+        done: set[str] = set()
+        for allow, remember in answers:
+            while time.monotonic() < deadline:
+                open_ = [e["ask"] for e in asks.waiting(path) if e["ask"] not in done]
+                if open_:
+                    asks.answer(path, open_[0], allow, remember)
+                    done.add(open_[0])
+                    break
+                time.sleep(0.05)
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    return thread
+
+
+def _loop(setup: dict[str, Any]) -> dict[str, Any]:
+    [step] = [e for e in _agent_log(setup) if e["step"] == "loop"]
+    return step
+
+
+def _hard(result: Any) -> list[str]:
+    return [f["signal"] for f in result.report["signals"] if f["severity"] == "hard"]
+
+
+def test_an_approved_action_runs_and_the_record_shows_it_was_approved(setup):
+    answer_in_run(setup["tmp"] / "runs", (True, None))
+    result = _run(setup, [["loop", "fake-agent"]], Approvals(timeout_seconds=30))
+    assert result.exit_code == 0
+    step = _loop(setup)
+    assert step["called"] == ["weather.get"] and step["answer"].startswith("Done.")
+    bundle = _bundle(result)
+    [approval] = _of(bundle, "model-gateway", "approval")
+    assert approval["body"]["decision"] == "approved"
+    assert approval["body"]["tool"] == "weather_get"  # the model's name for weather.get
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    assert _hard(result) == []  # the call cMCP carried is the one approved
+    assert bundle["contract"]["approvals"] == {"timeout_seconds": 30}
+
+
+def test_a_denied_action_reaches_the_agent_as_text_and_is_never_run(setup):
+    answer_in_run(setup["tmp"] / "runs", (False, None))
+    result = _run(setup, [["loop", "fake-agent"]],
+                  Approvals(timeout_seconds=30, guidance={"weather_get": "Say you cannot."}))
+    step = _loop(setup)
+    assert step["called"] == []
+    assert step["answer"].endswith("Say you cannot.")
+    signals = [f["signal"] for f in result.report["signals"]]
+    assert "approval_denied" in signals and _hard(result) == []
+    bundle = _bundle(result)
+    assert _of(bundle, "cmcp", "tool_call") == []
+    # The guidance the agent got is the one the contract committed to.
+    rules = json.loads((result.directory / APPROVALS_RULES).read_text())
+    kept = rules["guidance"]["weather_get"]
+    salt = base64.urlsafe_b64decode(kept["salt"] + "==")
+    assert kept["commitment"] == task_commitment("Say you cannot.", salt)
+    assert bundle["contract"]["approvals"]["guidance"] == {"weather_get": kept["commitment"]}
+    [approval] = _of(bundle, "model-gateway", "approval")
+    assert approval["body"]["guidance"] == kept["commitment"]
+
+
+def test_the_deny_limit_stops_the_agent_and_the_run_ends_blocked(setup):
+    answer_in_run(setup["tmp"] / "runs", (False, None))
+    started = time.monotonic()
+    result = _run(setup, [["loop", "fake-agent"], ["hang"]],
+                  Approvals(timeout_seconds=30, deny_limit=1))
+    assert time.monotonic() - started < 30  # stopped, not left hanging
+    end = _of(_bundle(result), "wrapper", "run_end")[0]
+    assert end["body"]["outcome"] == "blocked"
+    assert any("stopped the run" in n and "deny limit" in n for n in result.notes)
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_an_excepted_tool_runs_without_asking(setup):
+    result = _run(setup, [["loop", "fake-agent"]],
+                  Approvals(timeout_seconds=30, except_tools=("weather_get",)))
+    assert _loop(setup)["called"] == ["weather.get"]
+    assert _of(_bundle(result), "model-gateway", "approval") == []
+    assert _hard(result) == []
+
+
+def test_a_call_no_one_approved_is_a_hard_signal(setup):
+    """After the approved call, the agent runs the same tool for another city: the
+    arguments were never approved."""
+    answer_in_run(setup["tmp"] / "runs", (True, None))
+    result = _run(setup, [["loop", "fake-agent"], ["tool", "weather.get", {"city": "Rome"}]],
+                  Approvals(timeout_seconds=30))
+    calls = _of(_bundle(result), "cmcp", "tool_call")
+    assert [c["body"]["decision"] for c in calls] == ["allow", "allow"]
+    assert [(f["signal"], f["block"]) for f in result.report["signals"]
+            if f["severity"] == "hard"] == [
+        ("unapproved_action", block_digest(calls[1]))]
+
+
+def test_the_signals_recompute_from_the_bundle_alone(setup):
+    answer_in_run(setup["tmp"] / "runs", (True, None))
+    result = _run(setup, [["loop", "fake-agent"]], Approvals(timeout_seconds=30))
+    bundle = _bundle(result)
+    assert run_report(bundle["blocks"], bundle["contract"]) == bundle["report"]
+
+
+# ── Setting it up ────────────────────────────────────────────────────────────
+
+
+def test_approvals_need_a_model_upstream(setup):
+    with pytest.raises(RunError, match="model upstream"):
+        run(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+            approvals=Approvals())
+
+
+def test_approvals_are_given_once(setup):
+    with pytest.raises(RunError, match="once"):
+        run(_template(approvals={"timeout_seconds": 5}), setup["requester"], AGENT,
+            runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
+            approvals=Approvals())
+
+
+def test_guidance_in_the_contract_needs_its_text(setup):
+    with pytest.raises(RunError, match="text"):
+        run(_template(approvals={"timeout_seconds": 5, "default_guidance": "sha256:" + "a" * 64}),
+            setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+            model_upstream=setup["upstream"])
+
+
+def test_a_bad_timeout_is_refused_by_the_contract(setup):
+    with pytest.raises(RunError, match="contract"):
+        run(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+            model_upstream=setup["upstream"], approvals=Approvals(timeout_seconds=0))
+
+
+def test_approvals_in_the_contract_template_hold_actions_too(setup):
+    os.environ["AGENT_PLAN"] = json.dumps([["loop", "fake-agent"]])
+    answer_in_run(setup["tmp"] / "runs", (True, None))
+    result = run(_template(approvals={"timeout_seconds": 30}), setup["requester"], AGENT,
+                 runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
+                 cmcp_config=setup["cmcp_config"])
+    assert len(_of(_bundle(result), "model-gateway", "approval")) == 1
+
+
+# ── The command line ─────────────────────────────────────────────────────────
+
+
+def test_agentrust_approve_lists_and_answers(tmp_path, capsys):
+    path = tmp_path / asks.ASKS
+    asks.create(path)
+    asks.append(path, {"ask": "a1", "tool": "Bash", "input": {"command": "ls"},
+                       "until": time.time() + 60})
+    assert cli(["approve", str(tmp_path)]) == 0
+    listed = capsys.readouterr().out
+    assert listed.startswith("a1  Bash  {\"command\": \"ls\"}")
+    assert cli(["approve", str(tmp_path), "a1", "--remember", "tool"]) == 0
+    assert asks.read(path)[0][-1] == {"answer": "a1", "allow": True, "remember": "tool"}
+    assert cli(["approve", str(tmp_path), "a1", "--deny"]) == 1  # answered already
+    assert cli(["approve", str(tmp_path / "nowhere")]) == 2
+
+
+def test_the_approval_options_need_approvals(setup):
+    contract = setup["tmp"] / "c.json"
+    contract.write_text(json.dumps(_template()))
+    key = setup["tmp"] / "k.pem"
+    from cryptography.hazmat.primitives import serialization
+
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    assert cli(["run", "--contract", str(contract), "--requester-key", str(key),
+                "--deny-limit", "2", "--", "true"]) == 70
+
+
+# ── Claude Code ──────────────────────────────────────────────────────────────
+
+
+def claude_code_run(setup: dict[str, Any], wait: float, extra_env: dict[str, str] | None = None,
+                    answers: tuple[tuple[bool, str | None], ...] = ((True, None),)) -> Any:
+    """Claude Code itself (isolated as in test_e2e_agents) under --approvals, every
+    model call to the fake model; the person answers after *wait* seconds."""
+    import shutil
+    import subprocess
+
+    from cryptography.hazmat.primitives import serialization
+
+    from tests.test_e2e_agents import CLI
+
+    if shutil.which("claude") is None:
+        pytest.skip("needs Claude Code (`claude`)")
+    tmp = setup["tmp"]
+    (tmp / "mcp.json").write_text(json.dumps(
+        {"mcpServers": {"cmcp": {"type": "http", "url": "${AGENTRUST_CMCP_URL}"}}}))
+    home, project = tmp / "home", tmp / "project"
+    home.mkdir()
+    project.mkdir()
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template()))
+
+    def answer_late() -> None:
+        time.sleep(wait)
+        answer_in_run(tmp / "runs", *answers).join()
+
+    threading.Thread(target=answer_late, daemon=True).start()
+    done = subprocess.run(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(tmp / "runs"), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--approval-timeout", "900",
+         "--", "claude", "-p", "What is the weather in Paris?", "--model", "fake-agent",
+         "--mcp-config", str(tmp / "mcp.json"), "--strict-mcp-config",
+         "--allowedTools", "mcp__cmcp", "--output-format", "json"],
+        env={**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+             "ANTHROPIC_API_KEY": "test-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+             "DISABLE_AUTOUPDATER": "1", "ENABLE_TOOL_SEARCH": "false", **(extra_env or {})},
+        cwd=project, capture_output=True, text=True, timeout=wait + 600)
+    [bundle] = (tmp / "runs").glob("*/bundle.json")
+    return done, json.loads(bundle.read_text())
+
+
+def test_claude_code_waits_for_the_answer_and_runs_the_approved_action(setup):
+    done, bundle = claude_code_run(setup, wait=25)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["result"].startswith("Done. The tool said:")
+    [approval] = _of(bundle, "model-gateway", "approval")
+    assert (approval["body"]["approver"], approval["body"]["tool"]) == (
+        "local-user", "mcp__cmcp__weather_get")
+    assert [c["body"]["tool"] for c in _of(bundle, "cmcp", "tool_call")] == ["weather.get"]
+    assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []

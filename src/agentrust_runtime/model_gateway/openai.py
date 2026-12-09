@@ -12,6 +12,7 @@ plus ``[DONE]``, waits until the call is recorded.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from agentrust_runtime.model_gateway.observe import (
@@ -19,6 +20,7 @@ from agentrust_runtime.model_gateway.observe import (
     Observation,
     RequestedTool,
     StreamObserver,
+    event_fields,
     text_of,
 )
 
@@ -68,6 +70,57 @@ class ChatCompletionsAdapter:
 
     def stream(self) -> StreamObserver:
         return _ChatStream()
+
+    def rewrite(self, body: bytes, denied: Mapping[int, str]) -> bytes:
+        """Each denied call, counted as response() counts them, leaves its
+        message, its text going into the message's content; a choice left with
+        no call finishes with stop."""
+        completion = _object(body)
+        if completion is None or completion.get("object") != "chat.completion":
+            return body
+        position = -1
+        for choice in _list(completion.get("choices")):
+            message = choice.get("message") if isinstance(choice, dict) else None
+            if not isinstance(message, dict):
+                continue
+            texts: list[str] = []
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                kept = []
+                for call in calls:
+                    function = call.get("function") if isinstance(call, dict) else None
+                    if isinstance(function, dict) and _str(function.get("name")):
+                        position += 1
+                        if position in denied:
+                            texts.append(denied[position])
+                            continue
+                    kept.append(call)
+                if len(kept) != len(calls):
+                    if kept:
+                        message["tool_calls"] = kept
+                    else:
+                        del message["tool_calls"]
+            legacy = message.get("function_call")
+            if isinstance(legacy, dict) and _str(legacy.get("name")):
+                position += 1
+                if position in denied:
+                    texts.append(denied[position])
+                    del message["function_call"]
+            if texts:
+                message["content"] = _joined(message.get("content"), texts)
+                if ("tool_calls" not in message and "function_call" not in message
+                        and choice.get("finish_reason") in ("tool_calls", "function_call")):
+                    choice["finish_reason"] = "stop"
+        return json.dumps(completion, ensure_ascii=False).encode("utf-8", "surrogatepass")
+
+    def provider_tools(self, body: bytes) -> list[str]:
+        request = _object(body) or {}
+        found = ["web_search_options"] if "web_search_options" in request else []
+        for tool in _list(request.get("tools")):
+            kind = tool.get("type") if isinstance(tool, dict) else None
+            if kind not in (None, "function", "custom"):
+                found.append(str(kind))
+        return found
 
 
 class _ChatStream:
@@ -120,6 +173,88 @@ class _ChatStream:
             if name
         ]
         return self._seen
+
+    def rewrite(self, held: list[bytes], denied: Mapping[int, str]) -> list[bytes]:
+        """Each denied call's pieces leave the chunks, the calls left keep
+        contiguous indexes, and one chunk per choice carries the denied calls'
+        text, before the choice finishes (stop, when no call is left)."""
+        named = [key for key, (name, _) in self._calls.items() if name]
+        gone = {key for n, key in enumerate(named) if n in denied}
+        texts: dict[Any, list[str]] = {}
+        for n, key in enumerate(named):
+            if n in denied:
+                texts.setdefault(key[0], []).append(denied[n])
+        left: dict[Any, list[Any]] = {}
+        for key in self._calls:
+            if key not in gone and key[1] != "function_call":
+                left.setdefault(key[0], []).append(key[1])
+        has_left = {key[0] for key in self._calls if key not in gone}
+        template: dict[str, Any] = {}
+        out: list[bytes] = []
+        for raw in held:
+            data = event_fields(raw)[1]
+            chunk = _object(data)
+            if chunk is None:
+                if data.strip() == b"[DONE]":
+                    out.extend(_chunk(template, c, t) for c, t in texts.items())
+                    texts = {}
+                out.append(raw)
+                continue
+            template = template or {k: chunk[k] for k in ("id", "created", "model") if k in chunk}
+            changed = False
+            for choice in _list(chunk.get("choices")):
+                if not isinstance(choice, dict):
+                    continue
+                c = choice.get("index", 0)
+                delta = choice.get("delta")
+                if isinstance(delta, dict):
+                    calls = delta.get("tool_calls")
+                    if isinstance(calls, list) and calls:
+                        kept = []
+                        for call in calls:
+                            if isinstance(call, dict):
+                                slot = (c, call.get("index", 0))
+                                if slot in gone:
+                                    continue
+                                if slot[1] in left.get(c, []):
+                                    call = {**call, "index": left[c].index(slot[1])}
+                            kept.append(call)
+                        if kept != calls:
+                            changed = True
+                            if kept:
+                                delta["tool_calls"] = kept
+                            else:
+                                del delta["tool_calls"]
+                    if (c, "function_call") in gone and "function_call" in delta:
+                        del delta["function_call"]
+                        changed = True
+                if choice.get("finish_reason") in ("tool_calls", "function_call"):
+                    if c in texts:
+                        out.append(_chunk(template, c, texts.pop(c)))
+                    if c not in has_left:
+                        choice["finish_reason"] = "stop"
+                        changed = True
+            if changed:
+                out.append(b"data: " + json.dumps(chunk, ensure_ascii=False).encode(
+                    "utf-8", "surrogatepass") + b"\n\n")
+            else:
+                out.append(raw)
+        out.extend(_chunk(template, c, t) for c, t in texts.items())  # no [DONE] came
+        return out
+
+
+def _chunk(template: dict[str, Any], choice: Any, texts: list[str]) -> bytes:
+    """A chunk that hands choice *choice* the text of its denied calls."""
+    body = {**template, "object": "chat.completion.chunk",
+            "choices": [{"index": choice, "delta": {"content": "\n\n".join(texts)},
+                         "finish_reason": None}]}
+    return b"data: " + json.dumps(body, ensure_ascii=False).encode(
+        "utf-8", "surrogatepass") + b"\n\n"
+
+
+def _joined(existing: Any, texts: list[str]) -> str:
+    joined = "\n\n".join(texts)
+    return f"{existing}\n\n{joined}" if isinstance(existing, str) and existing else joined
 
 
 def _arguments(raw: Any) -> Any:

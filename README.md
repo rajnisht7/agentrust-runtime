@@ -79,6 +79,58 @@ The wrapper exits with the agent's exit code, 128 + signal when a signal ended i
 or 70 when the run could not be set up. `agentrust verify` recomputes the report from
 the bundle's blocks and contract and fails if it differs from the recorded one.
 
+## Asking before each action
+
+With `--approvals` (or `approvals=Approvals(...)` from Python), the model gateway
+holds each action the model asks for (an Anthropic `tool_use`, an OpenAI tool
+call) until a person answers it. The model call is signed first; the agent gets
+nothing of the action until then.
+
+```sh
+agentrust run --contract task.json --requester-key requester.pem \
+    --model-upstream https://api.anthropic.com --approvals \
+    --approval-timeout 300 --approval-except Read --deny-limit 3 \
+    --deny-guidance 'Bash=Do not run commands; describe the change instead.' -- claude
+agentrust approve agentrust-runs/<run>                # what waits for an answer
+agentrust approve agentrust-runs/<run> <ask> [--deny] [--remember action|tool]
+```
+
+- **Approved**: the action reaches the agent exactly as the model asked.
+  `--remember action` allows the same action (tool and input) again for the rest
+  of the run, `--remember tool` the tool; those are signed again, as
+  `remembered`, linked to the answer that allowed them.
+- **Denied**: the action never reaches the agent. In its place the agent gets
+  text saying it was not approved and why, followed by the guidance set for that
+  tool (`--deny-guidance TOOL=TEXT`, `*=TEXT` for any tool), so it can take
+  another way. With no action left, the turn ends.
+- **No answer** within `--approval-timeout` is a denial. A request that ends
+  while it waits (the agent stopped, the run ended) is denied as `shutdown`.
+- **The deny limit**: after `--deny-limit` denials the gateway refuses every
+  further model call and the wrapper stops the agent; the run ends `blocked`.
+- `--approval-except TOOL` runs a tool without asking, by the model's name for
+  it. Never one that can write files: in the quick tier the agent could use it to
+  answer for itself (below).
+- Tools the provider runs itself (Anthropic web search, web fetch, code
+  execution, MCP connectors, any unknown typed tool; OpenAI web search) would run
+  before anyone could approve them, so the request is refused, naming them.
+
+The contract signs the rules: timeout, exceptions, limit, and a salted
+commitment to each guidance text (kept, with its salt, in the run directory as
+`approvals-rules.json`, 0600). Each answer is an `approval` block on the model
+gateway's chain naming the exact action (its position in the model call, its
+tool, its arguments' commitment) and who answered. The signals check them
+(trace-spec `docs/rfcs/deviation-signals.md`): `approval_missing` for an action
+no one answered, `approval_invalid` for an answer that does not fit,
+`unapproved_action` for a call cMCP carried that no approval covers (the model
+asked for `weather_get`, cMCP carried `weather.get`: the same tool; the same
+tool with other arguments: not), and `approval_denied`.
+
+Questions and answers go through `approvals.jsonl` in the run directory (0600).
+In the quick tier the agent runs as the same user and could write an answer
+there itself; what it would have to do so is an action that waits for approval
+too. An action the client runs (a shell command) is released only once
+approved, but the gateway does not see it run; the confined tier observes that.
+
 ## Handing tasks to other agents
 
 A run can hand tasks to another agent, which then runs as its own recorded run,

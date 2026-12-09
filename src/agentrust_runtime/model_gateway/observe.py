@@ -7,6 +7,8 @@ also says which events to hold back until the call is recorded.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -15,15 +17,32 @@ from typing import Any, Literal, Protocol
 #: "hold": keep it, and everything after it, until the call is recorded.
 #: "now": send it on at once even while holding; it carries no content (keepalives).
 Action = Literal["forward", "hold", "now"]
+_LINE = re.compile(rb"\r\n|\r|\n")
+
+
+def event_fields(raw: bytes) -> tuple[str | None, bytes]:
+    """A server-sent event's ``event:`` name and its ``data:`` lines joined (WHATWG SSE)."""
+    name: str | None = None
+    data: list[bytes] = []
+    for line in _LINE.split(raw):
+        field_name, _, value = line.partition(b":")
+        value = value[1:] if value.startswith(b" ") else value
+        if field_name == b"event":
+            name = value.decode("utf-8", "replace")
+        elif field_name == b"data":
+            data.append(value)
+    return name, b"\n".join(data)
 
 
 @dataclass(frozen=True)
 class RequestedTool:
     """A tool the model asked to call. ``args`` is the parsed JSON input, or the
-    raw bytes when the input was not valid JSON."""
+    raw bytes when the input was not valid JSON. ``client`` is False for a tool
+    the provider runs itself (it ran before the gateway saw it)."""
 
     name: str
     args: Any
+    client: bool = True
 
 
 @dataclass
@@ -61,6 +80,11 @@ class StreamObserver(Protocol):
         """What the stream showed, once it has ended or been cut off."""
         ...
 
+    def rewrite(self, held: list[bytes], denied: Mapping[int, str]) -> list[bytes]:
+        """The held events with each denied action (by its position in
+        ``finish().tools``) replaced by its text, after finish()."""
+        ...
+
 
 class Adapter(Protocol):
     """One provider wire format, such as Anthropic Messages."""
@@ -82,4 +106,14 @@ class Adapter(Protocol):
 
     def stream(self) -> StreamObserver:
         """A fresh reader for one streamed response."""
+        ...
+
+    def rewrite(self, body: bytes, denied: Mapping[int, str]) -> bytes:
+        """A complete response with each denied action (by its position in
+        ``response(body).tools``) replaced by its text."""
+        ...
+
+    def provider_tools(self, body: bytes) -> list[str]:
+        """Tools in the request that the provider would run itself, which no one
+        could approve before they ran."""
         ...

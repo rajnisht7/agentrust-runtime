@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
 from agentrust_trace.behavior import block_digest
@@ -18,6 +19,15 @@ from agentrust_trace.edge import (
 from agentrust_runtime.model_gateway.observe import Observation
 
 _MAX_SAFE = 2**53 - 1
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """A signed model_call: its digest, and its requested_tools as signed (an
+    approval names one of them exactly)."""
+
+    digest: str
+    requested: list[dict[str, str]] = field(default_factory=list)
 
 
 class ModelEdge:
@@ -48,11 +58,10 @@ class ModelEdge:
 
     def record(
         self, request: bytes, response: bytes, seen: Observation, duration_ms: int | None = None
-    ) -> str:
+    ) -> Recorded:
         """Sign one call: the request as sent upstream, the response as the
         upstream sent it, what the adapter read from them, and how long the call
-        took (from receiving the request to the end of the response). Returns
-        the block digest."""
+        took (from receiving the request to the end of the response)."""
         body: dict[str, Any] = {
             "model": "",
             "request": self._commit.bytes(request),
@@ -86,7 +95,35 @@ class ModelEdge:
         block = self._live.append(
             "model_call", body, provenance=provenance or None, duration_ms=duration_ms
         )
-        return block_digest(block)
+        return Recorded(block_digest(block), list(body.get("requested_tools", [])))
+
+    def approve(
+        self,
+        call: Recorded,
+        index: int,
+        *,
+        allow: bool,
+        approver: str,
+        guidance: str | None = None,
+        source: str | None = None,
+    ) -> str:
+        """Sign the answer to action *index* of *call*: an approval naming it, after
+        the call. *guidance*, on a denial, is the contract's guidance commitment
+        whose text went back to the agent; *source*, for a remembered answer, the
+        approval it repeats. Returns the block digest."""
+        action = call.requested[index]
+        body: dict[str, Any] = {
+            "approver": approver,
+            "approves": call.digest,
+            "decision": "approved" if allow else "rejected",
+            "index": index,
+            "tool": action["tool"],
+            "args": action["args"],
+        }
+        if guidance is not None and not allow:
+            body["guidance"] = guidance
+        parents = [call.digest] + ([source] if source is not None else [])
+        return block_digest(self._live.append("approval", body, parents=parents))
 
     def _args(self, args: Any) -> str:
         if isinstance(args, (bytes, bytearray)):

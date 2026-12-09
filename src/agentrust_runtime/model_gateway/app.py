@@ -20,6 +20,7 @@ they produce no model output for the agent to act on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -35,8 +36,10 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
-from agentrust_runtime.model_gateway.edge import ModelEdge
-from agentrust_runtime.model_gateway.observe import Adapter
+from agentrust_runtime.model_gateway.approvals import Gate
+from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
+from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
+from agentrust_runtime.model_gateway.observe import event_fields as _fields
 from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
 
 logger = logging.getLogger(__name__)
@@ -101,8 +104,11 @@ _DROP_RESPONSE = frozenset({
     "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
 })
 _EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
-_LINE = re.compile(rb"\r\n|\r|\n")
 _UNRECORDED = "the model call could not be recorded"
+#: While an action waits for a person, something is sent this often so the
+#: client does not give up: an SSE comment in a stream, leading whitespace (which
+#: JSON allows) before a buffered response.
+KEEPALIVE_SECONDS = 10.0
 
 
 def create_app(
@@ -110,9 +116,11 @@ def create_app(
     upstreams: str | Mapping[str, str],
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    gate: Gate | None = None,
 ) -> Starlette:
     """The gateway for one run. *upstreams* maps a provider (or ``*``, the bare
-    upstream) to its base URL; a string is the bare upstream alone."""
+    upstream) to its base URL; a string is the bare upstream alone. With a
+    *gate*, each action a model call asks for waits for a person's answer."""
     routes = parse_upstreams(
         [upstreams] if isinstance(upstreams, str)
         else [f"{name}={url}" if name != DEFAULT else url for name, url in upstreams.items()]
@@ -138,6 +146,14 @@ def create_app(
             return _error(404, "no upstream is configured for this path")
         base, path, adapter = route
         body = await request.body()
+        if gate is not None and adapter is not None:
+            if gate.stopped is not None:
+                return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
+            provider = adapter.provider_tools(body)
+            if provider:
+                return _error(400, "every action in this run needs a person's approval, and "
+                              f"{', '.join(provider)} would run at the provider before anyone "
+                              "could approve it", retry=False)
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         outgoing = client.build_request(
@@ -156,7 +172,7 @@ def create_app(
             )
         if upstream_response.headers.get("content-type", "").startswith("text/event-stream"):
             return StreamingResponse(
-                _stream(edge, adapter, body, upstream_response, started),
+                _stream(edge, adapter, body, upstream_response, started, gate),
                 status_code=status,
                 headers=headers,
             )
@@ -172,14 +188,50 @@ def create_app(
         seen.model = seen.model or adapter.request_model(body)
         seen.returned = adapter.request_returned(body)
         try:
-            await asyncio.to_thread(edge.record, body, data, seen, _since(started))
+            recorded = await asyncio.to_thread(edge.record, body, data, seen, _since(started))
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             return _error(502, _UNRECORDED, retry=False)
-        return Response(data, status_code=status, headers=headers)
+        if gate is None or not gate.needs(seen.tools):
+            return Response(data, status_code=status, headers=headers)
+        return StreamingResponse(
+            _answered(gate, adapter, recorded, seen.tools, data), status_code=status,
+            headers=headers)
 
     methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
     return Starlette(routes=[Route("/{path:path}", proxy, methods=methods)], lifespan=lifespan)
+
+
+async def _waiting(
+    gate: Gate, recorded: Recorded, tools: list[RequestedTool], keepalive: bytes
+) -> AsyncIterator[bytes | dict[int, str]]:
+    """Answer the held actions, sending *keepalive* while a person decides; the
+    last item is the denied actions."""
+    task = asyncio.ensure_future(gate.answer(recorded, tools))
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_SECONDS)
+            if done:
+                break
+            yield keepalive
+        yield task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+
+async def _answered(
+    gate: Gate, adapter: Adapter, recorded: Recorded, tools: list[RequestedTool],
+    data: bytes,
+) -> AsyncIterator[bytes]:
+    """A buffered response whose actions wait for a person."""
+    async for item in _waiting(gate, recorded, tools, b" "):
+        if isinstance(item, dict):
+            yield adapter.rewrite(data, item) if item else data
+        else:
+            yield item
 
 
 async def _relay(response: httpx.Response) -> AsyncIterator[bytes]:
@@ -196,7 +248,8 @@ def _since(started: float) -> int:
 
 
 async def _stream(
-    edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float
+    edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float,
+    gate: Gate | None = None,
 ) -> AsyncIterator[bytes]:
     """Pass a stream on event by event, holding back what the adapter says to,
     and release it only once the call is recorded."""
@@ -207,13 +260,13 @@ async def _stream(
     attempted = False
     broke = False
 
-    def record() -> None:
+    def record() -> tuple[Recorded, Observation]:
         seen = observer.finish()
         seen.status = response.status_code
         seen.error = seen.error or broke or response.status_code >= 400
         seen.model = seen.model or adapter.request_model(request)
         seen.returned = adapter.request_returned(request)
-        edge.record(request, bytes(received), seen, _since(started))
+        return edge.record(request, bytes(received), seen, _since(started)), seen
 
     try:
         try:
@@ -236,11 +289,18 @@ async def _stream(
             held.append(pending)  # an unterminated last event, passed on as it came
         attempted = True
         try:
-            await asyncio.to_thread(record)
+            recorded, seen = await asyncio.to_thread(record)
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             yield _error_event(_UNRECORDED)
             return
+        if gate is not None and gate.needs(seen.tools):
+            async for item in _waiting(gate, recorded, seen.tools, b": waiting for approval\n\n"):
+                if isinstance(item, dict):
+                    if item:
+                        held = observer.rewrite(held, item)
+                else:
+                    yield item
         for raw in held:
             yield raw
     finally:
@@ -261,20 +321,6 @@ def _split(buffer: bytes) -> tuple[list[bytes], bytes]:
         events.append(buffer[start : end.end()])
         start = end.end()
     return events, buffer[start:]
-
-
-def _fields(raw: bytes) -> tuple[str | None, bytes]:
-    """An event's ``event:`` name and its ``data:`` lines joined (WHATWG SSE)."""
-    name: str | None = None
-    data: list[bytes] = []
-    for line in _LINE.split(raw):
-        field, _, value = line.partition(b":")
-        value = value[1:] if value.startswith(b" ") else value
-        if field == b"event":
-            name = value.decode("utf-8", "replace")
-        elif field == b"data":
-            data.append(value)
-    return name, b"\n".join(data)
 
 
 def _keep(headers: Mapping[str, str], drop: frozenset[str]) -> dict[str, str]:

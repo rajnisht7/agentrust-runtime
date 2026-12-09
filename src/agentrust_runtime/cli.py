@@ -11,7 +11,8 @@ from typing import Any
 from agentrust_trace.sign import load_key
 from agentrust_trace.signals import run_report
 
-from agentrust_runtime.run import BUNDLE, EXIT_SETUP, RunError, run_agent
+from agentrust_runtime import asks
+from agentrust_runtime.run import BUNDLE, EXIT_SETUP, Approvals, RunError, run_agent
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,6 +44,22 @@ def main(argv: list[str] | None = None) -> int:
         help="let the agent hand tasks to the agent NAME hosted at URL (`agentrust host`), "
              "through cMCP's agent.delegate tool; repeatable",
     )
+    start.add_argument("--approvals", action="store_true",
+                       help="hold each action the model asks for until a person answers it "
+                            "(the dashboard, or `agentrust approve`); needs --model-upstream")
+    start.add_argument("--approval-timeout", type=int, default=300, metavar="SECONDS",
+                       help="an action not answered in time is denied (default 300)")
+    start.add_argument("--approval-except", action="append", metavar="TOOL",
+                       help="a tool, by the model's name for it, that runs without asking; "
+                            "repeatable. Never one that can write files")
+    start.add_argument("--deny-limit", type=int, metavar="N",
+                       help="stop the run after N actions are not approved")
+    start.add_argument("--deny-guidance", action="append", metavar="TOOL=TEXT",
+                       help="the text the agent gets when TOOL is denied, so it can take "
+                            "another way (* for any tool without its own); repeatable")
+    start.add_argument("--approval-alias", action="append", metavar="ASKED=CARRIED",
+                       help="the name cMCP carries a tool under, for a model name that differs "
+                            "beyond the usual rule; repeatable")
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
     host = sub.add_parser("host", help="run an agent for other runs: each task handed over "
@@ -69,6 +86,14 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
     view.add_argument("--port", type=int, default=8700)
 
+    answer = sub.add_parser("approve", help="list the actions a run holds for a person, or "
+                            "answer one")
+    answer.add_argument("run_dir", type=pathlib.Path, help="the run's directory")
+    answer.add_argument("ask", nargs="?", help="the ask to answer; omitted, list what waits")
+    answer.add_argument("--deny", action="store_true", help="deny it (the default is to allow)")
+    answer.add_argument("--remember", choices=asks.REMEMBER,
+                        help="allow this same action, or this tool, again for the rest of the run")
+
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
@@ -82,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
             return _dashboard(args)
         if args.command == "host":
             return _host(args)
+        if args.command == "approve":
+            return _approve(args)
         return _verify(args)
     except KeyboardInterrupt:  # Ctrl-C before or after the agent ran
         return 130
@@ -107,7 +134,7 @@ def _run(args: argparse.Namespace) -> int:
                            model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
                            keep_content=not args.no_content,
                            task=args.task, name=args.name,
-                           delegate=_peers(args.delegate))
+                           delegate=_peers(args.delegate), approvals=_approvals(args))
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
@@ -116,6 +143,62 @@ def _run(args: argparse.Namespace) -> int:
     if result.report is not None:
         _summary(result.report, result.bundle)
     return result.exit_code
+
+
+def _approvals(args: argparse.Namespace) -> Approvals | None:
+    given = [args.approval_except, args.deny_limit, args.deny_guidance, args.approval_alias]
+    if not args.approvals:
+        if any(v is not None for v in given) or args.approval_timeout != 300:
+            raise ValueError("the approval options go with --approvals")
+        return None
+    guidance = _pairs("--deny-guidance", args.deny_guidance, "TOOL=TEXT")
+    return Approvals(
+        timeout_seconds=args.approval_timeout,
+        except_tools=tuple(args.approval_except or ()),
+        deny_limit=args.deny_limit,
+        guidance={tool: text for tool, text in guidance.items() if tool != "*"},
+        default_guidance=guidance.get("*"),
+        aliases=_pairs("--approval-alias", args.approval_alias, "ASKED=CARRIED"),
+    )
+
+
+def _pairs(flag: str, given: list[str] | None, shape: str) -> dict[str, str]:
+    pairs = {}
+    for item in given or []:
+        name, sep, value = item.partition("=")
+        if not sep or not name or not value:
+            raise ValueError(f"{flag} {item!r}: give {shape}")
+        pairs[name] = value
+    return pairs
+
+
+def _approve(args: argparse.Namespace) -> int:
+    path = args.run_dir / asks.ASKS
+    if not path.is_file():
+        print(f"agentrust: {args.run_dir} holds no actions for approval", file=sys.stderr)
+        return 2
+    if args.ask is None:
+        if args.deny or args.remember:
+            print("agentrust: name the ask to answer", file=sys.stderr)
+            return 2
+        import time
+
+        now = time.time()
+        for entry in asks.waiting(path, now):
+            shown = json.dumps(entry.get("input"), ensure_ascii=False)
+            print(f"{entry['ask']}  {entry.get('tool')}  {shown}  "
+                  f"({round(entry['until'] - now)} s left)")
+        return 0
+    try:
+        done = asks.answer(path, args.ask, not args.deny, args.remember)
+    except (OSError, ValueError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return 2
+    if not done:
+        print(f"agentrust: nothing waits for an answer to {args.ask}", file=sys.stderr)
+        return 1
+    print(f"agentrust: {'denied' if args.deny else 'allowed'} {args.ask}", file=sys.stderr)
+    return 0
 
 
 def _peers(given: list[str] | None) -> dict[str, str]:

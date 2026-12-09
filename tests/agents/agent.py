@@ -73,7 +73,8 @@ async def agent_loop(client: anthropic.Anthropic, model: str) -> dict[str, Any]:
                                                   messages=messages)
                 asks = [b for b in message.content if b.type == "tool_use"]
                 if not asks:
-                    return {"answer": message.content[0].text, "called": called}
+                    text = [b.text for b in message.content if b.type == "text"]
+                    return {"answer": "\n".join(text), "called": called}
                 messages.append({"role": "assistant",
                                  "content": [b.model_dump() for b in message.content]})
                 results = []

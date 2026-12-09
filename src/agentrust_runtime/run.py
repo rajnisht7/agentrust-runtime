@@ -48,7 +48,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import FrameType
 from typing import Any
 
@@ -70,6 +70,7 @@ from agentrust_trace.sign import key_to_jwk, load_key
 from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
 
 logger = logging.getLogger(__name__)
@@ -80,10 +81,38 @@ CONTRACT = "agentrust-task-contract/experimental-v1"
 EXIT_SETUP = 70
 _START_TIMEOUT = 30.0
 _STOP_TIMEOUT = 30.0
+#: How long an agent told to stop (an edge asked for it) has before it is killed.
+_AGENT_GRACE = 10.0
+#: The gateway's approvals rules, with the guidance texts (0600; the agent may
+#: read them in the quick tier: they are what it is told on a denial anyway).
+APPROVALS_RULES = "approvals-rules.json"
 
 
 class RunError(Exception):
     """The run could not be set up. Nothing was started for the agent."""
+
+
+@dataclass(frozen=True)
+class Approvals:
+    """Hold each action the model asks for until a person answers it (the
+    contract's ``approvals``, docs/rfcs/task-contract.md).
+
+    *timeout_seconds*: an action not answered in time is denied (1 to 3600).
+    *except_tools*: tools, by the names the model uses, that run without asking;
+    never one that can write files, which could answer for the agent in the quick
+    tier. *deny_limit*: after that many denials the run is stopped. *guidance*:
+    per tool, the text the agent gets back with a denial, so it can take another
+    way; *default_guidance* for a tool without its own. Each text's salted
+    commitment is signed into the contract. *aliases*: a name the model uses
+    mapped to the name cMCP carries the call under.
+    """
+
+    timeout_seconds: int = 300
+    except_tools: tuple[str, ...] = ()
+    deny_limit: int | None = None
+    guidance: Mapping[str, str] = field(default_factory=dict)
+    default_guidance: str | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -164,6 +193,50 @@ def _with_task_and_name(
     return template, salt
 
 
+def _with_approvals(
+    template: dict[str, Any], approvals: Approvals | None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """*template* with the contract's approvals, and the rules the gateway holds
+    actions by (with the guidance texts), or None when actions are not held."""
+    if approvals is None:
+        given = template.get("approvals")
+        if given is None:
+            return template, None
+        if not isinstance(given, dict):
+            raise RunError('the contract\'s "approvals" must be an object')
+        if "guidance" in given or "default_guidance" in given:
+            raise RunError("guidance in a contract is a commitment the gateway cannot send: "
+                           "give its text as the approvals' guidance instead")
+        return template, {k: given[k] for k in ("timeout_seconds", "except", "deny_limit")
+                          if k in given}
+    if "approvals" in template:
+        raise RunError('give approvals once: as approvals, or as the contract\'s "approvals"')
+    signed: dict[str, Any] = {"timeout_seconds": approvals.timeout_seconds}
+    rules: dict[str, Any] = {"timeout_seconds": approvals.timeout_seconds}
+    if approvals.except_tools:
+        signed["except"] = rules["except"] = list(approvals.except_tools)
+    if approvals.deny_limit is not None:
+        signed["deny_limit"] = rules["deny_limit"] = approvals.deny_limit
+
+    def committed(text: Any) -> dict[str, str]:
+        if not isinstance(text, str) or not text:
+            raise RunError("guidance must be non-empty text")
+        salt = secrets.token_bytes(32)
+        return {"text": text, "salt": _b64(salt), "commitment": task_commitment(text, salt)}
+
+    if approvals.guidance:
+        kept = {tool: committed(text) for tool, text in approvals.guidance.items()}
+        signed["guidance"] = {tool: g["commitment"] for tool, g in kept.items()}
+        rules["guidance"] = kept
+    if approvals.default_guidance is not None:
+        kept_default = committed(approvals.default_guidance)
+        signed["default_guidance"] = kept_default["commitment"]
+        rules["default_guidance"] = kept_default
+    if approvals.aliases:
+        signed["aliases"] = dict(approvals.aliases)
+    return {**template, "approvals": signed}, rules
+
+
 class RecordedRun:
     """One recorded run: its keys, contract, edges and, at the end, its bundle.
 
@@ -185,6 +258,7 @@ class RecordedRun:
         command: list[str] | None = None,
         parent: Mapping[str, str] | None = None,
         delegate: Mapping[str, str] | None = None,
+        approvals: Approvals | None = None,
     ) -> None:
         """*task*, the text of what the run is for: its salted commitment goes
         into the signed contract, and the text with its salt is kept in the run
@@ -195,9 +269,13 @@ class RecordedRun:
         another run delegated: run_start names it. *delegate* maps an agent name
         to the cA2A host that runs it: the run gets a ``ca2a`` edge, reached
         through cMCP's ``agent.delegate`` tool (README, "Handing tasks to other
-        agents")."""
+        agents"). *approvals*: hold each action the model asks for until a person
+        answers it (Approvals); it needs a model upstream."""
         template, salt = _with_task_and_name(template, task, name)
+        template, self._approval_rules = _with_approvals(template, approvals)
         self.upstreams = _upstreams(model_upstream)
+        if self._approval_rules is not None and not self.upstreams:
+            raise RunError("approvals hold the actions a model asks for: give a model upstream")
         self.cmcp_config = cmcp_config
         self.delegate = dict(delegate or {})
         if self.delegate and cmcp_config is None:
@@ -222,6 +300,11 @@ class RecordedRun:
         self._watching = threading.Event()
         self._watcher: threading.Thread | None = None
         self._lock: int | None = None
+        #: Why an edge asked to stop the run, once one has.
+        self.stopped: str | None = None
+        #: The agent's process, while run_agent runs one (stopped when an edge asks).
+        self.agent: subprocess.Popen[bytes] | None = None
+        self._asks_read = 0
 
         directory = self.directory = _run_directory(runs_dir)
         for sub in ("blocks", "edges", "logs", "tips", *(("content",) if keep_content else ())):
@@ -237,6 +320,9 @@ class RecordedRun:
             _write(directory / TASK_FILE, json.dumps(kept) + "\n", 0o600)
         commitment_key = new_commitment_key()
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
+        if self._approval_rules is not None:
+            _write(directory / APPROVALS_RULES, json.dumps(self._approval_rules) + "\n", 0o600)
+            asks.create(directory / asks.ASKS)
 
         beat = self.contract.get("heartbeat", {})
         every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
@@ -288,7 +374,8 @@ class RecordedRun:
         RunError says why; nothing should run as the agent."""
         try:
             if "model-gateway" in self.edges:
-                _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory)
+                _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory,
+                                     approvals=self._approval_rules is not None)
             env: dict[str, str] = {}
             if "ca2a" in self.edges:
                 _start_delegation(self.edges["ca2a"], self.directory)
@@ -316,6 +403,41 @@ class RecordedRun:
         while not self._watching.wait(self.WATCH_SECONDS):
             self._record_stops()
             self._hold_lock()
+            self._check_stop()
+
+    def _check_stop(self) -> None:
+        """Act on an edge's request to stop the run (approvals.jsonl): stop the
+        agent, so the run ends blocked."""
+        if self._approval_rules is None or self.stopped is not None:
+            return
+        entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
+        for entry in entries:
+            if isinstance(entry.get("stop"), str):
+                if entry["stop"] == "deny_limit":
+                    why = f"{entry.get('denied')} actions were not approved (the deny limit)"
+                else:
+                    why = f"{entry['stop']}"
+                self.stopped = f"{entry.get('by', 'an edge')} stopped the run: {why}"
+                self.notes.append(self.stopped)
+                self.stop_agent()
+                return
+
+    def stop_agent(self) -> None:
+        """Ask the agent to end (SIGTERM), and kill it if it has not within the grace."""
+        agent = self.agent
+        if agent is None or agent.poll() is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            agent.terminate()
+
+        def kill() -> None:
+            try:
+                agent.wait(_AGENT_GRACE)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    agent.kill()
+
+        threading.Thread(target=kill, name="agent-stop", daemon=True).start()
 
     def _hold_lock(self) -> None:
         """Hold an exclusive flock on the file now at blocks/wrapper.jsonl: taken
@@ -431,15 +553,18 @@ def run_agent(
     task: str | None = None,
     name: str | None = None,
     delegate: Mapping[str, str] | None = None,
+    approvals: Approvals | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
-    docstring; *task*, *name* and *delegate* as for RecordedRun."""
+    docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
+    run an edge stopped (approvals: too many denials) ends blocked."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
-                           task=task, name=name, command=command, delegate=delegate)
+                           task=task, name=name, command=command, delegate=delegate,
+                           approvals=approvals)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -447,8 +572,17 @@ def run_agent(
         pass  # finished already, with the reason in notes
     else:
         returned: int | None = None
+
+        def started(agent: subprocess.Popen[bytes]) -> None:
+            recorded.agent = agent
+            if recorded.stopped is not None:  # asked for while the agent was starting
+                recorded.stop_agent()
+
         try:
-            exit_code, outcome, returned = _run_agent(command, {**os.environ, **recorded.env})
+            exit_code, outcome, returned = _run_agent(
+                command, {**os.environ, **recorded.env}, started)
+            if recorded.stopped is not None:
+                outcome = "blocked"
         finally:
             recorded.finish(outcome, returned)
     return RunResult(exit_code=exit_code, directory=recorded.directory, bundle=recorded.bundle,
@@ -554,7 +688,10 @@ def _how_text(code: int) -> str:
     return f"exit {how['exit_code']}" if "exit_code" in how else f"killed by {how['exit_signal']}"
 
 
-def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str, int | None]:
+def _run_agent(
+    command: list[str], env: dict[str, str],
+    started: Callable[[subprocess.Popen[bytes]], None] | None = None,
+) -> tuple[int, str, int | None]:
     """Run the agent, passing SIGTERM, and SIGINT not sent through the terminal,
     on to it. Returns its exit code (128 + signal when a signal ended it), the
     run's outcome (killed if a signal ended it or the wrapper was told to stop,
@@ -570,6 +707,8 @@ def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str, int |
     except OSError as exc:
         logger.error("could not start the agent: %s", exc)
         return 127, "failed", None
+    if started is not None:
+        started(agent)
     interrupted: list[int] = []
 
     def forward(signum: int, _frame: FrameType | None) -> None:
@@ -592,7 +731,9 @@ def _run_agent(command: list[str], env: dict[str, str]) -> tuple[int, str, int |
     return code, "completed" if code == 0 else "failed", code
 
 
-def _start_model_gateway(edge: Edge, upstreams: dict[str, str], directory: pathlib.Path) -> None:
+def _start_model_gateway(
+    edge: Edge, upstreams: dict[str, str], directory: pathlib.Path, *, approvals: bool = False
+) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
     assert edge.run_file is not None
@@ -603,6 +744,8 @@ def _start_model_gateway(edge: Edge, upstreams: dict[str, str], directory: pathl
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-m", "agentrust_runtime.model_gateway",
         "--run-file", str(edge.run_file), *flags, "--port", str(port),
+        *(("--approvals", str(directory / APPROVALS_RULES), "--asks", str(directory / asks.ASKS))
+          if approvals else ()),
     ])
     _wait_until(edge, lambda: _accepts(port))
 

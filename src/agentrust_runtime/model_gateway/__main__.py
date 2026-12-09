@@ -10,12 +10,14 @@ then point the agent at it, for Claude Code with ANTHROPIC_BASE_URL.
 from __future__ import annotations
 
 import argparse
+import pathlib
 import sys
 
 import uvicorn
 from agentrust_trace.edge import load_run_file
 
 from agentrust_runtime.model_gateway.app import create_app, parse_upstreams
+from agentrust_runtime.model_gateway.approvals import Gate, Rules
 from agentrust_runtime.model_gateway.edge import ModelEdge
 
 
@@ -30,6 +32,12 @@ def main(argv: list[str] | None = None) -> int:
         "--upstream", required=True, action="append",
         help="[anthropic=|openai=]URL: a provider's base URL, as its SDK would use; repeatable",
     )
+    parser.add_argument(
+        "--approvals", type=pathlib.Path,
+        help="the run's approvals rules (the wrapper writes them): hold each action for a person",
+    )
+    parser.add_argument("--asks", type=pathlib.Path,
+                        help="the run's approvals.jsonl, where actions are asked and answered")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8600)
     args = parser.parse_args(argv)
@@ -43,7 +51,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"agentrust-model-gateway: {exc}", file=sys.stderr)
         return 2
-    uvicorn.run(create_app(edge, upstreams), host=args.host, port=args.port)
+    gate = None
+    if args.approvals is not None or args.asks is not None:
+        if args.approvals is None or args.asks is None:
+            print("agentrust-model-gateway: --approvals and --asks go together", file=sys.stderr)
+            return 2
+        try:
+            gate = Gate(Rules.load(args.approvals), args.asks, edge)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"agentrust-model-gateway: cannot read the approvals rules: {exc}",
+                  file=sys.stderr)
+            return 2
+    uvicorn.run(create_app(edge, upstreams, gate=gate), host=args.host, port=args.port)
     return 0
 
 
