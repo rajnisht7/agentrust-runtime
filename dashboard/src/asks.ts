@@ -1,0 +1,78 @@
+// Actions a run holds for a person to answer (`agentrust run --approvals`).
+//
+// The service streams what waits (an "asks" event on the run's stream) and
+// takes an answer by POST, from this page only. Each ask names the model call
+// that asked for the action and its position there, so it is shown right after
+// that call: where the action's own block appears once it is approved.
+
+import { checkedTask } from "./naming";
+
+export interface Ask {
+  id: string;
+  /** The model_call block that asked for the action, and the action's position in it. */
+  call: string | null;
+  index: number | null;
+  tool: string;
+  /** What the model asked for, as it asked: kept by the run for the person deciding. */
+  input: unknown;
+  /** As the service counted them when it sent the list. */
+  seconds_left: number;
+}
+
+export type Remember = "action" | "tool";
+
+/** Answer *id*; with *remember*, allow that action (or tool) again for the rest of the run. */
+export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember): Promise<string | null> {
+  try {
+    const r = await fetch(`api/runs/${encodeURIComponent(run)}/asks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, allow, ...(remember ? { remember } : {}) }),
+    });
+    if (r.ok) return null;
+    const got = (await r.json().catch(() => null)) as { error?: string } | null;
+    return got?.error ?? `the answer was refused (HTTP ${r.status})`;
+  } catch {
+    return "the dashboard service could not be reached";
+  }
+}
+
+/** An action's input on one line, as compact JSON. */
+export function inputText(input: unknown): string {
+  if (typeof input === "string") return input;
+  try {
+    return JSON.stringify(input) ?? String(input);
+  } catch {
+    return String(input);
+  }
+}
+
+/** The guidance texts the run kept, each checked against the commitment the
+ * signed contract holds for it: commitment -> text, the checked ones only. */
+export async function checkedGuidance(kept: unknown, contract: unknown): Promise<ReadonlyMap<string, string>> {
+  const out = new Map<string, string>();
+  const rules = ((contract ?? {}) as { approvals?: { guidance?: Record<string, unknown>; default_guidance?: unknown } }).approvals;
+  const texts = (kept ?? {}) as { guidance?: Record<string, { text?: unknown; salt?: unknown }>;
+                                  default_guidance?: { text?: unknown; salt?: unknown } | null };
+  if (!rules) return out;
+  const check = async (given: { text?: unknown; salt?: unknown } | null | undefined, commitment: unknown) => {
+    const text = await checkedTask({ statement: given?.text, salt: given?.salt }, commitment);
+    if (text !== null && typeof commitment === "string") out.set(commitment, text);
+  };
+  for (const [tool, commitment] of Object.entries(rules.guidance ?? {})) {
+    if (Object.hasOwn(texts.guidance ?? {}, tool)) await check(texts.guidance?.[tool], commitment);
+  }
+  await check(texts.default_guidance, rules.default_guidance);
+  return out;
+}
+
+/** Who answered, in words. */
+export function approverWords(approver: unknown): string {
+  switch (approver) {
+    case "local-user": return "the person approving this run's actions";
+    case "timeout": return "no one: it was not answered in time";
+    case "remembered": return "an earlier answer that allowed it again";
+    case "shutdown": return "no one: the run ended while it waited";
+    default: return String(approver);
+  }
+}

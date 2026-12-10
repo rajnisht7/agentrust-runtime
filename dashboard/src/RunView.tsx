@@ -8,6 +8,7 @@ import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type C
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
+import { answerAsk, checkedGuidance, inputText, type Ask, type Remember } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
@@ -39,8 +40,10 @@ const ROW = 26;
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
-export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null }: {
+export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null, asks = NO_ASKS }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
+  /** Actions the run holds for a person now (a served, live run only). */
+  asks?: readonly Ask[];
   /** A run with no end that has written nothing for longer than a missed heartbeat. */
   quiet?: Quiet | null;
   /** Names the run list already checked for this run, shown until rechecked here. */
@@ -58,7 +61,40 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // What cMCP loaded, as the wrapper kept it: checked below against the bundle
   // hash cMCP signed, before any policy text is shown.
   const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown;
-                                          manifest?: string | null; trust_anchor?: unknown } | null>(null);
+                                          manifest?: string | null; trust_anchor?: unknown;
+                                          approvals?: unknown } | null>(null);
+  // Approvals' guidance texts, each checked against the contract's commitment.
+  const [guidance, setGuidance] = useState<ReadonlyMap<string, string>>(new Map());
+  useEffect(() => {
+    let current = true;
+    void checkedGuidance(inputs?.approvals ?? null, run.contract).then((g) => current && setGuidance(g));
+    return () => {
+      current = false;
+    };
+  }, [inputs, run.contract]);
+  // Asks count down here from what the service last said.
+  const asksAt = useMemo(() => performance.now(), [asks]);
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    if (!asks.length) return;
+    const timer = setInterval(() => setNow(performance.now()), 1000);
+    return () => clearInterval(timer);
+  }, [asks]);
+  const left = (a: Ask) => Math.max(0, Math.round(a.seconds_left - (now - asksAt) / 1000));
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const [answerProblem, setAnswerProblem] = useState<string | null>(null);
+  const answer = async (ask: Ask, allow: boolean, remember?: Remember) => {
+    setBusy((b) => new Set(b).add(ask.id));
+    const problem = await answerAsk(run.name, ask.id, allow, remember);
+    setAnswerProblem(problem);
+    if (problem) {
+      setBusy((b) => {
+        const left = new Set(b);
+        left.delete(ask.id);
+        return left;
+      });
+    }
+  };
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
@@ -187,7 +223,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     };
   }, [run]);
   const hide = useMemo(() => new Set(heartbeats ? [] : ["heartbeat"]), [heartbeats]);
-  const analysis = useMemo(() => (verified ? view(verified, hide) : null), [verified, hide]);
+  // An action still waiting for a person has no answer yet: that is not an
+  // approval_missing while the run goes on. The fact stays for any action that
+  // does not wait (and the finished run's report has them all).
+  const current = useMemo(() => (verified ? waitingAside(verified, asks) : null), [verified, asks]);
+  const analysis = useMemo(() => (current ? view(current, hide) : null), [current, hide]);
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
   const blocks = useMemo(() => analysis?.nodes.map((n) => n.block) ?? [], [analysis]);
   const available = served;
@@ -225,8 +265,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       task: details ? names.task : null,
       named,
       logs: details ? logs : undefined,
+      guidance,
     };
-  }, [verified, kept, details, available, names.task, named, logs]);
+  }, [verified, kept, details, available, names.task, named, logs, guidance]);
+  // The step list with each held action right after the model call that asked
+  // for it: where the action's own block comes once it is approved.
+  const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks) : []), [analysis, asks]);
+  const selectedAsk = selected?.startsWith("ask:") ? asks.find((a) => `ask:${a.id}` === selected) ?? null : null;
   const [panelHeight, setPanelHeight] = usePanelHeight();
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
@@ -262,6 +307,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
+               asks={asks} busy={busy} onAnswer={(a, allow) => void answer(a, allow)}
                fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
@@ -273,7 +319,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                role="tablist">
             <TabButton id="steps" tab={tab} setTab={setTab}
               title="In signed-link order: signed links fix the order; steps they leave unordered follow the edges' clocks">
-              Steps ({analysis.nodes.length})
+              Steps ({analysis.nodes.length}){asks.length ? <span className="ml-1 rounded bg-amber-500 px-1 text-white">{asks.length} waiting</span> : null}
             </TabButton>
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
@@ -313,11 +359,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             ) : tab === "policies" ? (
               <PoliciesPanel view={policies} verified={analysis} served={served} onSelect={setSelected} />
             ) : tab === "steps" ? (
-              <VirtualList testId="steps" items={analysis.nodes} selected={selected} keyOf={(n) => n.digest}
-                render={(n) => (
-                  <StepRow node={n} selected={selected === n.digest} onSelect={setSelected}
-                    text={(details && context ? summary(n.block, context) : null) ?? describe(n.block, blocks)}
-                    onHover={(x, y) => setHovered(details ? { digest: n.digest, x, y } : null)}
+              <VirtualList testId="steps" items={rows} selected={selected} keyOf={rowKey}
+                render={(r) => "ask" in r ? (
+                  <AskRow ask={r.ask} left={left(r.ask)} busy={busy.has(r.ask.id)} selected={selected === rowKey(r)}
+                    onSelect={setSelected} onAnswer={(allow) => void answer(r.ask, allow)} />
+                ) : (
+                  <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
+                    text={(details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks)}
+                    onHover={(x, y) => setHovered(details ? { digest: r.node.digest, x, y } : null)}
                     onLeave={() => setHovered(null)} />
                 )} />
             ) : analysis.incidents.length ? (
@@ -338,8 +387,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
         </section>
         <section className="min-w-0 flex-[2] overflow-y-auto p-3 text-xs" aria-label="Block">
-          {node ? <Detail node={node} context={details ? context : null} />
-                : <Findings run={run} verified={analysis} />}
+          {answerProblem && (
+            <p className="mb-2 text-red-700 dark:text-red-400" data-testid="answer-problem">{answerProblem}</p>
+          )}
+          {selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow, remember) => void answer(selectedAsk, allow, remember)} />
+            : node ? <Detail node={node} context={details ? context : null} />
+            : <Findings run={run} verified={analysis} />}
         </section>
       </div>
       {hovered && context && byDigest.get(hovered.digest) && !byDigest.get(hovered.digest)?.missing && (
@@ -915,6 +969,105 @@ function VirtualList<T>({ items, render, keyOf, selected, testId }: {
           </li>
         ))}
       </ol>
+    </div>
+  );
+}
+
+const NO_ASKS: readonly Ask[] = [];
+
+/** *verified* with each approval_missing set aside whose actions all wait for an answer now. */
+export function waitingAside(verified: Verified, asks: readonly Ask[]): Verified {
+  if (!asks.length) return verified;
+  const waiting = new Set(asks.map((a) => `${a.call}#${a.index}`));
+  const facts = (verified.report?.signals ?? []) as { signal?: string; block?: string; index?: number }[];
+  const missing = facts.filter((f) => f.signal === "approval_missing");
+  const unanswered = new Set(missing.filter((f) => !waiting.has(`${f.block}#${f.index}`)).map((f) => f.block));
+  const waitingOnly = new Set(missing.map((f) => f.block).filter((b) => !unanswered.has(b)));
+  if (!waitingOnly.size) return verified;
+  const incidents = verified.incidents
+    .map((i) => (i.block && waitingOnly.has(i.block)
+      ? { ...i, reasons: i.reasons.filter((r) => r.name !== "approval_missing") } : i))
+    .filter((i) => i.reasons.length > 0);
+  return { ...verified, incidents };
+}
+export type Row = { node: Node } | { ask: Ask };
+const rowKey = (r: Row) => ("ask" in r ? `ask:${r.ask.id}` : r.node.digest);
+
+/** The steps, each held action right after the model call that asked for it
+ * (one whose call is not shown yet, at the end). */
+export function stepRows(nodes: readonly Node[], asks: readonly Ask[]): Row[] {
+  const byCall = new Map<string, Ask[]>();
+  const loose: Ask[] = [];
+  const known = new Set(nodes.map((n) => n.digest));
+  for (const a of asks) {
+    if (a.call && known.has(a.call)) byCall.set(a.call, [...(byCall.get(a.call) ?? []), a]);
+    else loose.push(a);
+  }
+  const out: Row[] = [];
+  for (const n of nodes) {
+    out.push({ node: n });
+    for (const a of byCall.get(n.digest) ?? []) out.push({ ask: a });
+  }
+  return [...out, ...loose.map((a) => ({ ask: a }))];
+}
+
+/** A held action, in the step list where its block will come: answer it here,
+ * or choose it to see all of its input and the other answers. */
+function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void;
+  onAnswer: (allow: boolean) => void;
+}) {
+  return (
+    <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
+         className={`flex h-full w-full items-center gap-2 border-l-4 border-amber-500 bg-amber-50 px-2 text-xs dark:bg-amber-950 ${
+           selected ? "ring-1 ring-inset ring-amber-500" : ""}`}>
+      <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              title="Waiting for your approval: choose to see all of its input">
+        <span className="shrink-0 font-semibold text-amber-800 dark:text-amber-300">Approve?</span>
+        <span className="shrink-0 font-semibold">{ask.tool}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-neutral-600 dark:text-neutral-400">{inputText(ask.input)}</span>
+      </button>
+      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
+      <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
+              className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Allow</button>
+      <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
+              className="shrink-0 rounded bg-red-600 px-2 text-white hover:bg-red-700 disabled:opacity-50">Deny</button>
+    </div>
+  );
+}
+
+/** A held action in full, with every answer. */
+function AskDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, remember?: Remember) => void;
+}) {
+  const shown = typeof ask.input === "string" ? ask.input : JSON.stringify(ask.input, null, 2);
+  const button = "rounded px-2 py-1 text-white disabled:opacity-50";
+  return (
+    <div data-testid="ask-detail">
+      <h3 className="mb-1 text-sm font-semibold">The model asks to run {ask.tool}</h3>
+      <p className="mb-2 text-neutral-600 dark:text-neutral-400">
+        Held until you answer: the agent has not received it. Not answered in {left} s, it is denied.
+      </p>
+      <pre className="mb-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-neutral-100 p-2 font-mono dark:bg-neutral-900"
+           data-testid="ask-input">{shown}</pre>
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} onClick={() => onAnswer(true)} className={`${button} bg-emerald-600 hover:bg-emerald-700`}
+                data-testid="detail-allow">Allow</button>
+        <button disabled={busy} onClick={() => onAnswer(true, "action")} data-testid="detail-allow-action"
+                className={`${button} bg-emerald-700 hover:bg-emerald-800`}
+                title="Allow this same action (tool and input) again for the rest of the run, without asking">
+          Allow this action for the run</button>
+        <button disabled={busy} onClick={() => onAnswer(true, "tool")} data-testid="detail-allow-tool"
+                className={`${button} bg-emerald-800 hover:bg-emerald-900`}
+                title={`Allow ${ask.tool} with any input for the rest of the run, without asking`}>
+          Allow {ask.tool} for the run</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} className={`${button} bg-red-600 hover:bg-red-700`}
+                data-testid="detail-deny">Deny</button>
+      </div>
+      <p className="mt-3 text-neutral-500">
+        Each answer is signed into the run's record as an approval naming exactly this action. A denied action never
+        reaches the agent; it gets the run's guidance for {ask.tool} instead, if any, so it can take another way.
+      </p>
     </div>
   );
 }

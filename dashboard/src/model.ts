@@ -807,6 +807,12 @@ export function describe(block: Block, run?: readonly Block[]): string {
       return `result: ${str(body.status)}`;
     case "policy_decision":
       return `${str(body.tool)}: ${str(body.decision)}`;
+    case "approval": {
+      const who = body.approver === "timeout" ? "no answer in time" : body.approver === "shutdown" ? "run ended first"
+        : body.approver === "remembered" ? "allowed again" : "person";
+      const what = typeof body.tool === "string" ? body.tool : "an action";
+      return `${body.decision === "approved" ? "approved" : "denied"}: ${what} (${who})`;
+    }
     case "delegation":
       return body.child_run ? "handed a task to another run" : "hand-off refused: no run started";
     case "delegation_result":

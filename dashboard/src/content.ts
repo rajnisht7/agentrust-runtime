@@ -9,6 +9,7 @@
 // Nothing is guessed: content that was not kept, or does not match, is shown
 // as not kept.
 
+import { approverWords } from "./asks";
 import { howEnded, type Block } from "./model";
 import { clock } from "./time";
 
@@ -261,6 +262,8 @@ export interface Context {
   /** The end of each stopped edge's own log, as the wrapper kept it in the run
    * directory: what the process said before it stopped. Not signed. */
   logs?: ReadonlyMap<string, string>;
+  /** Approvals' guidance texts, by the contract's commitment, already checked. */
+  guidance?: ReadonlyMap<string, string>;
 }
 
 function seconds(ms: number): string {
@@ -398,6 +401,25 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       });
       break;
     }
+    case "approval": {
+      signed("decision", body.decision === "approved" ? "approved: the action reached the agent"
+        : "denied: the action never reached the agent");
+      if (typeof body.tool === "string") signed("action", `${body.tool} (position ${String(body.index)} of what the model asked for)`);
+      signed("answered by", approverWords(body.approver));
+      if (typeof body.approves === "string") signed("answers", body.approves);
+      if (body.args !== undefined) {
+        kept("its input", body.args, (b) => {
+          const value = parse(b);
+          return value === undefined ? text(b) : compact(value);
+        });
+      }
+      if (typeof body.guidance === "string") {
+        const said = ctx.guidance?.get(body.guidance);
+        if (said) out.push({ label: "sent back instead", value: clip(said, max), source: "kept" });
+        else signed("sent back instead", `guidance the contract commits to (${body.guidance})`);
+      }
+      break;
+    }
     case "tool_call": {
       signed("tool", String(body.tool));
       signed("decision", String(body.decision));
@@ -472,6 +494,11 @@ export function summary(block: Block, ctx: Context): string | null {
   if (block.kind === "tool_call") {
     const args = value(body.args);
     if (args) return `${String(body.tool)}(${compact(parse(args) ?? text(args))}): ${String(body.decision)}`;
+  }
+  if (block.kind === "approval" && typeof body.tool === "string") {
+    const args = value(body.args);
+    const verb = body.decision === "approved" ? "approved" : "denied";
+    if (args) return `${verb}: ${body.tool}(${compact(parse(args) ?? text(args))})`;
   }
   if (block.kind === "tool_result") {
     const result = value(body.result);

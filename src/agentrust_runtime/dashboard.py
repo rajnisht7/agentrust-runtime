@@ -56,6 +56,8 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
+from agentrust_runtime import asks
+
 #: Where ``npm run build`` in ``dashboard/`` puts the page.
 STATIC = pathlib.Path(__file__).parent / "dashboard_static"
 #: How often live runs are checked for new blocks, in seconds.
@@ -290,7 +292,31 @@ class Runs:
                  "label": self.label(directory), "run_id": run_id, "parent": parent}
         if not finished:
             found.update(self.quiet(directory, files))
+            if (directory / asks.ASKS).exists():
+                found["waiting"] = len(asks.waiting(directory / asks.ASKS))
         return found
+
+    def waiting(self, name: str) -> list[dict[str, Any]] | None:
+        """The actions the run holds for a person now, each with ``seconds_left``.
+        None for no such run; empty when nothing waits or the run takes no answers."""
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        if (directory / "bundle.json").exists() or not (directory / asks.ASKS).exists():
+            return []
+        now = time.time()
+        return [{"id": e["ask"], "call": e.get("call"), "index": e.get("index"),
+                 "tool": e.get("tool"), "input": e.get("input"),
+                 "seconds_left": max(0, round(float(e["until"]) - now))}
+                for e in asks.waiting(directory / asks.ASKS, now)]
+
+    def answer(self, name: str, ask: str, allow: bool, remember: str | None) -> bool:
+        """Answer a held action, if it still waits (``approvals.jsonl``, which
+        the model gateway reads)."""
+        directory = self.directory(name)
+        if directory is None or (directory / "bundle.json").exists():
+            return False
+        return asks.answer(directory / asks.ASKS, ask, allow, remember)
 
     def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:
         """For a run with no end yet: when a block was last written (this
@@ -435,7 +461,10 @@ class Runs:
                 # base64url: a v0.2 manifest is a COSE envelope, not text
                 "manifest": (base64.urlsafe_b64encode(manifest).rstrip(b"=").decode()
                              if manifest is not None else None),
-                "trust_anchor": _json(directory / "agent-manifest-trust-anchor.json")}
+                "trust_anchor": _json(directory / "agent-manifest-trust-anchor.json"),
+                # Only for a run that holds actions for a person.
+                **({"approvals": _guidance(_json(directory / "approvals-rules.json"))}
+                   if (directory / "approvals-rules.json").exists() else {})}
 
     def audit(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
@@ -500,6 +529,24 @@ class Runs:
             blocks.extend(found)
         return {"name": name, "finished": False, "contract": _json(directory / "contract.json"),
                 "blocks": blocks, "report": None}, offsets
+
+
+def _guidance(rules: Any) -> dict[str, Any] | None:
+    """The guidance texts a run's approvals send back with a denial, each with
+    its salt, for the page to check against the contract's commitments."""
+    if not isinstance(rules, dict):
+        return None
+
+    def kept(value: Any) -> dict[str, str] | None:
+        if isinstance(value, dict) and isinstance(value.get("text"), str) and isinstance(
+                value.get("salt"), str):
+            return {"text": value["text"], "salt": value["salt"]}
+        return None
+
+    given = rules.get("guidance")
+    return {"guidance": {tool: g for tool, v in given.items() if (g := kept(v))}
+            if isinstance(given, dict) else {},
+            "default_guidance": kept(rules.get("default_guidance"))}
 
 
 def _sse(event: str, data: Any) -> bytes:
@@ -569,7 +616,17 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             yield b"retry: 1000\n\n"
             first, sent = await asyncio.to_thread(runs.snapshot, directory)
             yield _sse("finished" if first["finished"] else "run", first)
+            held: Any = None
+            asking = (directory / asks.ASKS).exists()  # a run that holds actions for a person
             while not first["finished"] and not await request.is_disconnected():
+                # What waits for a person, each time it changes (seconds left
+                # aside: the page counts those down itself).
+                if asking:
+                    waiting = await asyncio.to_thread(runs.waiting, directory.name) or []
+                    ids = [a["id"] for a in waiting]
+                    if ids != held:
+                        yield _sse("asks", waiting)
+                        held = ids
                 await asyncio.sleep(poll)
                 if (directory / "bundle.json").exists():
                     yield _sse("finished", (await asyncio.to_thread(runs.snapshot, directory))[0])
@@ -620,6 +677,38 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         return JSONResponse({"label": label}) if done else JSONResponse({"error": "no such run"},
                                                                         404)
 
+    async def run_asks(request: Request) -> Response:
+        """GET: the actions the run holds for a person. POST ``{"id", "allow"}``,
+        optionally ``"remember": "action"`` or ``"tool"``: answer one, from the
+        dashboard page only."""
+        name = request.path_params["name"]
+        if request.method == "GET":
+            waiting = await asyncio.to_thread(runs.waiting, name)
+            return (JSONResponse({"asks": waiting}) if waiting is not None
+                    else JSONResponse({"error": "no such run"}, 404))
+        origin = request.headers.get("origin")
+        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
+                or origin != f"{request.url.scheme}://{request.url.netloc}"):
+            return JSONResponse({"error": "only the dashboard page may answer"}, 403)
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or not {"id", "allow"} <= set(body) <= {"id", "allow",
+                                                                            "remember"}
+                or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
+                or body.get("remember") not in (None, *asks.REMEMBER)
+                or (body.get("remember") is not None and not body["allow"])):
+            return JSONResponse({"error": 'send {"id": text, "allow": true or false} and, '
+                                          'to allow again, "remember": "action" or "tool"'}, 400)
+        try:
+            done = await asyncio.to_thread(runs.answer, name, body["id"], body["allow"],
+                                           body.get("remember"))
+        except OSError:
+            return JSONResponse({"error": "the answer could not be written"}, 500)
+        return (JSONResponse({"answered": body["id"]}) if done
+                else JSONResponse({"error": "nothing is waiting for that answer"}, 409))
+
     async def page(_request: Request) -> Response:
         data = _read(static / "index.html")
         if data is None:
@@ -636,6 +725,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/audit", run_audit),
         Route("/api/runs/{name}/log/{edge}", run_log),
         Route("/api/runs/{name}/label", run_label, methods=["POST"]),
+        Route("/api/runs/{name}/asks", run_asks, methods=["GET", "POST"]),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

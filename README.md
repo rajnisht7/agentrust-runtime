@@ -95,6 +95,17 @@ agentrust approve agentrust-runs/<run>                # what waits for an answer
 agentrust approve agentrust-runs/<run> <ask> [--deny] [--remember action|tool]
 ```
 
+In the dashboard, a held action shows where its block will come: in the step
+list right after the model call that asked for it, and under that call in the
+graph, with Allow and Deny. Choosing it shows its whole input and two more
+answers (allow this action, or this tool, for the rest of the run). The run list
+marks runs with actions waiting, the page counts down each one's time, and
+"Notify me" turns on a browser notification when one starts waiting. Once
+answered, the action is an `approved` or `denied` step; with Details on, a
+denial shows what the agent got instead, its guidance checked against the
+contract's commitment. While an action waits it is not reported as
+`approval_missing`.
+
 - **Approved**: the action reaches the agent exactly as the model asked.
   `--remember action` allows the same action (tool and input) again for the rest
   of the run, `--remember tool` the tool; those are signed again, as

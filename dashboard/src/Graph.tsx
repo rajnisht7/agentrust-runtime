@@ -1,3 +1,4 @@
+import type { Ask } from "./asks";
 import {
   Background,
   Controls,
@@ -71,6 +72,7 @@ function BlockNode({ id, data }: NodeProps<FlowNode<BlockData>>) {
 const NODE_TYPES = { block: BlockNode };
 
 const GAP_ROOM = 270;
+const NO_ASKS: readonly Ask[] = [];
 
 /** The highest rank (the list is in step order, not rank order). A loop, not
  * Math.max(...), which overflows the call stack on very long runs. */
@@ -292,8 +294,13 @@ function Ready({ onReady }: { onReady?: () => void }) {
 /** Blocks in one lane per edge, left to right in happens-before order. Signed
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
-export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf }: {
+export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf,
+                       asks = NO_ASKS, busy, onAnswer }: {
   analysis: Analysis;
+  /** Actions held for a person: each drawn under the model call that asked for it. */
+  asks?: readonly Ask[];
+  busy?: ReadonlySet<string>;
+  onAnswer?: (ask: Ask, allow: boolean) => void;
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
    * New blocks arriving in a live run must not refit it: that would undo the
@@ -440,12 +447,48 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     // The "no run_end" marker sits after the last step: part of the first view
     // only when the whole run is, or a live run opens zoomed out to its far end.
     const focus = [...near.map((n) => ({ id: n.digest })), ...(near === within ? end.map((n) => ({ id: n.id })) : [])];
-    const nodes = [...blocks, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
+    // A held action sits under the model call that asked for it, in that call's
+    // column: where the action's own block comes once it is approved.
+    const placed = new Map(within.map((n) => [n.digest, n]));
+    const held: FlowNode[] = asks.flatMap((a) => {
+      const call = a.call ? placed.get(a.call) : undefined;
+      if (!call) return [];
+      return [{
+        id: `ask:${a.id}`,
+        position: { x: xOf(call.rank), y: call.lane * Y + Y / 2 + (a.index ?? 0) * 8 },
+        draggable: false,
+        selectable: true,
+        data: {
+          label: (
+            <div className="text-left text-[11px] leading-tight" data-testid="graph-ask">
+              <div className="font-semibold text-amber-700 dark:text-amber-400">Approve?</div>
+              <div className="truncate">{a.tool}</div>
+              <div className="mt-1 flex gap-1">
+                <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
+                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Allow</button>
+                <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
+                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
+              </div>
+            </div>
+          ),
+        },
+        style: { width: BOX_WIDTH, border: "2px dashed #f59e0b", zIndex: 1002 },
+      }];
+    });
+    for (const a of asks) {
+      if (a.call && placed.has(a.call)) {
+        edges.push({ id: `ask:${a.id}`, source: a.call, target: `ask:${a.id}`,
+                     style: { stroke: "#f59e0b", strokeWidth: 1.75, strokeDasharray: "4 3" } });
+      }
+    }
+    const nodes = [...blocks, ...held, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
       const size = measured.current.get(node.id);
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);
@@ -491,7 +534,8 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodesChange={onNodesChange}
-        onNodeClick={(_e, n) => n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id)}
+        onNodeClick={(_e, n) => (n.id.startsWith("ask:") ? onSelect(n.id)
+          : n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id))}
         onNodeMouseEnter={(e, n) => {
           setPointed(n.id);
           onHover?.(n.id.startsWith("sha256:") ? n.id : null, e.clientX, e.clientY);

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Ask } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
@@ -23,6 +24,8 @@ interface Summary {
   silent_after?: number | null;
   /** For a quiet run, what this machine could tell of the process recording it. */
   process?: "gone" | "held" | "unknown";
+  /** A run that holds actions for a person: how many wait for an answer now. */
+  waiting?: number;
 }
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
@@ -40,7 +43,7 @@ export function App() {
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
   const [expanded, setExpanded] = useExpanded();
-  const live = useLiveRun(opened ? null : selected);
+  const { run: live, asks } = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
 
   useEffect(() => {
@@ -59,6 +62,9 @@ export function App() {
     const timer = setInterval(() => setNow(performance.now()), 5000);
     return () => clearInterval(timer);
   }, [unfinished]);
+  const waitingRuns = (runs ?? []).filter((r) => (r.waiting ?? 0) > 0);
+  const waiting = waitingRuns.reduce((n, r) => n + (r.waiting ?? 0), 0);
+  useNotifyOnMore(waiting);
   const quietOf = (name: string): Quiet | null => {
     const r = runs?.find((s) => s.name === name);
     const q = r ? quietFor(r, serverClock, now) : null;
@@ -124,6 +130,16 @@ export function App() {
             />
           </label>
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
+          {waiting > 0 && (
+            <button data-testid="waiting-all" onClick={() => {
+              setOpened(null);
+              setSelected(waitingRuns[0]?.name ?? null);
+              setWhole(false);
+            }} className="mt-2 block w-full rounded bg-amber-500 px-2 py-1 text-center text-xs font-semibold text-white hover:bg-amber-600">
+              {waiting} action{waiting === 1 ? "" : "s"} wait{waiting === 1 ? "s" : ""} for your approval
+            </button>
+          )}
+          <NotifyToggle />
         </header>
         <nav className="flex-1 overflow-y-auto" aria-label="Runs">
           {!SERVED && (
@@ -201,6 +217,7 @@ export function App() {
           <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
             <RunView run={v.run} served={v.served} label={v.label}
+                     asks={v.served && v.key === current?.key ? asks : undefined}
                      links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
@@ -282,13 +299,17 @@ function useSwap(current: Shown | null): { views: (Shown & { visible: boolean })
   return { views: [{ ...drawn, visible: true }, { ...current, visible: false }], ready };
 }
 
-/** A run from the service, kept current: a snapshot, new blocks, then its bundle. */
-function useLiveRun(name: string | null): RunData | null {
+/** A run from the service, kept current: a snapshot, new blocks, then its
+ * bundle; and the actions it holds for a person, as they change. */
+function useLiveRun(name: string | null): { run: RunData | null; asks: readonly Ask[] } {
   const [run, setRun] = useState<RunData | null>(null);
+  const [asks, setAsks] = useState<readonly Ask[]>([]);
   useEffect(() => {
     setRun(null);
+    setAsks([]);
     if (!name) return;
     const source = new EventSource(`api/runs/${encodeURIComponent(name)}/events`);
+    source.addEventListener("asks", (e) => setAsks(JSON.parse((e as MessageEvent).data)));
     source.addEventListener("run", (e) => setRun(JSON.parse((e as MessageEvent).data)));
     source.addEventListener("blocks", (e) => {
       const blocks = JSON.parse((e as MessageEvent).data) as unknown[];
@@ -296,11 +317,70 @@ function useLiveRun(name: string | null): RunData | null {
     });
     source.addEventListener("finished", (e) => {
       setRun(JSON.parse((e as MessageEvent).data));
+      setAsks([]);
       source.close();
     });
     return () => source.close();
   }, [name]);
-  return run;
+  return { run, asks };
+}
+
+const NOTIFY_KEY = "agentrust.notify";
+
+/** Whether this browser should notify when an action starts waiting (kept per browser). */
+function notifyOn(): boolean {
+  try {
+    return localStorage.getItem(NOTIFY_KEY) === "on" && "Notification" in window
+      && Notification.permission === "granted";
+  } catch {
+    return false;
+  }
+}
+
+/** A browser notification each time more actions wait than before. */
+function useNotifyOnMore(waiting: number): void {
+  const last = useRef(waiting);
+  useEffect(() => {
+    if (waiting > last.current && notifyOn()) {
+      try {
+        new Notification("AgenTrust: an action waits for your approval", {
+          body: `${waiting} action${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} for an answer`,
+          tag: "agentrust-asks",
+        });
+      } catch {
+        // not allowed here: the list still shows them
+      }
+    }
+    last.current = waiting;
+  }, [waiting]);
+}
+
+function NotifyToggle() {
+  const [on, setOn] = useState(notifyOn);
+  if (!SERVED || !("Notification" in window)) return null;
+  const toggle = async () => {
+    if (on) {
+      try {
+        localStorage.setItem(NOTIFY_KEY, "off");
+      } catch {
+        // per browser only
+      }
+      return setOn(false);
+    }
+    const granted = Notification.permission === "granted" || (await Notification.requestPermission()) === "granted";
+    try {
+      localStorage.setItem(NOTIFY_KEY, granted ? "on" : "off");
+    } catch {
+      // per browser only
+    }
+    setOn(granted);
+  };
+  return (
+    <button data-testid="notify" aria-pressed={on} onClick={() => void toggle()}
+            className="mt-1 block w-full text-center text-[10px] text-neutral-500 hover:underline">
+      {on ? "Notifying when an action waits (turn off)" : "Notify me when an action waits"}
+    </button>
+  );
 }
 
 /** A run's start, read from its name (`YYYYMMDDTHHMMSSZ-...`), in local time. */
@@ -346,6 +426,12 @@ function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Ch
         <span className="truncate font-semibold" data-testid="run-title">{title ?? time ?? summary.name}</span>
         <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status"
               title={quiet ? quietWords(quiet).detail : undefined}>{label}{count}</span>
+        {(summary.waiting ?? 0) > 0 && (
+          <span className="shrink-0 rounded bg-amber-500 px-1 text-[10px] font-semibold text-white" data-testid="run-waiting"
+                title="Actions this run holds until you answer them">
+            {summary.waiting} waiting
+          </span>
+        )}
       </div>
       <div className="text-neutral-500">
         {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended")

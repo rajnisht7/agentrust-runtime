@@ -1,0 +1,145 @@
+"""The dashboard and approvals: what a run holds for a person is listed and
+streamed, and the page (only) answers it."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+import pytest
+
+from agentrust_runtime import asks
+from agentrust_runtime.dashboard import create_app
+from tests.conftest import serve
+from tests.test_dashboard import NAME, _events, _live_run
+
+
+@pytest.fixture
+def dashboard(tmp_path: pathlib.Path) -> Iterator[tuple[str, pathlib.Path]]:
+    root = tmp_path / "runs"
+    root.mkdir()
+    url, stop = serve(create_app(root, static=tmp_path / "static", poll=0.05))
+    yield url, root
+    stop()
+
+
+def _holding(root: pathlib.Path, *held: tuple[str, float]) -> pathlib.Path:
+    """A live run holding actions: (ask id, seconds until it times out)."""
+    directory = _live_run(root)
+    path = directory / asks.ASKS
+    asks.create(path)
+    for i, (ask, seconds) in enumerate(held):
+        asks.append(path, {"ask": ask, "edge": "model-gateway", "call": "sha256:" + "c" * 64,
+                           "index": i, "tool": "Bash", "input": {"command": f"ls {i}"},
+                           "until": time.time() + seconds})
+    return directory
+
+
+def _answer(url: str, body: Any, **headers: str) -> httpx.Response:
+    return httpx.post(url + f"/api/runs/{NAME}/asks", content=json.dumps(body),
+                      headers={"content-type": "application/json", "origin": url, **headers})
+
+
+def test_what_waits_is_listed_with_the_time_left(dashboard):
+    url, root = dashboard
+    _holding(root, ("a1", 60), ("a2", -1))  # the second has timed out
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert listed["waiting"] == 1
+    [ask] = httpx.get(url + f"/api/runs/{NAME}/asks").json()["asks"]
+    assert {k: ask[k] for k in ("id", "call", "index", "tool", "input")} == {
+        "id": "a1", "call": "sha256:" + "c" * 64, "index": 0, "tool": "Bash",
+        "input": {"command": "ls 0"}}
+    assert 55 <= ask["seconds_left"] <= 60
+
+
+def test_a_run_without_approvals_has_no_waiting_count(dashboard):
+    url, root = dashboard
+    _live_run(root)
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert "waiting" not in listed
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+
+
+@pytest.mark.parametrize("remember", [None, "action", "tool"])
+def test_the_page_answers_and_the_answer_reaches_the_file(dashboard, remember):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    body = {"id": "a1", "allow": True, **({"remember": remember} if remember else {})}
+    assert _answer(url, body).json() == {"answered": "a1"}
+    sent = {"answer": "a1", "allow": True, **({"remember": remember} if remember else {})}
+    assert asks.read(directory / asks.ASKS)[0][-1] == sent
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+    assert _answer(url, {"id": "a1", "allow": False}).status_code == 409  # answered already
+
+
+@pytest.mark.parametrize("body", [
+    {"id": "a1"}, {"allow": True}, {"id": 1, "allow": True}, {"id": "a1", "allow": "yes"},
+    {"id": "a1", "allow": True, "remember": "everything"},
+    {"id": "a1", "allow": False, "remember": "tool"},  # a denial is not remembered
+    {"id": "a1", "allow": True, "extra": 1}, ["a1", True],
+])
+def test_a_malformed_answer_is_refused(dashboard, body):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    assert _answer(url, body).status_code == 400
+    assert [e for e in asks.read(directory / asks.ASKS)[0] if "answer" in e] == []
+
+
+@pytest.mark.parametrize("headers", [{"origin": "https://evil.example"}, {"origin": "null"},
+                                     {"content-type": "text/plain"}])
+def test_only_the_page_itself_may_answer(dashboard, headers):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    assert _answer(url, {"id": "a1", "allow": True}, **headers).status_code == 403
+    no_origin = httpx.post(url + f"/api/runs/{NAME}/asks", json={"id": "a1", "allow": True})
+    assert no_origin.status_code == 403
+    assert [e for e in asks.read(directory / asks.ASKS)[0] if "answer" in e] == []
+
+
+def test_a_finished_run_takes_no_answer(dashboard):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    (directory / "bundle.json").write_text(json.dumps({"blocks": [], "contract": None}))
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+    assert _answer(url, {"id": "a1", "allow": True}).status_code == 409
+
+
+def test_the_run_stream_sends_what_waits_as_it_changes(dashboard):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    seen: list[list[str]] = []
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=10) as got:
+        for event, data in _events(got):
+            if event != "asks":
+                continue
+            seen.append([a["id"] for a in data])
+            if len(seen) == 1:
+                asks.append(directory / asks.ASKS, {"answer": "a1", "allow": False})
+            else:
+                break
+    assert seen == [["a1"], []]
+
+
+def test_the_guidance_texts_are_served_for_the_page_to_check(dashboard):
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "approvals-rules.json").write_text(json.dumps({
+        "timeout_seconds": 60,
+        "guidance": {"Bash": {"text": "Describe it instead.", "salt": "c2FsdA",
+                              "commitment": "sha256:" + "a" * 64},
+                     "bad": {"text": 1, "salt": "x"}},
+        "default_guidance": {"text": "Ask first.", "salt": "c2FsdA", "commitment": "x"},
+    }))
+    assert httpx.get(url + f"/api/runs/{NAME}/inputs").json()["approvals"] == {
+        "guidance": {"Bash": {"text": "Describe it instead.", "salt": "c2FsdA"}},
+        "default_guidance": {"text": "Ask first.", "salt": "c2FsdA"}}
+
+
+def test_no_approvals_no_guidance(dashboard):
+    url, root = dashboard
+    _live_run(root)
+    assert "approvals" not in httpx.get(url + f"/api/runs/{NAME}/inputs").json()

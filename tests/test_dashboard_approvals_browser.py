@@ -1,0 +1,160 @@
+"""Approvals in the dashboard, in a real browser, on a real run: the held action
+is shown where its block will come, answered there, and the answer is in the
+record as the run goes on."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+
+from agentrust_runtime import asks
+from agentrust_runtime.dashboard import create_app
+from tests.conftest import serve
+from tests.test_dashboard_browser import _open_run, _status, sync_api
+from tests.test_e2e_agents import CLI
+from tests.test_wrapper import AGENT, _template
+
+GUIDE = "Tell the user you could not check the weather."
+
+
+@pytest.fixture(scope="module")
+def browser() -> Iterator[Any]:
+    with sync_api.sync_playwright() as p:
+        try:
+            launched = p.chromium.launch(executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM"))
+        except Exception as exc:  # noqa: BLE001 - no browser here
+            pytest.skip(f"no Chromium for Playwright: {exc}")
+        yield launched
+        launched.close()
+
+
+@pytest.fixture
+def page(browser: Any) -> Iterator[Any]:
+    context = browser.new_context()
+    opened = context.new_page()
+    opened.problems = []
+    opened.on("console", lambda m: m.type == "error" and opened.problems.append(m.text))
+    opened.on("pageerror", lambda e: opened.problems.append(str(e)))
+    yield opened
+    context.close()
+
+
+def _held_run(setup: dict[str, Any]) -> tuple[subprocess.Popen[str], pathlib.Path]:
+    """Start `agentrust run --approvals` with an agent that asks for the weather
+    tool; return once the action is held."""
+    tmp, runs = setup["tmp"], setup["tmp"] / "runs"
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template()))
+    process = subprocess.Popen(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals",
+         "--approval-timeout", "120", "--deny-guidance", f"weather_get={GUIDE}", "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]])},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
+        if found and asks.waiting(found[-1]):
+            return process, found[-1].parent
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    process.kill()
+    raise AssertionError(f"the run never held an action: {process.communicate()[1][-800:]}")
+
+
+def _steps(page: Any) -> list[str]:
+    return [t.strip() for t in page.get_by_test_id("steps").locator("li").all_inner_texts()]
+
+
+def test_an_action_is_approved_where_its_block_will_come(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        page.goto(url + "/")
+        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("1 waiting", timeout=10000)
+        sync_api.expect(page.get_by_test_id("waiting-all")).to_contain_text("1 action waits")
+        _open_run(page, url, directory.name)
+        ask = page.get_by_test_id("ask")
+        sync_api.expect(ask).to_be_visible(timeout=10000)
+        assert "weather_get" in ask.inner_text() and "Paris" in ask.inner_text()
+        steps = _steps(page)
+        at = next(i for i, s in enumerate(steps) if s.startswith("Approve?"))
+        assert "asks for weather_get" in steps[at - 1]  # right after the call that asked
+        sync_api.expect(page.get_by_test_id("graph-ask")).to_be_visible()
+        # Waiting is not missing: no approval_missing while the person decides.
+        assert "approval_missing" not in page.get_by_test_id("run-view").inner_text()
+        assert int(page.get_by_test_id("ask-left").inner_text().split()[0]) > 100
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        assert page.get_by_test_id("ask").count() == 0
+        steps = _steps(page)
+        assert any(s.endswith("approved: weather_get (person)") for s in steps), steps
+        assert any("weather.get: allow" in s for s in steps), steps
+        assert _status(page)[0] in ("info", "none")  # verified, no hard rule
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_denied_action_shows_what_the_agent_got_instead(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        page.get_by_test_id("ask").get_by_role("button", name=re.compile("Approve\\?")).click()
+        detail = page.get_by_test_id("ask-detail")
+        sync_api.expect(detail).to_be_visible()
+        assert json.loads(page.get_by_test_id("ask-input").inner_text()) == {"city": "Paris",
+                                                                             "days": 3}
+        page.get_by_test_id("detail-deny").click()
+        assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        page.get_by_test_id("details").click()
+        denied = page.get_by_test_id("steps").locator("li", has_text="denied")
+        sync_api.expect(denied).to_have_count(1, timeout=10000)
+        denied.click()
+        block = page.get_by_role("region", name="Block")
+        sync_api.expect(block).to_contain_text(GUIDE, timeout=10000)
+        sync_api.expect(block).to_contain_text("never reached the agent")
+        assert page.get_by_test_id("steps").locator("li", has_text="weather.get").count() == 0
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_an_answer_that_comes_too_late_says_so(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        # Answered elsewhere first (agentrust approve): the page's answer finds nothing waiting.
+        [held] = asks.waiting(directory / asks.ASKS)
+        page.route(f"**/api/runs/{directory.name}/asks", lambda route: (
+            asks.answer(directory / asks.ASKS, held["ask"], True), route.continue_()))
+        page.get_by_test_id("ask-deny").click()
+        sync_api.expect(page.get_by_test_id("answer-problem")).to_contain_text(
+            "nothing is waiting", timeout=10000)
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    # The refused answer (409) is the only thing the browser reports.
+    assert all("409" in p for p in page.problems), page.problems
