@@ -154,3 +154,39 @@ def choose(path: pathlib.Path, ways_id: str, index: int | None) -> bool:
 
 def _regular(fd: int) -> bool:
     return stat.S_ISREG(os.fstat(fd).st_mode)
+
+
+def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
+    """Take a person's reply from a page or a relay, as (HTTP status, JSON body):
+    ``{"id", "allow"}``, optionally ``"remember": "action"`` or ``"tool"``
+    (allowing) or ``"explore": true`` (denying), answers a held action;
+    ``{"ways", "path"}`` (a path's number, or null for none) chooses a way."""
+    if isinstance(body, dict) and set(body) == {"ways", "path"}:
+        index = body["path"]
+        if not isinstance(body["ways"], str) or not (index is None or (
+                isinstance(index, int) and not isinstance(index, bool))):
+            return 400, {"error": 'send {"ways": text, "path": a number or null}'}
+        try:
+            done = choose(path, body["ways"], index)
+        except ValueError:
+            return 400, {"error": "no such way"}
+        except OSError:
+            return 500, {"error": "the choice could not be written"}
+        return (200, {"chosen": body["ways"]}) if done else (
+            409, {"error": "nothing is waiting for that choice"})
+    if (not isinstance(body, dict)
+            or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore"}
+            or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
+            or body.get("remember") not in (None, *REMEMBER)
+            or (body.get("remember") is not None and not body["allow"])
+            or body.get("explore") not in (None, True)
+            or (body.get("explore") is True and body["allow"])):
+        return 400, {"error": 'send {"id": text, "allow": true or false} and, to allow again, '
+                              '"remember": "action" or "tool", or, denying, "explore": true'}
+    try:
+        done = answer(path, body["id"], body["allow"], body.get("remember"),
+                      explore=body.get("explore") is True)
+    except OSError:
+        return 500, {"error": "the answer could not be written"}
+    return (200, {"answered": body["id"]}) if done else (
+        409, {"error": "nothing is waiting for that answer"})

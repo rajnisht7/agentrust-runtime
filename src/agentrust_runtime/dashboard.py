@@ -324,22 +324,6 @@ class Runs:
                  "seconds_left": max(0, round(float(e["until"]) - now))}
                 for e in asks.ways(directory / asks.ASKS, now)]
 
-    def answer(self, name: str, ask: str, allow: bool, remember: str | None,
-               explore: bool = False) -> bool:
-        """Answer a held action, if it still waits (``approvals.jsonl``, which
-        the model gateway reads); *explore*, denying, asks for other ways."""
-        directory = self.directory(name)
-        if directory is None or (directory / "bundle.json").exists():
-            return False
-        return asks.answer(directory / asks.ASKS, ask, allow, remember, explore=explore)
-
-    def choose(self, name: str, ways: str, path: int | None) -> bool:
-        """Choose a way (None: none of them), if the list still waits."""
-        directory = self.directory(name)
-        if directory is None or (directory / "bundle.json").exists():
-            return False
-        return asks.choose(directory / asks.ASKS, ways, path)
-
     def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:
         """For a run with no end yet: when a block was last written (this
         machine's clock, from the files), and after how many seconds of no
@@ -724,37 +708,11 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             body = json.loads(await request.body())
         except ValueError:
             body = None
-        if isinstance(body, dict) and set(body) == {"ways", "path"}:
-            path = body["path"]
-            if not isinstance(body["ways"], str) or not (path is None or (
-                    isinstance(path, int) and not isinstance(path, bool))):
-                return JSONResponse({"error": 'send {"ways": text, "path": a number or null}'},
-                                    400)
-            try:
-                done = await asyncio.to_thread(runs.choose, name, body["ways"], path)
-            except ValueError:
-                return JSONResponse({"error": "no such way"}, 400)
-            except OSError:
-                return JSONResponse({"error": "the choice could not be written"}, 500)
-            return (JSONResponse({"chosen": body["ways"]}) if done
-                    else JSONResponse({"error": "nothing is waiting for that choice"}, 409))
-        if (not isinstance(body, dict)
-                or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore"}
-                or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
-                or body.get("remember") not in (None, *asks.REMEMBER)
-                or (body.get("remember") is not None and not body["allow"])
-                or body.get("explore") not in (None, True)
-                or (body.get("explore") is True and body["allow"])):
-            return JSONResponse({"error": 'send {"id": text, "allow": true or false} and, '
-                                          'to allow again, "remember": "action" or "tool", or, '
-                                          'denying, "explore": true'}, 400)
-        try:
-            done = await asyncio.to_thread(runs.answer, name, body["id"], body["allow"],
-                                           body.get("remember"), body.get("explore") is True)
-        except OSError:
-            return JSONResponse({"error": "the answer could not be written"}, 500)
-        return (JSONResponse({"answered": body["id"]}) if done
-                else JSONResponse({"error": "nothing is waiting for that answer"}, 409))
+        directory = runs.directory(name)
+        if directory is None or (directory / "bundle.json").exists():
+            return JSONResponse({"error": "nothing is waiting for that answer"}, 409)
+        status, payload = await asyncio.to_thread(asks.reply, directory / asks.ASKS, body)
+        return JSONResponse(payload, status)
 
     async def page(_request: Request) -> Response:
         data = _read(static / "index.html")

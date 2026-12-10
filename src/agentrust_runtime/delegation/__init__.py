@@ -13,6 +13,13 @@ the run, which:
 3. waits for the child to end, records a ``delegation_result`` naming the
    child's ``run_end``, and returns the child's answer.
 
+In a run that holds actions for a person (approvals), the person allowing the
+hand-off chose what of the run's approvals the child gets (``handover``): the
+model gateway wrote it with its grant of the call (approvals.jsonl), this edge
+records it and hands the approvals to the host, and while it waits it relays
+what the child run waits for to this run's approvals.jsonl, where the person
+answers it, and their replies back (_Relay).
+
 See docs/rfcs/run-groups.md in trace-spec for what the blocks mean.
 """
 
@@ -73,9 +80,11 @@ def write_delegate_file(
     requester: Ed25519PrivateKey,
     peers: Mapping[str, str],
     scope: Mapping[str, Any],
+    asks_path: pathlib.Path | None = None,
 ) -> str:
     """Issue the run's credential and write the edge's settings (0600). Returns
-    the token the agent.delegate tool must present to the edge."""
+    the token the agent.delegate tool must present to the edge. *asks_path*:
+    the run's approvals.jsonl, when it holds actions for a person."""
     from ca2a_runtime.delegation.credential import DelegationCredential
 
     for name, url in peers.items():
@@ -102,6 +111,7 @@ def write_delegate_file(
         "holder_key": _b64(holder.private_bytes_raw()),
         "scope": {k: v for k, v in scope.items() if k in ("tools", "models")},
         "token": token,
+        **({"asks": str(asks_path)} if asks_path is not None else {}),
     }
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -137,6 +147,8 @@ class DelegationEdge:
         self.holder = Ed25519PrivateKey.from_private_bytes(_unb64(settings["holder_key"]))
         self.scope: dict[str, Any] = dict(settings["scope"])
         self.token: str = settings["token"]
+        self.asks_path = pathlib.Path(settings["asks"]) if settings.get("asks") else None
+        self._used: set[str] = set()  # grants a hand-off has taken
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
         self.unreachable_seconds = unreachable_seconds
@@ -166,9 +178,19 @@ class DelegationEdge:
         given: dict[str, Any] = {"args": self._commit.json({"agent": agent, "task": task})}
         if self.scope:
             given["scope"] = self.scope
+        handed: dict[str, Any] | None = None
+        if self.asks_path is not None:
+            decided = self._handover(given["args"])
+            if decided is None:
+                return False, (f"the hand-off to {agent} was not allowed with a choice of what "
+                               "of this run's approvals it gets, so it was not made")
+            given["handover"], handed = decided
+            if handed is not None:
+                given["approvals"] = handed
         parent = {"run": self.run_id, "credential": credential}
         payload = json.dumps({"task": task, "parent": parent,
-                              **({"scope": self.scope} if self.scope else {})})
+                              **({"scope": self.scope} if self.scope else {}),
+                              **({"approvals": handed} if handed is not None else {})})
         try:
             reply = send_task(url, self.chain, capability(agent), uuid.uuid4().hex,
                               holder_key=self.holder, payload=payload.encode("utf-8"))
@@ -186,7 +208,9 @@ class DelegationEdge:
             return False, f"{agent} accepted the task but named no run for it"
         handed = self._live.append(
             "delegation", {"credential": credential, "child_run": child_run, **given})
-        ended, why = self._wait(url, child_run, token)
+        relay = (_Relay(self.asks_path, url, child_run, token, agent)
+                 if self.asks_path is not None else None)
+        ended, why = self._wait(url, child_run, token, relay)
         if ended is None:
             # No end to record: the delegation stays without a result (the group
             # check reports it unfinished). The agent gets an error, not a hang.
@@ -200,10 +224,30 @@ class DelegationEdge:
         }, parents=[block_digest(handed)])
         return ok, text
 
-    def _wait(self, url: str, child_run: str,
-              token: str) -> tuple[dict[str, Any] | None, str]:
+    def _handover(self, args: str) -> tuple[str, dict[str, Any] | None] | None:
+        """What the person allowing this hand-off chose (the model gateway's
+        grant of the call with these arguments, each grant taken once): the
+        handover and the approvals handed, or None if no grant says."""
+        from agentrust_runtime import asks
+
+        assert self.asks_path is not None
+        entries, _ = asks.read(self.asks_path)
+        for entry in entries:
+            grant = entry.get("granted")
+            if (isinstance(grant, str) and grant not in self._used and entry.get("args") == args
+                    and entry.get("handover") in ("all", "none", "selected")):
+                handed = entry.get("handed")
+                if entry["handover"] != "none" and not isinstance(handed, dict):
+                    continue
+                self._used.add(grant)
+                return entry["handover"], handed if entry["handover"] != "none" else None
+        return None
+
+    def _wait(self, url: str, child_run: str, token: str,
+              relay: _Relay | None = None) -> tuple[dict[str, Any] | None, str]:
         """Poll the host until the child run ends: its end, outcome, how its
-        process ended and its answer; or None and why not."""
+        process ended and its answer; or None and why not. Meanwhile *relay*
+        carries what the child waits for, and the replies to it."""
         deadline = time.monotonic() + self.wait_seconds
         heard = time.monotonic()
         request = urllib.request.Request(
@@ -225,8 +269,106 @@ class DelegationEdge:
                     and status.get("outcome") in _OUTCOMES):
                 answer = status.get("answer")
                 how = {k: status[k] for k in ("exit_code", "exit_signal") if k in status}
+                if relay is not None:
+                    relay.close()
                 return {"child_end": status["child_end"], "outcome": status["outcome"],
                         "answer": answer[:_ANSWER_MAX] if isinstance(answer, str) else "",
                         **how}, ""
+            if relay is not None:
+                relay.step()
             time.sleep(self.poll_seconds)
+        if relay is not None:
+            relay.close()
         return None, f"it did not end within {self.wait_seconds:.0f} s"
+
+
+class _Relay:
+    """What a child run waits for a person to answer, carried to this run's
+    approvals.jsonl, where the person answers it (dashboard, agentrust approve),
+    and their replies carried back to the child's host, which signs nothing:
+    the child's own edges sign the answers in its record.
+
+    Each held action or list of ways is listed here under an id of its own
+    (the child run's and its), naming the agent and the child run; once the
+    child no longer waits for it, it is closed here too."""
+
+    def __init__(self, asks_path: pathlib.Path, url: str, child_run: str, token: str,
+                 agent: str) -> None:
+        self.asks_path, self.agent, self.child_run = asks_path, agent, child_run
+        self.base = f"{url.rstrip('/')}{STATUS_PATH}{child_run}/asks"
+        self.token = token
+        self.prefix = f"{child_run[len('sha256:'):][:12]}-"
+        self.listed: dict[str, tuple[str, str]] = {}  # our id -> (kind, the child's id)
+        self.sent: set[str] = set()
+        self.offset = 0
+
+    def step(self) -> None:
+        """Mirror what the child waits for, then pass on replies given since."""
+        from agentrust_runtime import asks
+
+        waiting = self._get()
+        if waiting is not None:
+            now: set[str] = set()
+            for kind, key in (("asks", "ask"), ("ways", "ways")):
+                for entry in waiting.get(kind) or []:
+                    if not isinstance(entry, dict) or not isinstance(entry.get(key), str):
+                        continue
+                    ours = self.prefix + entry[key]
+                    now.add(ours)
+                    if ours not in self.listed:
+                        self.listed[ours] = (key, entry[key])
+                        shown = {k: entry[k] for k in (
+                            "index", "tool", "input", "paths", "until") if k in entry}
+                        asks.append(self.asks_path, {
+                            key: ours, "edge": "ca2a", "agent": self.agent,
+                            "child_run": self.child_run, "call": None, **shown})
+            for ours in [o for o in self.listed if o not in now]:
+                self._closed(ours)
+        entries, self.offset = asks.read(self.asks_path, self.offset)
+        for entry in entries:
+            for key, kind in (("answer", "ask"), ("choose", "ways")):
+                ours = entry.get(key)
+                if (not isinstance(ours, str) or ours not in self.listed or ours in self.sent
+                        or self.listed[ours][0] != kind):
+                    continue
+                self.sent.add(ours)
+                child_id = self.listed[ours][1]
+                body: dict[str, Any]
+                if key == "answer":
+                    body = {"id": child_id, **{k: entry[k] for k in ("allow", "remember", "explore")
+                                               if k in entry}}
+                else:
+                    body = {"ways": child_id, "path": entry.get("path")}
+                self._post(body)
+
+    def close(self) -> None:
+        """The child run ended: nothing of it waits any more."""
+        for ours in list(self.listed):
+            self._closed(ours)
+
+    def _closed(self, ours: str) -> None:
+        from agentrust_runtime import asks
+
+        key, _ = self.listed.pop(ours)
+        asks.append(self.asks_path, {"closed" if key == "ask" else "chosen": ours, "by": "ca2a"})
+
+    def _get(self) -> dict[str, Any] | None:
+        request = urllib.request.Request(self.base,
+                                         headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
+                value = json.loads(response.read(_ANSWER_MAX * 4))
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _post(self, body: dict[str, Any]) -> None:
+        request = urllib.request.Request(
+            self.base, data=json.dumps(body).encode(), method="POST",
+            headers={"Authorization": f"Bearer {self.token}",
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=10):  # noqa: S310
+                pass
+        except (urllib.error.URLError, OSError):
+            pass  # answered elsewhere, timed out, or the host is gone: the child decides
