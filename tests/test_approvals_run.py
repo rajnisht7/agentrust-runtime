@@ -100,6 +100,11 @@ def test_a_denied_action_reaches_the_agent_as_text_and_is_never_run(setup):
     assert bundle["contract"]["approvals"]["guidance"] == {"weather_get": kept["commitment"]}
     [approval] = _of(bundle, "model-gateway", "approval")
     assert approval["body"]["guidance"] == kept["commitment"]
+    # The model was asked to go on, by the gateway, after the person's denial.
+    first, going_on = _of(bundle, "model-gateway", "model_call")
+    assert going_on["body"]["continues"] == block_digest(first)
+    assert going_on["parents"] == [block_digest(approval)]
+    assert "continuation_invalid" not in signals
 
 
 def test_the_deny_limit_stops_the_agent_and_the_run_ends_blocked(setup):
@@ -332,4 +337,19 @@ def test_claude_code_waits_for_the_answer_and_runs_the_approved_action(setup):
     assert (approval["body"]["approver"], approval["body"]["tool"]) == (
         "local-user", "mcp__cmcp__weather_get")
     assert [c["body"]["tool"] for c in _of(bundle, "cmcp", "tool_call")] == ["weather.get"]
+    assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []
+
+
+def test_claude_code_goes_on_after_a_denial(setup):
+    """Claude Code itself: the action denied, the model is asked to go on, and
+    Claude Code gets that answer in the same turn."""
+    done, bundle = claude_code_run(setup, wait=2, answers=((False, None),))
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout)["result"]
+    assert result.startswith("Done. The tool said: Not approved: mcp__cmcp__weather_get")
+    [approval] = _of(bundle, "model-gateway", "approval")
+    assert approval["body"]["decision"] == "rejected"
+    going_on = [c for c in _of(bundle, "model-gateway", "model_call") if "continues" in c["body"]]
+    assert [c["parents"] for c in going_on] == [[block_digest(approval)]]
+    assert _of(bundle, "cmcp", "tool_call") == []
     assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []

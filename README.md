@@ -112,10 +112,19 @@ contract's commitment. While an action waits it is not reported as
   `remembered`, linked to the answer that allowed them.
 - **Denied**: the action never reaches the agent. In its place the agent gets
   text saying it was not approved and why, followed by the guidance set for that
-  tool (`--deny-guidance TOOL=TEXT`, `*=TEXT` for any tool), so it can take
-  another way. With no action left, the turn ends.
+  tool (`--deny-guidance TOOL=TEXT`, `*=TEXT` for any tool). When you denied
+  every action the model asked for, the gateway then asks the model to go on:
+  the same request, followed by its reply and, for each action, a tool error
+  with that text. The agent gets the model's answer in the same turn, after the
+  denial, so the model takes another way at once; any action it asks for then is
+  held for you too. That call is signed as the gateway's (`continues`, linked to
+  your denials); trace-spec's `continuation_invalid` flags one no denial of
+  yours explains. Streamed or not, Anthropic Messages and Chat Completions (one
+  reply, `tool_calls`); otherwise the turn ends with the denial, as it does when
+  you allowed some of the actions.
 - **No answer** within `--approval-timeout` is a denial. A request that ends
   while it waits (the agent stopped, the run ended) is denied as `shutdown`.
+  Neither asks the model to go on: only a person's denial does.
 - **The deny limit**: after `--deny-limit` denials the gateway refuses every
   further model call and the wrapper stops the agent; the run ends `blocked`.
 - `--approval-except TOOL` runs a tool without asking, by the model's name for

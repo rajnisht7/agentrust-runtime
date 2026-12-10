@@ -57,11 +57,14 @@ class ModelEdge:
         self._live.close()
 
     def record(
-        self, request: bytes, response: bytes, seen: Observation, duration_ms: int | None = None
+        self, request: bytes, response: bytes, seen: Observation, duration_ms: int | None = None,
+        *, continues: str | None = None, denials: tuple[str, ...] = (),
     ) -> Recorded:
         """Sign one call: the request as sent upstream, the response as the
         upstream sent it, what the adapter read from them, and how long the call
-        took (from receiving the request to the end of the response)."""
+        took (from receiving the request to the end of the response).
+        *continues*: this gateway made the call itself, after a person's
+        *denials* (approvals, its parents) of every action of that call."""
         body: dict[str, Any] = {
             "model": "",
             "request": self._commit.bytes(request),
@@ -92,8 +95,11 @@ class ModelEdge:
         if seen.status is not None and 100 <= seen.status <= 599:
             body["status"] = seen.status
             body["error"] = seen.error
+        if continues is not None:
+            body["continues"] = continues
         block = self._live.append(
-            "model_call", body, provenance=provenance or None, duration_ms=duration_ms
+            "model_call", body, parents=denials, provenance=provenance or None,
+            duration_ms=duration_ms,
         )
         return Recorded(block_digest(block), list(body.get("requested_tools", [])))
 

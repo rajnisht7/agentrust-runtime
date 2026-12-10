@@ -85,6 +85,16 @@ class StreamObserver(Protocol):
         ``finish().tools``) replaced by its text, after finish()."""
         ...
 
+    def message(self) -> dict[str, Any] | None:
+        """The streamed reply as the provider's complete response would be (for
+        Adapter.continuation), after finish(); None if it cannot be rebuilt."""
+        ...
+
+    def continued(self, held: list[bytes], later: list[bytes]) -> list[bytes]:
+        """*held* (rewritten) without its ending, then the content of each
+        complete response in *later*, ending as the last one ends."""
+        ...
+
 
 class Adapter(Protocol):
     """One provider wire format, such as Anthropic Messages."""
@@ -111,6 +121,20 @@ class Adapter(Protocol):
     def rewrite(self, body: bytes, denied: Mapping[int, str]) -> bytes:
         """A complete response with each denied action (by its position in
         ``response(body).tools``) replaced by its text."""
+        ...
+
+    def continuation(
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+    ) -> bytes | None:
+        """The request again, followed by *reply* (a complete response) and, for
+        each action it asked for, a tool result saying it was not approved (its
+        text in *denied*, by position); not streamed. None when that cannot be
+        built (an action with no id, a form without one reply)."""
+        ...
+
+    def merged(self, first: bytes, later: list[bytes]) -> bytes:
+        """*first* (rewritten), then the content of each complete response in
+        *later*, ending as the last one ends: one response for the agent."""
         ...
 
     def provider_tools(self, body: bytes) -> list[str]:

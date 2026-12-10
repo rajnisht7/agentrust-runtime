@@ -6,8 +6,10 @@ action the client would run, outside ``except``, the gateway writes an ask to
 ``approvals.jsonl`` (agentrust_runtime.asks) and waits: for an answer, or for
 ``timeout_seconds``, which is a denial. Each answer becomes an ``approval``
 block naming the action exactly. Approved actions reach the agent as the model
-asked; a denied one is replaced by the text of its guidance, so the agent can
-take another way, and with no action left the turn ends. After ``deny_limit``
+asked; a denied one is replaced by the text of its guidance. When a person
+denied every action of a call, the gateway asks the model to go on (app.py), so
+it takes another way in the same turn; otherwise, with no action left, the turn
+ends. After ``deny_limit``
 denials the gateway asks the wrapper to stop the run and refuses every later
 model call.
 """
@@ -44,6 +46,16 @@ class Guidance:
 
     text: str
     commitment: str
+
+
+@dataclass
+class Denials:
+    """The answers to one call's held actions that were not approvals."""
+
+    #: By position: the text the agent gets in the action's place.
+    texts: dict[int, str] = field(default_factory=dict)
+    #: By position: the approval, when a person denied it (not a timeout or shutdown).
+    by_person: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -110,11 +122,16 @@ class Gate:
         """Whether any of these actions is held for an answer."""
         return any(t.client and t.name not in self.rules.except_tools for t in tools)
 
-    async def answer(self, call: Recorded, tools: list[RequestedTool]) -> dict[int, str]:
+    def goes_on(self, tools: list[RequestedTool], denials: Denials) -> bool:
+        """Whether to ask the model to go on: a person denied every action the
+        call asked for, and the run was not stopped."""
+        return bool(tools) and self.stopped is None and len(denials.by_person) == len(tools)
+
+    async def answer(self, call: Recorded, tools: list[RequestedTool]) -> Denials:
         """Answer each held action of *call*, signing each answer. Returns the
-        denied ones, by position, with the text the agent gets instead."""
+        ones not approved."""
         pending: dict[str, tuple[int, RequestedTool, float]] = {}
-        denied: dict[int, str] = {}
+        denied = Denials()
         try:
             for i, tool in enumerate(tools):
                 if not tool.client or tool.name in self.rules.except_tools:
@@ -167,7 +184,7 @@ class Gate:
 
     def _settle(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
-        remember: Any, denied: dict[int, str],
+        remember: Any, denied: Denials,
     ) -> None:
         guide = None if allow else self.rules.guide(tool.name)
         digest = self.edge.approve(call, index, allow=allow, approver=by,
@@ -176,7 +193,9 @@ class Gate:
         if allow:
             self._granted(call, index, digest)
         if not allow:
-            denied[index] = _denial(tool.name, by, self.rules.timeout_seconds, guide)
+            denied.texts[index] = _denial(tool.name, by, self.rules.timeout_seconds, guide)
+            if by == PERSON:
+                denied.by_person[index] = digest
         with self._lock:
             if allow:
                 if remember == "action":

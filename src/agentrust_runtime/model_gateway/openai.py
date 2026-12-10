@@ -111,7 +111,54 @@ class ChatCompletionsAdapter:
                 if ("tool_calls" not in message and "function_call" not in message
                         and choice.get("finish_reason") in ("tool_calls", "function_call")):
                     choice["finish_reason"] = "stop"
-        return json.dumps(completion, ensure_ascii=False).encode("utf-8", "surrogatepass")
+        return _dumps(completion)
+
+    def continuation(
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+    ) -> bytes | None:
+        """Only for one reply (no ``n`` above 1) whose actions are tool_calls."""
+        params = _object(request)
+        message = _only_message(reply)
+        if (params is None or not isinstance(params.get("messages"), list) or message is None
+                or params.get("n", 1) != 1 or "function_call" in message):
+            return None
+        calls = _list(message.get("tool_calls"))
+        results = []
+        for position, call in enumerate(calls):
+            function = call.get("function") if isinstance(call, dict) else None
+            if (not isinstance(function, dict) or _str(function.get("name")) is None
+                    or _str(call.get("id")) is None or position not in denied):
+                return None
+            results.append({"role": "tool", "tool_call_id": call["id"],
+                            "content": denied[position]})
+        if not results:
+            return None
+        assistant = {"role": "assistant", "content": message.get("content"), "tool_calls": calls}
+        params["messages"] = [*params["messages"], assistant, *results]
+        params.pop("stream", None)
+        params.pop("stream_options", None)
+        return _dumps(params)
+
+    def merged(self, first: bytes, later: list[bytes]) -> bytes:
+        completion = _object(first)
+        message = _only_message(completion) if completion is not None else None
+        replies = [_object(body) for body in later]
+        messages = [_only_message(r) if r is not None else None for r in replies]
+        if completion is None or message is None or not later or None in messages:
+            return first
+        texts = [message.get("content"), *(m.get("content") for m in messages if m)]
+        message["content"] = "\n\n".join(x for x in texts if isinstance(x, str) and x) or None
+        last, last_message = replies[-1], messages[-1]
+        if last is None or last_message is None:
+            return first
+        if last_message.get("tool_calls"):
+            message["tool_calls"] = last_message["tool_calls"]
+        else:
+            message.pop("tool_calls", None)
+        completion["choices"][0]["finish_reason"] = last["choices"][0].get("finish_reason")
+        if "usage" in last:
+            completion["usage"] = last["usage"]
+        return _dumps(completion)
 
     def provider_tools(self, body: bytes) -> list[str]:
         request = _object(body) or {}
@@ -128,6 +175,11 @@ class _ChatStream:
         self._seen = Observation()
         # (choice index, tool call index) -> [name, argument pieces]
         self._calls: dict[tuple[Any, Any], list[Any]] = {}
+        # For message(): each call's id, the text, the choices seen, a usage chunk.
+        self._ids: dict[tuple[Any, Any], str] = {}
+        self._text: dict[Any, list[str]] = {}  # choice index -> its text pieces
+        self._choices: set[Any] = set()
+        self.usage_chunk = False
 
     def event(self, name: str | None, data: bytes) -> Action:
         if data.strip() == b"[DONE]":
@@ -139,16 +191,23 @@ class _ChatStream:
             self._seen.error = True
         self._seen.model = _str(chunk.get("model")) or self._seen.model
         _usage(self._seen, chunk.get("usage"))
+        if chunk.get("usage") is not None and not _list(chunk.get("choices")):
+            self.usage_chunk = True
         asks = False
         for choice in _list(chunk.get("choices")):
             delta = choice.get("delta") if isinstance(choice, dict) else None
             if not isinstance(delta, dict):
                 continue
+            self._choices.add(choice.get("index", 0))
+            if isinstance(delta.get("content"), str):
+                self._text.setdefault(choice.get("index", 0), []).append(delta["content"])
             for call in _list(delta.get("tool_calls")):
                 if not isinstance(call, dict):
                     continue
                 asks = True
                 key = (choice.get("index", 0), call.get("index", 0))
+                if _str(call.get("id")):
+                    self._ids[key] = call["id"]
                 entry = self._calls.setdefault(key, ["", []])
                 function = call.get("function")
                 if isinstance(function, dict):
@@ -174,6 +233,70 @@ class _ChatStream:
         ]
         return self._seen
 
+    def message(self) -> dict[str, Any] | None:
+        if len(self._choices) > 1 or any(key[1] == "function_call" for key in self._calls):
+            return None
+        calls = [{"id": self._ids.get(key), "type": "function",
+                  "function": {"name": name, "arguments": "".join(pieces)}}
+                 for key, (name, pieces) in sorted(self._calls.items(), key=lambda kv: kv[0][1])]
+        text = "".join(self._text.get(0, [])) or None
+        message: dict[str, Any] = {"role": "assistant", "content": text}
+        if calls:
+            message["tool_calls"] = calls
+        return {"object": "chat.completion",
+                "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}]}
+
+    def continued(self, held: list[bytes], later: list[bytes]) -> list[bytes]:
+        replies = [_object(body) for body in later]
+        messages = [_only_message(r) if r is not None else None for r in replies]
+        last = replies[-1] if replies else None
+        if not later or None in messages or last is None:
+            return held
+        template: dict[str, Any] = {}
+        out: list[bytes] = []
+        for raw in held:
+            data = event_fields(raw)[1]
+            if data.strip() == b"[DONE]":
+                continue
+            chunk = _object(data)
+            if chunk is None:
+                out.append(raw)
+                continue
+            template = template or {k: chunk[k] for k in ("id", "created", "model") if k in chunk}
+            choices = _list(chunk.get("choices"))
+            if not choices:
+                continue  # the first reply's usage; the last reply's ends the stream
+            if any(isinstance(c, dict) and c.get("finish_reason") for c in choices):
+                for c in choices:
+                    if isinstance(c, dict):
+                        c["finish_reason"] = None
+                out.append(_data_event(chunk))
+            else:
+                out.append(raw)
+        for m in messages:
+            # After the first reply's text (its denials, at least), as merged() joins them.
+            if m is not None and isinstance(m.get("content"), str) and m["content"]:
+                out.append(_chunk(template, 0, ["\n\n" + m["content"]]))
+        last_message = messages[-1]
+        calls = _list(last_message.get("tool_calls")) if last_message else []
+        if calls:
+            out.append(_data_event({**template, "object": "chat.completion.chunk", "choices": [
+                {"index": 0, "delta": {"tool_calls": [{"index": i, **call}
+                                                      for i, call in enumerate(calls)]},
+                 "finish_reason": None}]}))
+        finish = _list(last.get("choices"))[0].get("finish_reason")
+        out.append(_data_event({**template, "object": "chat.completion.chunk",
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}))
+        if self.usage_chunk and "usage" in last:
+            out.append(_data_event({**template, "object": "chat.completion.chunk",
+                                    "choices": [], "usage": last["usage"]}))
+        out.append(b"data: [DONE]\n\n")
+        return out
+
+    def _after(self, choice: Any) -> bool:
+        """Whether the choice has text already."""
+        return bool("".join(self._text.get(choice, [])))
+
     def rewrite(self, held: list[bytes], denied: Mapping[int, str]) -> list[bytes]:
         """Each denied call's pieces leave the chunks, the calls left keep
         contiguous indexes, and one chunk per choice carries the denied calls'
@@ -196,7 +319,7 @@ class _ChatStream:
             chunk = _object(data)
             if chunk is None:
                 if data.strip() == b"[DONE]":
-                    out.extend(_chunk(template, c, t) for c, t in texts.items())
+                    out.extend(_chunk(template, c, t, self._after(c)) for c, t in texts.items())
                     texts = {}
                 out.append(raw)
                 continue
@@ -230,26 +353,45 @@ class _ChatStream:
                         changed = True
                 if choice.get("finish_reason") in ("tool_calls", "function_call"):
                     if c in texts:
-                        out.append(_chunk(template, c, texts.pop(c)))
+                        out.append(_chunk(template, c, texts.pop(c), self._after(c)))
                     if c not in has_left:
                         choice["finish_reason"] = "stop"
                         changed = True
             if changed:
-                out.append(b"data: " + json.dumps(chunk, ensure_ascii=False).encode(
-                    "utf-8", "surrogatepass") + b"\n\n")
+                out.append(_data_event(chunk))
             else:
                 out.append(raw)
-        out.extend(_chunk(template, c, t) for c, t in texts.items())  # no [DONE] came
+        out.extend(_chunk(template, c, t, self._after(c))  # no [DONE] came
+                   for c, t in texts.items())
         return out
 
 
-def _chunk(template: dict[str, Any], choice: Any, texts: list[str]) -> bytes:
-    """A chunk that hands choice *choice* the text of its denied calls."""
+def _chunk(template: dict[str, Any], choice: Any, texts: list[str], after: bool = False) -> bytes:
+    """A chunk that hands choice *choice* the text of its denied calls; *after*
+    text it already has, separated as _joined separates them."""
+    text = ("\n\n" if after else "") + "\n\n".join(texts)
     body = {**template, "object": "chat.completion.chunk",
-            "choices": [{"index": choice, "delta": {"content": "\n\n".join(texts)},
+            "choices": [{"index": choice, "delta": {"content": text},
                          "finish_reason": None}]}
     return b"data: " + json.dumps(body, ensure_ascii=False).encode(
         "utf-8", "surrogatepass") + b"\n\n"
+
+
+def _only_message(completion: dict[str, Any]) -> dict[str, Any] | None:
+    """The message of a completion with exactly one choice."""
+    choices = _list(completion.get("choices"))
+    if len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    return message if isinstance(message, dict) else None
+
+
+def _data_event(value: dict[str, Any]) -> bytes:
+    return b"data: " + _dumps(value) + b"\n\n"
+
+
+def _dumps(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "surrogatepass")
 
 
 def _joined(existing: Any, texts: list[str]) -> str:

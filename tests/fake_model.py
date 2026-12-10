@@ -4,14 +4,19 @@ It speaks the real wire shapes (the official SDK parses everything it sends), so
 no provider is called. Scripts:
 
     fake-text           one text block
-    fake-tool           text, then a client tool_use streamed in input_json_delta pieces
-    fake-two-tools      text, then two tool_use blocks
+    fake-tool           text, then a client tool_use streamed in input_json_delta pieces;
+                        given tool results, text quoting them
+    fake-two-tools      text, then two tool_use blocks (likewise)
     fake-eager-bad      a tool_use whose streamed input is not valid JSON
     fake-server-tool    a server_tool_use (runs at the provider), then text
     fake-error          a 400 error response
     fake-stream-error   a stream that ends in an error event
     fake-big-int        a tool_use whose input holds an integer beyond 2^53
     fake-odd-tool       a tool_use whose name is not a block identifier
+    fake-insist         text, then the weather tool_use, whatever it is given
+    fake-fails-after    the weather tool_use; given tool results, a 500 error
+    fake-500-message    the weather tool_use; given tool results, status 500 with a body
+                        shaped like a reply (a broken upstream)
     fake-agent          a tool-use loop: asks for the request's weather tool, then,
                         given its tool_result, answers quoting it
     anything else       echoed as the model, with one text block
@@ -52,12 +57,33 @@ def _agent_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "I have no weather tool."}]
 
 
+def _answered(params: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """A reply quoting the tool results the request hands back, if it does."""
+    messages = params.get("messages") or []
+    last = messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+    results = [b for b in last if isinstance(b, dict) and b.get("type") == "tool_result"] if (
+        isinstance(last, list)) else []
+    if not results:
+        return None
+    said = []
+    for result in results:
+        content = result.get("content")
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        said.append(str(content))
+    return [{"type": "text", "text": "Going on without it. " + " | ".join(said)}]
+
+
 def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     if model == "fake-agent":
         return _agent_turn(params or {})
+    if model in ("fake-tool", "fake-two-tools"):
+        answered = _answered(params or {})
+        if answered is not None:
+            return answered
     text = {"type": "text", "text": "Let me look."}
     tool = {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": TOOL_INPUT}
-    if model == "fake-tool":
+    if model in ("fake-tool", "fake-insist", "fake-fails-after", "fake-500-message"):
         return [text, tool]
     if model == "fake-two-tools":
         second = {"type": "tool_use", "id": "toolu_02", "name": "get_time", "input": {"tz": "CET"}}
@@ -141,6 +167,12 @@ async def messages(request: Request) -> Response:
     if model == "fake-error":
         error = {"type": "invalid_request_error", "message": "bad request"}
         return JSONResponse({"type": "error", "error": error}, status_code=400)
+    if model == "fake-500-message" and _answered(params) is not None:
+        reply = _message(model, [{"type": "text", "text": "This is not an answer."}])
+        return JSONResponse(reply, status_code=500)
+    if model == "fake-fails-after" and _answered(params) is not None:
+        error = {"type": "api_error", "message": "overloaded"}
+        return JSONResponse({"type": "error", "error": error}, status_code=500)
     if params.get("stream"):
         delay = float(request.headers.get("x-fake-delay", "0"))
 

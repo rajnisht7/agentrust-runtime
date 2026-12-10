@@ -3,8 +3,10 @@
 Real chunk shapes, so the official OpenAI SDK parses everything it sends.
 
     gpt-text        a text answer
-    gpt-tool        text, then a tool call whose arguments stream in pieces
-    gpt-two-tools   two tool calls in one message
+    gpt-tool        text, then a tool call whose arguments stream in pieces;
+                    given tool answers, text quoting them
+    gpt-two-tools   two tool calls in one message (likewise)
+    gpt-insist      the weather tool call, whatever it is given
     gpt-bad-args    a tool call whose arguments are not valid JSON
     gpt-legacy      the pre-tools function_call form
     gpt-error       a 400 error
@@ -31,7 +33,11 @@ def _calls(model: str, params: dict[str, Any]) -> tuple[str | None, list[dict[st
     """(text, tool calls) the model answers with."""
     weather = {"id": "call_1", "type": "function",
                "function": {"name": "get_weather", "arguments": json.dumps(ARGS)}}
-    if model == "gpt-tool":
+    messages = params.get("messages") or []
+    if model in ("gpt-tool", "gpt-two-tools") and messages and messages[-1].get("role") == "tool":
+        said = [str(m.get("content")) for m in messages if m.get("role") == "tool"]
+        return "Going on without it. " + " | ".join(said[-2:]), []
+    if model in ("gpt-tool", "gpt-insist"):
         return "Let me look.", [weather]
     if model == "gpt-two-tools":
         second = {"id": "call_2", "type": "function",

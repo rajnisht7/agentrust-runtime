@@ -154,7 +154,7 @@ def test_a_denied_action_shows_what_the_agent_got_instead(page, setup):
         sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
                                                                              timeout=15000)
         page.get_by_test_id("details").click()
-        denied = page.get_by_test_id("steps").locator("li", has_text="denied")
+        denied = page.get_by_test_id("steps").locator("li", has_text="denied: weather_get")
         sync_api.expect(denied).to_have_count(1, timeout=10000)
         denied.click()
         block = page.get_by_role("region", name="Block")

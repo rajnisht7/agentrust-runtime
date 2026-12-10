@@ -25,7 +25,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any, Generic, TypeVar
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 
@@ -36,13 +38,16 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
-from agentrust_runtime.model_gateway.approvals import Gate
+from agentrust_runtime.model_gateway.approvals import Denials, Gate
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
 from agentrust_runtime.model_gateway.observe import event_fields as _fields
 from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
+#: The gateway's own call upstream: a request body to (status, response body).
+Send = Callable[[bytes], Awaitable[tuple[int, bytes]]]
 
 #: The wire formats recorded, each with the path its calls are POSTed to (after
 #: the provider prefix and the SDK's base path).
@@ -156,9 +161,14 @@ def create_app(
                               "could approve it", retry=False)
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
-        outgoing = client.build_request(
-            request.method, url, headers=_keep(request.headers, _DROP_REQUEST), content=body
-        )
+        forwarded = _keep(request.headers, _DROP_REQUEST)
+        outgoing = client.build_request(request.method, url, headers=forwarded, content=body)
+
+        async def send(following: bytes) -> tuple[int, bytes]:
+            """The gateway's own call to the same upstream, as the agent's was sent."""
+            answer = await client.post(url, headers=forwarded, content=following)
+            return answer.status_code, answer.content
+
         try:
             upstream_response = await client.send(outgoing, stream=True)
         except httpx.HTTPError as exc:
@@ -172,7 +182,7 @@ def create_app(
             )
         if upstream_response.headers.get("content-type", "").startswith("text/event-stream"):
             return StreamingResponse(
-                _stream(edge, adapter, body, upstream_response, started, gate),
+                _stream(edge, adapter, body, upstream_response, started, gate, send),
                 status_code=status,
                 headers=headers,
             )
@@ -195,26 +205,23 @@ def create_app(
         if gate is None or not gate.needs(seen.tools):
             return Response(data, status_code=status, headers=headers)
         return StreamingResponse(
-            _answered(gate, adapter, recorded, seen.tools, data), status_code=status,
-            headers=headers)
+            _answered(gate, adapter, edge, send, body, recorded, seen.tools, data),
+            status_code=status, headers=headers)
 
     methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
     return Starlette(routes=[Route("/{path:path}", proxy, methods=methods)], lifespan=lifespan)
 
 
-async def _waiting(
-    gate: Gate, recorded: Recorded, tools: list[RequestedTool], keepalive: bytes
-) -> AsyncIterator[bytes | dict[int, str]]:
-    """Answer the held actions, sending *keepalive* while a person decides; the
-    last item is the denied actions."""
-    task = asyncio.ensure_future(gate.answer(recorded, tools))
+async def _keeping(work: Awaitable[T], keepalive: bytes) -> AsyncIterator[bytes | Done[T]]:
+    """Run *work*, yielding *keepalive* while it lasts; the last item is its result."""
+    task = asyncio.ensure_future(work)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=KEEPALIVE_SECONDS)
             if done:
                 break
             yield keepalive
-        yield task.result()
+        yield Done(task.result())
     finally:
         if not task.done():
             task.cancel()
@@ -222,16 +229,90 @@ async def _waiting(
                 await task
 
 
+@dataclass(frozen=True)
+class Done(Generic[T]):
+    value: T
+
+
+async def _go_on(
+    gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
+    reply: dict[str, Any], recorded: Recorded, denials: Denials, keepalive: bytes,
+) -> AsyncIterator[bytes | Done[list[bytes]]]:
+    """After a person denied every action of *reply* (the response to *request*,
+    recorded as *recorded*), ask the model to go on: the same request, then the
+    reply and a tool result for each action saying it was not approved. The
+    agent gets what the model answers. Its actions are held in turn, and while a
+    person keeps denying all of them, the model is asked again. Yields
+    *keepalive* meanwhile; the last item is the replies after *reply*, each with
+    its own denials in place, or none when the model could not be asked."""
+    later: list[bytes] = []
+    while True:
+        following = adapter.continuation(request, reply, denials.texts)
+        if following is None:
+            break
+        started = time.monotonic()
+        try:
+            async for item in _keeping(send(following), keepalive):
+                if isinstance(item, Done):
+                    status, data = item.value
+                else:
+                    yield item
+        except httpx.HTTPError as exc:
+            logger.warning("model gateway: could not ask the model to go on: %s", exc)
+            break
+        seen = adapter.response(data)
+        seen.status, seen.error = status, status >= 400 or seen.error
+        seen.model = seen.model or adapter.request_model(following)
+        seen.returned = adapter.request_returned(following)
+        try:
+            again = await asyncio.to_thread(
+                edge.record, following, data, seen, _since(started), continues=recorded.digest,
+                denials=tuple(denials.by_person[i] for i in sorted(denials.by_person)))
+        except Exception:
+            logger.exception("model gateway: %s", _UNRECORDED)
+            break
+        if seen.error:
+            break  # the agent gets the denial, and its turn ends
+        answered = Denials()
+        if gate.needs(seen.tools):
+            async for waited in _keeping(gate.answer(again, seen.tools), keepalive):
+                if isinstance(waited, Done):
+                    answered = waited.value
+                else:
+                    yield waited
+        later.append(adapter.rewrite(data, answered.texts) if answered.texts else data)
+        if not gate.goes_on(seen.tools, answered):
+            break
+        parsed = _json_object(data)
+        if parsed is None:
+            break
+        request, reply, recorded, denials = following, parsed, again, answered
+    yield Done(later)
+
+
 async def _answered(
-    gate: Gate, adapter: Adapter, recorded: Recorded, tools: list[RequestedTool],
-    data: bytes,
+    gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
+    recorded: Recorded, tools: list[RequestedTool], data: bytes,
 ) -> AsyncIterator[bytes]:
     """A buffered response whose actions wait for a person."""
-    async for item in _waiting(gate, recorded, tools, b" "):
-        if isinstance(item, dict):
-            yield adapter.rewrite(data, item) if item else data
+    denials = Denials()
+    async for item in _keeping(gate.answer(recorded, tools), b" "):
+        if isinstance(item, Done):
+            denials = item.value
         else:
             yield item
+    first = adapter.rewrite(data, denials.texts) if denials.texts else data
+    reply = _json_object(data) if gate.goes_on(tools, denials) else None
+    if reply is not None:
+        async for went in _go_on(gate, adapter, edge, send, request, reply, recorded, denials,
+                                 b" "):
+            if isinstance(went, Done):
+                if went.value:
+                    yield adapter.merged(first, went.value)
+                    return
+            else:
+                yield went
+    yield first
 
 
 async def _relay(response: httpx.Response) -> AsyncIterator[bytes]:
@@ -249,7 +330,7 @@ def _since(started: float) -> int:
 
 async def _stream(
     edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float,
-    gate: Gate | None = None,
+    gate: Gate | None = None, send: Send | None = None,
 ) -> AsyncIterator[bytes]:
     """Pass a stream on event by event, holding back what the adapter says to,
     and release it only once the call is recorded."""
@@ -295,12 +376,25 @@ async def _stream(
             yield _error_event(_UNRECORDED)
             return
         if gate is not None and gate.needs(seen.tools):
-            async for item in _waiting(gate, recorded, seen.tools, b": waiting for approval\n\n"):
-                if isinstance(item, dict):
-                    if item:
-                        held = observer.rewrite(held, item)
+            keepalive = b": waiting for approval\n\n"
+            denials = Denials()
+            async for item in _keeping(gate.answer(recorded, seen.tools), keepalive):
+                if isinstance(item, Done):
+                    denials = item.value
                 else:
                     yield item
+            if denials.texts:
+                first = observer.rewrite(held, denials.texts)
+                held = first
+                reply = observer.message() if gate.goes_on(seen.tools, denials) else None
+                if reply is not None and send is not None:
+                    async for went in _go_on(gate, adapter, edge, send, request, reply,
+                                             recorded, denials, keepalive):
+                        if isinstance(went, Done):
+                            if went.value:
+                                held = observer.continued(first, went.value)
+                        else:
+                            yield went
         for raw in held:
             yield raw
     finally:
@@ -311,6 +405,14 @@ async def _stream(
             except Exception:
                 logger.exception("model gateway: %s", _UNRECORDED)
         await response.aclose()
+
+
+def _json_object(data: bytes) -> dict[str, Any] | None:
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _split(buffer: bytes) -> tuple[list[bytes], bytes]:

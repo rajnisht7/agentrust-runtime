@@ -20,7 +20,7 @@ from agentrust_trace.edge import Committer
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway import app as gateway_app
 from agentrust_runtime.model_gateway.app import create_app
-from agentrust_runtime.model_gateway.approvals import Gate, Guidance, Rules
+from agentrust_runtime.model_gateway.approvals import Denials, Gate, Guidance, Rules
 from agentrust_runtime.model_gateway.observe import Observation, RequestedTool
 from tests import fake_model, fake_openai
 from tests.conftest import Run, serve
@@ -147,28 +147,51 @@ def test_the_sdk_gets_the_approved_tool_use(gated):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_denied_action_becomes_its_guidance_and_the_turn_ends(gated, stream):
+def test_a_denied_action_is_handed_back_and_the_model_goes_on(gated, stream):
     url, run, _, path = gated(guidance={"get_weather": GUIDE})
     answering(path, (False, None))
     client = _sdk(url)
     params = {"model": "fake-tool", "max_tokens": 64,
               "messages": [{"role": "user", "content": "hi"}]}
+    before = len(fake_model.RECEIVED)
     if stream:
         with client.messages.stream(**params) as s:
             message = s.get_final_message()
     else:
         message = client.messages.create(**params)
-    assert [b.type for b in message.content] == ["text", "text"]
-    assert message.content[1].text == (
-        "Not approved: get_weather (the person approving this run's actions denied it). "
-        "Use get_forecast instead.")
+    denial = ("Not approved: get_weather (the person approving this run's actions denied it). "
+              "Use get_forecast instead.")
+    # The agent gets one reply: the model's text, the denial in the action's
+    # place, and what the model said once told (in the same turn).
+    assert [b.type for b in message.content] == ["text", "text", "text"]
+    assert [b.text for b in message.content] == [
+        "Let me look.", denial, "Going on without it. " + denial]
     assert message.stop_reason == "end_turn"
-    [call] = run.calls()
+    first, after = run.calls()
     [approval] = _approvals(run)
     assert approval["body"]["decision"] == "rejected"
     assert approval["body"]["guidance"] == GUIDE.commitment
     # The record keeps what the model sent: the action it asked for.
-    assert call["body"]["requested_tools"][0]["tool"] == "get_weather"
+    assert first["body"]["requested_tools"][0]["tool"] == "get_weather"
+    # The gateway's own call: the agent's request, the reply, the denial as a
+    # tool error; not streamed, with the agent's credentials.
+    [(_, headers, _), (_, again, going_on)] = fake_model.RECEIVED[before:]
+    asked = json.loads(going_on)
+    assert "stream" not in asked
+    assert asked["messages"][:-2] == params["messages"]
+    assert asked["messages"][-2] == {"role": "assistant", "content": [
+        {"type": "text", "text": "Let me look."},
+        {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": TOOL_INPUT}]}
+    assert asked["messages"][-1] == {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_01", "content": denial, "is_error": True}]}
+    auth = ("authorization", "x-api-key", "anthropic-version")
+    assert {k: headers[k] for k in auth if k in headers}  # the agent sent some
+    assert {k: again.get(k) for k in auth} == {k: headers.get(k) for k in auth}
+    # Signed as the gateway's: it continues the call, after the person's denial.
+    assert after["body"]["continues"] == block_digest(first)
+    assert after["parents"] == [block_digest(approval)]
+    assert after["body"]["request"] == Committer(run.commitment_key).bytes(going_on)
+    assert "requested_tools" not in after["body"]
     assert run.verify()["classification"] == "verified"
     assert _granted(path) == []  # nothing for cMCP to let run
 
@@ -191,6 +214,7 @@ def test_one_of_two_actions_denied(gated, stream):
     assert message.stop_reason == "tool_use"  # one action is still the agent's to run
     decisions = sorted((a["body"]["index"], a["body"]["decision"]) for a in _approvals(run))
     assert decisions == [(0, "approved"), (1, "rejected")]
+    [_] = run.calls()  # the agent still has an action to run: no need to go on
 
 
 def test_no_answer_in_time_is_a_denial_with_the_default_guidance(gated):
@@ -199,6 +223,8 @@ def test_no_answer_in_time_is_a_denial_with_the_default_guidance(gated):
                                         messages=[{"role": "user", "content": "hi"}])
     assert message.content[-1].text == (
         "Not approved: get_weather (no one answered within 1 seconds). Ask the user what to do.")
+    assert message.stop_reason == "end_turn"
+    [_] = run.calls()  # no one denied it: the model is not asked to go on
     [approval] = _approvals(run)
     assert (approval["body"]["approver"], approval["body"]["guidance"]) == (
         "timeout", ANY_GUIDE.commitment)
@@ -293,7 +319,7 @@ def _anthropic_timeout(url: str, timeout: float) -> httpx.Response:
 
 def _gate_answers(tmp_path: pathlib.Path, tools: list[RequestedTool],
                   *answers: tuple[bool, str | None], gate: Gate | None = None,
-                  run: Run | None = None) -> tuple[Run, Gate, dict[int, str]]:
+                  run: Run | None = None) -> tuple[Run, Gate, Denials]:
     """Sign a model call asking for *tools* and let the gate answer it, the
     person answering as given."""
     import asyncio
@@ -316,7 +342,7 @@ def test_only_the_actions_the_client_runs_are_asked(tmp_path):
     assert (ask["tool"], ask["index"]) == ("get_weather", 1)
     assert [(a["body"]["index"], a["body"]["tool"]) for a in _approvals(run)] == [
         (1, "get_weather")]
-    assert denied == {}
+    assert denied == Denials()
 
 
 def test_remembering_an_action_does_not_allow_the_tool_with_other_input(tmp_path):
@@ -324,8 +350,10 @@ def test_remembering_an_action_does_not_allow_the_tool_with_other_input(tmp_path
                                  (True, "action"))
     other = [RequestedTool("get_weather", {"city": "Rome", "days": 1})]
     _, _, denied = _gate_answers(tmp_path, other, (False, None), gate=gate, run=run)
-    assert [a["body"]["approver"] for a in _approvals(run)] == ["local-user", "local-user"]
-    assert list(denied) == [0]
+    approvals = _approvals(run)
+    assert [a["body"]["approver"] for a in approvals] == ["local-user", "local-user"]
+    assert list(denied.texts) == [0]
+    assert denied.by_person == {0: block_digest(approvals[1])}
 
 
 def test_remembering_a_tool_allows_it_with_any_input(tmp_path):
@@ -334,7 +362,7 @@ def test_remembering_a_tool_allows_it_with_any_input(tmp_path):
     other = [RequestedTool("get_weather", {"city": "Rome", "days": 1})]
     _, _, denied = _gate_answers(tmp_path, other, gate=gate, run=run)
     assert [a["body"]["approver"] for a in _approvals(run)] == ["local-user", "remembered"]
-    assert denied == {}
+    assert denied == Denials()
 
 
 def test_a_denied_streamed_action_leaves_no_trace_of_its_input(gated):
@@ -452,18 +480,31 @@ def test_chat_completions_approve_one_deny_the_other(gated, stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_chat_completions_all_denied_finishes_with_stop(gated, stream):
+def test_chat_completions_all_denied_goes_on(gated, stream):
     url, run, _, path = gated()
     answering(path, (False, None), (False, None))
     client = _openai(url)
     params = {"model": "gpt-two-tools", "messages": [{"role": "user", "content": "hi"}]}
+    before = len(fake_openai.RECEIVED)
     if stream:
         with client.chat.completions.stream(**params) as s:
             choice = s.get_final_completion().choices[0]
     else:
         choice = client.chat.completions.create(**params).choices[0]
     assert choice.finish_reason == "stop" and not choice.message.tool_calls
-    assert choice.message.content.count("Not approved:") == 2
+    weather = "Not approved: get_weather (the person approving this run's actions denied it)."
+    time_ = "Not approved: get_time (the person approving this run's actions denied it)."
+    assert choice.message.content == (
+        f"{weather}\n\n{time_}\n\nGoing on without it. {weather} | {time_}")
+    first, after = run.calls()
+    assert after["body"]["continues"] == block_digest(first)
+    assert sorted(after["parents"]) == sorted(block_digest(a) for a in _approvals(run))
+    asked = json.loads(fake_openai.RECEIVED[before + 1][2])
+    assert "stream" not in asked and "stream_options" not in asked
+    assert [m["role"] for m in asked["messages"][-3:]] == ["assistant", "tool", "tool"]
+    assert [m["tool_call_id"] for m in asked["messages"][-2:]] == ["call_1", "call_2"]
+    assert asked["messages"][-1]["content"] == time_
+    assert run.verify()["classification"] == "verified"
 
 
 def test_the_second_of_two_streamed_calls_keeps_a_contiguous_index(gated):
@@ -531,7 +572,250 @@ def test_the_record_commits_to_what_the_model_sent_not_what_the_agent_got(gated,
     url, run, _, path = gated()
     answering(path, (False, None))
     response = _anthropic(url, "fake-tool")
-    [call] = run.calls()
+    call = run.calls()[0]
     committer = Committer(run.commitment_key)
     assert call["body"]["response"] == committer.bytes(_direct(upstream, "fake-tool"))
     assert call["body"]["response"] != committer.bytes(response.content)
+
+
+# ── Going on after a denial ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_model_goes_on_until_an_action_is_approved(gated, stream):
+    """Denied twice, the model is asked twice to go on; the third ask is approved
+    and the agent gets it, after both denials."""
+    url, run, _, path = gated()
+    answering(path, (False, None), (False, None), (True, None))
+    client = _sdk(url)
+    params = {"model": "fake-insist", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    if stream:
+        with client.messages.stream(**params) as s:
+            message = s.get_final_message()
+    else:
+        message = client.messages.create(**params)
+    assert [b.type for b in message.content] == [
+        "text", "text", "text", "text", "text", "tool_use"]
+    assert [b.text for b in message.content if b.type == "text"].count(
+        "Not approved: get_weather (the person approving this run's actions denied it).") == 2
+    assert message.content[-1].input == TOOL_INPUT
+    assert message.stop_reason == "tool_use"
+    calls = run.calls()
+    approvals = _approvals(run)
+    assert [a["body"]["decision"] for a in approvals] == ["rejected", "rejected", "approved"]
+    assert [c["body"].get("continues") for c in calls] == [
+        None, block_digest(calls[0]), block_digest(calls[1])]
+    assert [c["parents"] for c in calls[1:]] == [
+        [block_digest(approvals[0])], [block_digest(approvals[1])]]
+    assert _granted(path)[0]["granted"] == block_digest(approvals[2])
+    assert run.verify()["classification"] == "verified"
+
+
+def test_a_timeout_after_going_on_ends_the_turn(gated):
+    url, run, _, path = gated(timeout_seconds=2)
+    answering(path, (False, None))  # the second ask goes unanswered
+    message = _sdk(url).messages.create(model="fake-insist", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.stop_reason == "end_turn"
+    assert message.content[-1].text.startswith("Not approved: get_weather (no one answered")
+    assert len(run.calls()) == 2
+    assert [a["body"]["approver"] for a in _approvals(run)] == ["local-user", "timeout"]
+
+
+def test_the_deny_limit_stops_going_on(gated):
+    url, run, _, path = gated(deny_limit=1)
+    answering(path, (False, None))
+    message = _sdk(url).messages.create(model="fake-tool", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.stop_reason == "end_turn"
+    [_] = run.calls()  # the run is stopping: the model is not asked again
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_failed_call_to_go_on_is_recorded_and_the_agent_gets_the_denial(gated, stream):
+    url, run, _, path = gated()
+    answering(path, (False, None))
+    client = _sdk(url)
+    params = {"model": "fake-fails-after", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    if stream:
+        with client.messages.stream(**params) as s:
+            message = s.get_final_message()
+    else:
+        message = client.messages.create(**params)
+    assert [b.type for b in message.content] == ["text", "text"]
+    assert message.content[1].text.startswith("Not approved: get_weather")
+    assert message.stop_reason == "end_turn"
+    first, failed = run.calls()
+    assert failed["body"]["continues"] == block_digest(first)
+    assert (failed["body"]["status"], failed["body"]["error"]) == (500, True)
+    assert run.verify()["classification"] == "verified"
+
+
+# ── Rebuilding and continuing replies ────────────────────────────────────────
+
+
+def _feed(observer: Any, events: list[bytes]) -> None:
+    from agentrust_runtime.model_gateway.observe import event_fields
+
+    for raw in events:
+        observer.event(*event_fields(raw))
+    observer.finish()
+
+
+REPLY = [
+    {"type": "thinking", "thinking": "The user wants weather.", "signature": "c2lnbmF0dXJl"},
+    {"type": "text", "text": "Checking.", "citations": [
+        {"type": "char_location", "cited_text": "x", "document_index": 0,
+         "start_char_index": 0, "end_char_index": 1}]},
+    {"type": "redacted_thinking", "data": "b3BhcXVl"},
+    {"type": "tool_use", "id": "toolu_9", "name": "get_weather", "input": {"city": "Oslo"}},
+]
+
+
+def test_a_streamed_reply_is_rebuilt_and_rebuilt_events_say_the_same():
+    """The events made for a reply, read back as a stream, give the same reply:
+    thinking with its signature (which must go back unchanged), citations,
+    redacted thinking and a tool call."""
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter, _block_events
+
+    adapter = MessagesAdapter()
+    events = [b for i, block in enumerate(REPLY) for b in _block_events(i, block)]
+    observer = adapter.stream()
+    _feed(observer, events)
+    assert observer.message() == {"content": REPLY}
+
+
+def test_continuation_sends_the_reply_back_unchanged():
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
+
+    request = json.dumps({"model": "m", "stream": True, "max_tokens": 9, "thinking": {
+        "type": "enabled", "budget_tokens": 1024}, "messages": [{"role": "user", "content": "hi"}]})
+    following = json.loads(MessagesAdapter().continuation(
+        request.encode(), {"content": REPLY}, {0: "Not approved."}) or b"null")
+    assert following["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert "stream" not in following
+    assert following["messages"][-2] == {"role": "assistant", "content": REPLY}
+    assert following["messages"][-1]["content"] == [
+        {"type": "tool_result", "tool_use_id": "toolu_9", "content": "Not approved.",
+         "is_error": True}]
+
+
+@pytest.mark.parametrize("reply", [
+    {"content": [{"type": "tool_use", "name": "get_weather", "input": {}}]},  # no id
+    {"content": [{"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}}]},
+    {"content": [{"type": "text", "text": "no action"}]},
+    {"content": "not a list"},
+])
+def test_no_continuation_without_a_tool_use_to_answer(reply):
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
+
+    request = b'{"model": "m", "messages": [{"role": "user", "content": "hi"}]}'
+    assert MessagesAdapter().continuation(request, reply, {0: "Not approved."}) is None
+
+
+def test_a_streamed_input_that_is_not_json_cannot_be_sent_back():
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
+
+    observer = MessagesAdapter().stream()
+    _feed(observer, fake_model.stream_events("fake-eager-bad"))
+    assert observer.message() is None
+
+
+@pytest.mark.parametrize("change", ["n", "legacy", "no-id"])
+def test_chat_completions_continues_only_one_reply_of_tool_calls(change):
+    from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
+
+    params: dict[str, Any] = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    call = {"id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": "{}"}}
+    message: dict[str, Any] = {"role": "assistant", "content": None, "tool_calls": [call]}
+    if change == "n":
+        params["n"] = 2
+    elif change == "legacy":
+        message = {"role": "assistant", "content": None,
+                   "function_call": {"name": "get_weather", "arguments": "{}"}}
+    else:
+        message["tool_calls"] = [{**call, "id": None}]
+    reply = {"object": "chat.completion", "choices": [{"index": 0, "message": message}]}
+    adapter = ChatCompletionsAdapter()
+    assert adapter.continuation(json.dumps(params).encode(), reply, {0: "No."}) is None
+
+
+def test_a_streamed_chat_completion_that_goes_on_ends_with_the_last_usage(gated):
+    url, run, _, path = gated()
+    answering(path, (False, None))
+    client = _openai(url)
+    with client.chat.completions.stream(
+            model="gpt-tool", messages=[{"role": "user", "content": "hi"}],
+            stream_options={"include_usage": True}) as s:
+        completion = s.get_final_completion()
+    assert completion.usage is not None
+    assert completion.usage.completion_tokens == fake_openai.USAGE["completion_tokens"]
+    # The gateway's own call is not streamed, so it asks for no stream options
+    # (OpenAI refuses them without stream).
+    asked = json.loads(fake_openai.RECEIVED[-1][2])
+    assert "stream" not in asked and "stream_options" not in asked
+    assert completion.choices[0].message.content.endswith(
+        "Going on without it. Not approved: get_weather (the person approving this run's "
+        "actions denied it).")
+    assert len(run.calls()) == 2
+
+
+
+def test_a_continued_stream_is_one_well_formed_message(gated):
+    """Raw events, as a strict client reads them: one message_start, content
+    blocks indexed 0, 1, 2... each started and stopped once, then exactly one
+    message_delta and one message_stop, last."""
+    url, run, _, path = gated()
+    answering(path, (False, None), (True, None))
+    response = _anthropic(url, "fake-insist", stream=True)
+    kinds, indexes = [], []
+    for raw in response.content.split(b"\n\n"):
+        name, data = gateway_app._fields(raw + b"\n\n")
+        if not data:
+            continue  # a keepalive comment
+        event = json.loads(data)
+        kinds.append(event["type"])
+        if event["type"] in ("content_block_start", "content_block_stop"):
+            indexes.append((event["type"], event["index"]))
+    assert kinds.count("message_start") == 1 and kinds[0] == "message_start"
+    assert kinds.count("message_delta") == 1 and kinds.count("message_stop") == 1
+    assert kinds[-2:] == ["message_delta", "message_stop"]
+    starts = [i for k, i in indexes if k == "content_block_start"]
+    stops = [i for k, i in indexes if k == "content_block_stop"]
+    assert starts == stops == list(range(len(starts))) and len(starts) == 4
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_reply_after_going_on_may_ask_again_and_be_approved_chat(gated, stream):
+    url, run, _, path = gated()
+    answering(path, (False, None), (True, None))
+    client = _openai(url)
+    params = {"model": "gpt-insist", "messages": [{"role": "user", "content": "hi"}]}
+    if stream:
+        with client.chat.completions.stream(**params) as s:
+            choice = s.get_final_completion().choices[0]
+    else:
+        choice = client.chat.completions.create(**params).choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert [c.function.name for c in choice.message.tool_calls] == ["get_weather"]
+    # The same text streamed or not: the model's, the denial, the model's again.
+    assert choice.message.content == (
+        "Let me look.\n\nNot approved: get_weather (the person approving this run's actions "
+        "denied it).\n\nLet me look.")
+    assert [a["body"]["decision"] for a in _approvals(run)] == ["rejected", "approved"]
+
+
+def test_a_failed_call_to_go_on_is_never_the_answer(gated):
+    """An upstream that fails with a body shaped like a reply: the agent gets the
+    denial, not that body."""
+    url, run, _, path = gated()
+    answering(path, (False, None))
+    message = _sdk(url).messages.create(model="fake-500-message", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert "This is not an answer." not in [b.text for b in message.content]
+    assert message.content[-1].text.startswith("Not approved: get_weather")
+    _, failed = run.calls()
+    assert (failed["body"]["status"], failed["body"]["error"]) == (500, True)
