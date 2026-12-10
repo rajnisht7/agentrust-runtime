@@ -8,8 +8,8 @@ import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type C
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
-import { answerAsk, checkedGuidance, chooseWay, inputText, secondsLeft, type Ask, type Remember,
-         type Ways } from "./asks";
+import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, secondsLeft, type Ask,
+         type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
@@ -99,8 +99,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       });
     }
   };
-  const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false) =>
-    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore));
+  const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false, handover?: Handover,
+                  keep?: string[]) =>
+    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep));
   const choose = (listed: Ways, path: number | null) => answering(listed.id, chooseWay(run.name, listed.id, path));
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
@@ -411,6 +412,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
           {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
                                       onChoose={(path) => void choose(selectedWays, path)} />
+            : selectedAsk?.handover ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, remember, explore) => void answer(selectedAsk, allow, remember, explore)} />
             : node ? <Detail node={node} context={details ? context : null} />
@@ -1050,18 +1053,92 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
            selected ? "ring-1 ring-inset ring-amber-500" : ""}`}>
       <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
               title="Waiting for your approval: choose to see all of its input">
-        <span className="shrink-0 font-semibold text-amber-800 dark:text-amber-300">Approve?</span>
+        <span className="shrink-0 font-semibold text-amber-800 dark:text-amber-300">{ask.handover ? "Hand off?" : "Approve?"}</span>
+        {ask.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ask-agent"
+                            title={`Asked in the run of ${ask.agent}, which this run handed a task to`}>{ask.agent}</span>}
         <span className="shrink-0 font-semibold">{ask.tool}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-neutral-600 dark:text-neutral-400">{inputText(ask.input)}</span>
       </button>
       <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
+      {ask.handover ? (
+        <>
+          <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
+                  title="Allow the hand-off, handing over all of this run's approvals: the other agent's actions are asked too"
+                  className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Hand over all</button>
+          <button disabled={busy} onClick={() => onSelect(`ask:${ask.id}`)} data-testid="ask-handover-choose"
+                  className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Choose…</button>
+        </>
+      ) : (
       <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
               className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Allow</button>
+      )}
       <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
               className="shrink-0 rounded bg-red-600 px-2 text-white hover:bg-red-700 disabled:opacity-50">Deny</button>
+      {!ask.handover && (
       <button disabled={busy} onClick={() => onAnswer(false, true)} data-testid="ask-explore"
               title="Deny it, and have the model propose other ways for you to choose from"
               className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Explore</button>
+      )}
+    </div>
+  );
+}
+
+/** A hand-off to another agent, held: what of this run's approvals the other
+ * agent's run gets, all ticked to start with. */
+function HandOffDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, handover?: Handover, keep?: string[]) => void;
+}) {
+  const all = ask.handover?.all ?? { timeout_seconds: 0 };
+  const { oversight, authority } = handoverItems(all);
+  const [kept, setKept] = useState<ReadonlySet<string>>(() => new Set([...oversight, ...authority].map(([k]) => k)));
+  const toggle = (key: string) => setKept((k) => {
+    const next = new Set(k);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const box = ([key, words]: [string, string]) => (
+    <label key={key} className="flex items-center gap-2">
+      <input type="checkbox" checked={kept.has(key)} onChange={() => toggle(key)} data-testid={`handover-${key}`} />
+      {words}
+    </label>
+  );
+  const button = "rounded px-2 py-1 text-white disabled:opacity-50";
+  return (
+    <div data-testid="handoff-detail">
+      <h3 className="mb-1 text-sm font-semibold">The model asks to hand a task to another agent</h3>
+      <pre className="mb-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-neutral-100 p-2 font-mono dark:bg-neutral-900">{
+        typeof ask.input === "string" ? ask.input : JSON.stringify(ask.input, null, 2)}</pre>
+      <p className="mb-2 text-neutral-600 dark:text-neutral-400">
+        Choose what of this run's approvals the other agent's run gets. Its actions then wait for you here, as this
+        run's do. Not answered in {left} s, the hand-off is denied.
+      </p>
+      <div className="mb-2 rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="handover-oversight">
+        <div className="font-semibold">What it must still ask you</div>
+        <div className="text-neutral-500">each action, waiting up to {all.timeout_seconds} s for your answer</div>
+        {oversight.map(box)}
+      </div>
+      <div className="mb-3 rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="handover-authority">
+        <div className="font-semibold">What it may do without asking</div>
+        {authority.length ? authority.map(box) : <div className="text-neutral-500">nothing: this run runs every tool by asking</div>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} onClick={() => onAnswer(true, "all")} data-testid="handover-all"
+                className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Hand over all</button>
+        <button disabled={busy} onClick={() => onAnswer(true, "selected", [...kept])} data-testid="handover-selected"
+                className={`${button} bg-indigo-600 hover:bg-indigo-700`}>Hand over the selection</button>
+        <button disabled={busy} onClick={() => onAnswer(true, "none")} data-testid="handover-none"
+                className={`${button} bg-amber-600 hover:bg-amber-700`}>Don't hand over</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="handover-deny"
+                className={`${button} bg-red-600 hover:bg-red-700`}>Deny</button>
+      </div>
+      <p className="mt-2 text-amber-800 dark:text-amber-300" data-testid="handover-warning">
+        Don't hand over: the other agent's run acts without asking you. Its record shows you chose this.
+      </p>
+      <p className="mt-2 text-neutral-500">
+        Your choice is signed into this run's record, and the other run's contract must hold what you handed over:
+        a group check fails if it asks less. Guidance texts stay with this run.
+      </p>
     </div>
   );
 }
@@ -1077,6 +1154,7 @@ function WaysRow({ ways, left, busy, selected, onSelect, onDecline }: {
       <button onClick={() => onSelect(`ways:${ways.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
               title="Other ways the model proposed: choose to read them and pick one">
         <span className="shrink-0 font-semibold text-indigo-800 dark:text-indigo-300">Choose a way:</span>
+        {ways.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ways-agent">{ways.agent}</span>}
         <span className="min-w-0 flex-1 truncate">{ways.paths.map((w) => w.title).join(" · ")}</span>
       </button>
       <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ways-left">{left} s</span>
@@ -1094,7 +1172,8 @@ function WaysDetail({ ways, left, busy, onChoose }: {
 }) {
   return (
     <div data-testid="ways-detail">
-      <h3 className="mb-1 text-sm font-semibold">The model proposes other ways</h3>
+      <h3 className="mb-1 text-sm font-semibold">
+        {ways.agent ? `${ways.agent}'s model proposes other ways` : "The model proposes other ways"}</h3>
       <p className="mb-2 text-neutral-600 dark:text-neutral-400">
         You denied what it asked for. Nothing runs until you choose; the model then goes on with that way, and each
         action it asks for is held for you again. Not chosen in {left} s, the turn ends with the denial.
@@ -1134,7 +1213,8 @@ function AskDetail({ ask, left, busy, onAnswer }: {
   const button = "rounded px-2 py-1 text-white disabled:opacity-50";
   return (
     <div data-testid="ask-detail">
-      <h3 className="mb-1 text-sm font-semibold">The model asks to run {ask.tool}</h3>
+      <h3 className="mb-1 text-sm font-semibold">
+        {ask.agent ? `${ask.agent}'s run asks to run ${ask.tool}` : `The model asks to run ${ask.tool}`}</h3>
       <p className="mb-2 text-neutral-600 dark:text-neutral-400">
         Held until you answer: the agent has not received it. Not answered in {left} s, it is denied.
       </p>

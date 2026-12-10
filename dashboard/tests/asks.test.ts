@@ -153,3 +153,32 @@ group("what waits, in words", () => {
     expect(waitingWords(0, 3)).toBe("3 choices of ways wait for you");
   });
 });
+
+group("handing over approvals", () => {
+  it("lists what may be kept, in two groups, the wait never among them", async () => {
+    const { handoverItems } = await import("../src/asks");
+    const items = handoverItems({ timeout_seconds: 60, deny_limit: 3, explore_all: true,
+                                  aliases: { web: "search" }, except: ["search", "book"] });
+    expect(items.oversight.map(([k]) => k)).toEqual(["deny_limit", "explore_all", "aliases"]);
+    expect(items.authority).toEqual([["except:search", "run search without asking"],
+                                     ["except:book", "run book without asking"]]);
+    expect(handoverItems({ timeout_seconds: 60 })).toEqual({ oversight: [], authority: [] });
+  });
+
+  it("says what a hand-off handed over, in the steps", () => {
+    const block = (kind: string, body: object) =>
+      ({ kind, edge: "x", seq: 0, prev: null, parents: [], t: { observed_at: 0 }, body }) as unknown as Block;
+    expect(describe(block("approval", { approver: "local-user", decision: "approved", tool: "agent_delegate",
+                                        handover: "none" })))
+      .toBe("approved: agent_delegate (person), handing over none of the approvals");
+    expect(describe(block("delegation", { credential: "c", child_run: "sha256:x", handover: "selected" })))
+      .toBe("handed a task to another run, with a selection of the approvals");
+    expect(describe(block("delegation", { credential: "c" }))).toBe("hand-off refused: no run started");
+  });
+
+  it("never calls a run without oversight a loop", async () => {
+    const { GROUP_SIGNAL_WORD } = await import("../src/linked");
+    expect(GROUP_SIGNAL_WORD.oversight_dropped).toContain("handed over none of the approvals");
+    expect(GROUP_SIGNAL_WORD.delegation_loop).toContain("appears twice");
+  });
+});

@@ -144,11 +144,17 @@ export const GROUP_WORD: Record<string, string> = {
   parent_not_delegating: "a run names a parent that recorded no delegation to it",
   child_delegated_twice: "a run is claimed by two delegations",
   child_scope_exceeds: "a delegated run may use more than its parent gave",
+  child_oversight_lower: "a delegated run asks less than the approvals handed to it",
   delegation_result_mismatch: "a recorded result differs from how the delegated run ended",
   run_truncated: "a run has not ended",
   parent_run_absent: "the delegating run is not in this runs directory",
   child_run_absent: "a delegated run is not in this runs directory",
   delegation_unfinished: "a delegation has no recorded result yet",
+};
+
+export const GROUP_SIGNAL_WORD: Record<string, string> = {
+  delegation_loop: "an agent appears twice on one delegation path",
+  oversight_dropped: "a hand-off handed over none of the approvals, as the person chose: that run acts without asking",
 };
 
 export function LinkedRuns({ runs, name, check, titleOf, onOpen }: {
@@ -179,7 +185,8 @@ export function LinkedRuns({ runs, name, check, titleOf, onOpen }: {
       : result.classification === "truncated" ? `group incomplete: ${why}` : `group fails: ${why}`;
     style = result.classification === "verified" ? "text-emerald-700 dark:text-emerald-400"
       : result.classification === "truncated" ? "text-amber-800 dark:text-amber-300" : "text-red-700 dark:text-red-400";
-    if (result.signals.length) verdict += "; an agent appears twice on one delegation path";
+    const noted = [...new Set(result.signals.map((s) => s.signal))].map((s) => GROUP_SIGNAL_WORD[s] ?? s);
+    if (noted.length) verdict += `; ${noted.join("; ")}`;
   }
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800"

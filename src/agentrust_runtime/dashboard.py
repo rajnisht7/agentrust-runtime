@@ -308,7 +308,8 @@ class Runs:
         now = time.time()
         return [{"id": e["ask"], "call": e.get("call"), "index": e.get("index"),
                  "tool": e.get("tool"), "input": e.get("input"),
-                 "seconds_left": max(0, round(float(e["until"]) - now))}
+                 "seconds_left": max(0, round(float(e["until"]) - now)),
+                 **{k: e[k] for k in ("handover", "agent", "child_run") if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 
     def ways(self, name: str) -> list[dict[str, Any]] | None:
@@ -321,7 +322,8 @@ class Runs:
             return []
         now = time.time()
         return [{"id": e["ways"], "call": e.get("call"), "paths": e.get("paths"),
-                 "seconds_left": max(0, round(float(e["until"]) - now))}
+                 "seconds_left": max(0, round(float(e["until"]) - now)),
+                 **{k: e[k] for k in ("agent", "child_run") if k in e}}
                 for e in asks.ways(directory / asks.ASKS, now)]
 
     def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:

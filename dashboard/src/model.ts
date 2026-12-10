@@ -818,7 +818,10 @@ export function describe(block: Block, run?: readonly Block[]): string {
       const what = typeof body.tool === "string" ? body.tool : "an action";
       const said = body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
         : "denied";
-      return `${said}: ${what} (${who})`;
+      const handed = body.handover === "all" ? ", handing over all of the approvals"
+        : body.handover === "selected" ? ", handing over a selection of the approvals"
+        : body.handover === "none" ? ", handing over none of the approvals" : "";
+      return `${said}: ${what} (${who})${handed}`;
     }
     case "alternatives": {
       const n = Array.isArray(body.paths) ? body.paths.length : 0;
@@ -829,8 +832,12 @@ export function describe(block: Block, run?: readonly Block[]): string {
         : "person";
       return body.decision === "chosen" ? `way ${str(body.index)} chosen (${who})` : `no way chosen (${who})`;
     }
-    case "delegation":
-      return body.child_run ? "handed a task to another run" : "hand-off refused: no run started";
+    case "delegation": {
+      const handed = body.handover === "all" ? ", with all of the approvals"
+        : body.handover === "selected" ? ", with a selection of the approvals"
+        : body.handover === "none" ? ", with none of the approvals" : "";
+      return body.child_run ? `handed a task to another run${handed}` : "hand-off refused: no run started";
+    }
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":

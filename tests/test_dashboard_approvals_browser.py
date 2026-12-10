@@ -327,3 +327,104 @@ def test_explore_from_the_graph(page, setup):
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Handing over approvals ───────────────────────────────────────────────────
+
+
+HANDED_ALL = {"timeout_seconds": 60, "deny_limit": 3, "explore_all": True,
+              "aliases": {"web": "search"}, "except": ["search"]}
+
+
+def _waiting(tmp_path: pathlib.Path, *entries: dict[str, Any]) -> tuple[pathlib.Path, pathlib.Path]:
+    """A live run whose answer file holds *entries*: (runs directory, the file)."""
+    from tests.test_dashboard import _live_run
+
+    root = tmp_path / "runs"
+    root.mkdir()
+    path = _live_run(root) / asks.ASKS
+    asks.create(path)
+    for entry in entries:
+        asks.append(path, {"until": time.time() + 300, **entry})
+    return root, path
+
+
+def _last(path: pathlib.Path) -> dict[str, Any]:
+    return asks.read(path)[0][-1]
+
+
+HAND_OFF = {"ask": "h1", "edge": "model-gateway", "call": None, "index": 0,
+            "tool": "mcp__cmcp__agent_delegate", "input": {"agent": "worker", "task": "find trees"},
+            "handover": {"all": HANDED_ALL}}
+
+
+def test_a_hand_off_hands_over_a_selection(page, tmp_path):
+    from tests.test_dashboard import NAME
+
+    root, path = _waiting(tmp_path, HAND_OFF)
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        row = page.get_by_test_id("ask")
+        sync_api.expect(row).to_contain_text("Hand off?", timeout=10000)
+        sync_api.expect(page.get_by_test_id("ask-explore")).to_have_count(0)
+        page.get_by_test_id("ask-handover-choose").click()
+        detail = page.get_by_test_id("handoff-detail")
+        sync_api.expect(detail).to_be_visible()
+        sync_api.expect(detail).to_contain_text("waiting up to 60 s")
+        for item in ("deny_limit", "explore_all", "aliases", "except:search"):
+            sync_api.expect(page.get_by_test_id(f"handover-{item}")).to_be_checked()
+        page.get_by_test_id("handover-explore_all").uncheck()
+        page.get_by_test_id("handover-except:search").uncheck()
+        page.get_by_test_id("handover-selected").click()
+        sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
+    finally:
+        stop()
+    last = _last(path)
+    assert (last["answer"], last["allow"], last["handover"]) == ("h1", True, "selected")
+    assert sorted(last["keep"]) == ["aliases", "deny_limit"]
+    assert page.problems == []
+
+
+@pytest.mark.parametrize("button, handover", [("handover-none", "none"), ("handover-all", "all")])
+def test_a_hand_off_with_all_or_none(page, tmp_path, button, handover):
+    from tests.test_dashboard import NAME
+
+    root, path = _waiting(tmp_path, HAND_OFF)
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        page.get_by_test_id("ask-handover-choose").click()
+        sync_api.expect(page.get_by_test_id("handover-warning")).to_contain_text(
+            "acts without asking you")
+        page.get_by_test_id(button).click()
+        sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
+    finally:
+        stop()
+    assert _last(path) == {"answer": "h1", "allow": True, "handover": handover}
+    assert page.problems == []
+
+
+def test_the_other_agents_questions_are_answered_here(page, tmp_path):
+    from tests.test_dashboard import NAME
+
+    root, path = _waiting(
+        tmp_path,
+        {"ask": "c1-a1", "edge": "ca2a", "agent": "worker", "child_run": "sha256:" + "1" * 64,
+         "call": None, "index": 0, "tool": "Bash", "input": {"command": "ls"}},
+        {"ways": "c1-w1", "edge": "ca2a", "agent": "worker", "child_run": "sha256:" + "1" * 64,
+         "call": None, "paths": [{"title": "Ask the user", "plan": "Ask.", "tools": []}]})
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        sync_api.expect(page.get_by_test_id("ask-agent")).to_have_text("worker", timeout=10000)
+        sync_api.expect(page.get_by_test_id("ways-agent")).to_have_text("worker")
+        page.get_by_test_id("ask").get_by_role("button", name=re.compile("Approve\\?")).click()
+        sync_api.expect(page.get_by_test_id("ask-detail")).to_contain_text(
+            "worker's run asks to run Bash")
+        page.get_by_test_id("detail-allow").click()
+        sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
+    finally:
+        stop()
+    assert _last(path) == {"answer": "c1-a1", "allow": True}
+    assert page.problems == []

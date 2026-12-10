@@ -17,9 +17,24 @@ export interface Ask {
   input: unknown;
   /** As the service counted them when it sent the list. */
   seconds_left: number;
+  /** A hand-off to another agent: what handing over all of the run's approvals gives. */
+  handover?: { all: Handed };
+  /** Asked by another agent's run this run handed a task to (relayed here). */
+  agent?: string;
+  child_run?: string;
+}
+
+/** Approvals a hand-off gives the child run (a task contract's approvals). */
+export interface Handed {
+  timeout_seconds: number;
+  deny_limit?: number;
+  explore_all?: boolean;
+  aliases?: Record<string, string>;
+  except?: string[];
 }
 
 export type Remember = "action" | "tool";
+export type Handover = "all" | "none" | "selected";
 
 /** One way the model proposed, as it wrote it. */
 export interface Way {
@@ -36,13 +51,32 @@ export interface Ways {
   call: string | null;
   paths: Way[];
   seconds_left: number;
+  /** Proposed in another agent's run this run handed a task to (relayed here). */
+  agent?: string;
+  child_run?: string;
 }
 
 /** Answer *id*; with *remember*, allow that action (or tool) again for the rest
- * of the run; with *explore*, deny it and have the model propose other ways. */
+ * of the run; with *explore*, deny it and have the model propose other ways;
+ * allowing a hand-off, *handover* (with *keep*, the items a selection keeps). */
 export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
-                                explore = false): Promise<string | null> {
-  return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}) });
+                                explore = false, handover?: Handover, keep?: string[]): Promise<string | null> {
+  return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}),
+                     ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}) });
+}
+
+/** The items of a hand-off's approvals a person may keep or leave out, in two
+ * groups: what the child must still ask about, and what it may do without
+ * asking. The wait is not an item: keeping any asking keeps it. */
+export function handoverItems(all: Handed): { oversight: [string, string][]; authority: [string, string][] } {
+  const oversight: [string, string][] = [];
+  if (all.deny_limit !== undefined) oversight.push(["deny_limit", `stop the run after ${all.deny_limit} denials`]);
+  if (all.explore_all) oversight.push(["explore_all", "explore every denied action"]);
+  if (all.aliases && Object.keys(all.aliases).length) {
+    oversight.push(["aliases", `tool names: ${Object.entries(all.aliases).map(([k, v]) => `${k} = ${v}`).join(", ")}`]);
+  }
+  const authority = (all.except ?? []).map((tool): [string, string] => [`except:${tool}`, `run ${tool} without asking`]);
+  return { oversight, authority };
 }
 
 /** Choose way *path* of the ways *id*, or none (null). */

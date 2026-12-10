@@ -319,6 +319,19 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       const scope = body.scope as { tools?: unknown[]; models?: unknown[] } | undefined;
       if (scope) signed("scope given", [scope.tools && `tools: ${scope.tools.join(", ") || "none"}`,
                                        scope.models && `models: ${scope.models.join(", ") || "none"}`].filter(Boolean).join("; "));
+      if (typeof body.handover === "string") {
+        signed("handed over", body.handover === "none"
+          ? "none of the approvals: the other run acts without asking (the person's choice)"
+          : `${body.handover === "all" ? "all" : "a selection"} of the approvals`);
+      }
+      const handed = body.approvals as Record<string, unknown> | undefined;
+      if (handed) {
+        signed("it must ask", `each action, waiting up to ${String(handed.timeout_seconds)} s` +
+          (handed.deny_limit !== undefined ? `; stop after ${String(handed.deny_limit)} denials` : "") +
+          (handed.explore_all === true ? "; explore every denial" : ""));
+        const free = Array.isArray(handed.except) ? handed.except : [];
+        signed("it may without asking", free.length ? free.join(", ") : "nothing");
+      }
       const blocks = [...ctx.byDigest.entries()];
       const asked = blocks.find(([, b]) => b.kind === "tool_call" && typeof body.args === "string" && b.body?.args === body.args);
       if (asked) derived("asked for by", `${String(asked[1].body?.tool)} (cmcp #${asked[1].seq}): the same arguments`);
@@ -426,6 +439,14 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         else signed("sent back instead", `guidance the contract commits to (${body.guidance})`);
       }
       if (body.explore === true) signed("then", "the person asked the model for other ways");
+      if (body.remember === "action" || body.remember === "tool") {
+        signed("and", `allowed this ${body.remember} for the rest of the run`);
+      }
+      if (typeof body.handover === "string") {
+        signed("hands over", body.handover === "all" ? "all of the run's approvals to the other agent's run"
+          : body.handover === "selected" ? "a selection of the run's approvals (see the hand-off)"
+          : "none of the run's approvals: the other agent's run acts without asking");
+      }
       break;
     }
     case "alternatives": {
