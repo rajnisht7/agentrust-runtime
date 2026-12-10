@@ -481,3 +481,73 @@ def test_two_agents_answered_in_the_parents_page(page, setup, hosted_worker):
     finally:
         stop()
     assert page.problems == []
+
+
+def _in_view(page: Any, row: Any) -> bool:
+    box = page.get_by_test_id("steps-scroll").bounding_box()
+    mine = row.bounding_box()
+    return bool(box and mine and mine["y"] >= box["y"] and
+                mine["y"] + mine["height"] <= box["y"] + box["height"])
+
+
+def test_the_steps_keep_to_the_latest_and_bring_a_question_into_view(page, setup):
+    """A live run longer than the list: it follows the latest steps; read
+    further up, new steps wait behind a button; the action to approve comes
+    into view whatever the reader was looking at."""
+    tmp, runs = setup["tmp"], setup["tmp"] / "runs"
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template()))
+    plan = [["model", "fake-text"]] * 25 + [["sleep", 4]] + [["model", "fake-text"]] * 10 + [
+        ["sleep", 3], ["loop", "fake-agent"]]
+    process = subprocess.Popen(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--approval-timeout", "120",
+         "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps(plan)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url, stop = serve(create_app(runs, poll=0.1))
+    page.set_viewport_size({"width": 1400, "height": 800})
+    try:
+        deadline = time.monotonic() + 60
+        while not (runs.exists() and any(runs.iterdir())) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        steps = page.get_by_test_id("steps").locator("li")
+        _open_run(page, url, directory.name)
+        tab = page.get_by_role("tab", name=re.compile(r"^Steps \("))
+
+        def count() -> int:
+            found = re.search(r"Steps \((\d+)", tab.inner_text())
+            return int(found.group(1)) if found else 0
+
+        deadline = time.monotonic() + 30
+        while count() < 25 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        time.sleep(1)
+        # Following: the latest step shown is in view.
+        assert _in_view(page, steps.last)
+        # Opened again now, with more steps than fit: it opens at the latest.
+        _open_run(page, url, directory.name)
+        time.sleep(1)
+        assert page.get_by_test_id("steps-scroll").evaluate("el => el.scrollTop") > 0
+        assert _in_view(page, steps.last)
+        # Reading further up: the list stays; new steps wait behind a button.
+        page.get_by_test_id("steps-scroll").evaluate("el => { el.scrollTop = 0; }")
+        latest = page.get_by_test_id("steps-latest")
+        sync_api.expect(latest).to_be_visible(timeout=30000)
+        assert page.get_by_test_id("steps-scroll").evaluate("el => el.scrollTop") < 30
+        # The action to approve comes into view all the same.
+        ask = page.get_by_test_id("ask")
+        sync_api.expect(ask).to_be_visible(timeout=30000)
+        time.sleep(0.5)
+        assert _in_view(page, ask)
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    assert page.problems == []

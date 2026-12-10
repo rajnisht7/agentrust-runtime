@@ -279,6 +279,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // The step list with each held action right after the model call that asked
   // for it: where the action's own block comes once it is approved.
   const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
+  const attention = useMemo(() => rows.filter((r) => !("node" in r)).map(rowKey), [rows]);
   const selectedAsk = selected?.startsWith("ask:") ? asks.find((a) => `ask:${a.id}` === selected) ?? null : null;
   const selectedWays = selected?.startsWith("ways:") ? ways.find((w) => `ways:${w.id}` === selected) ?? null : null;
   // Ways just proposed open for choosing, unless the person is looking at something else.
@@ -377,6 +378,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
               <PoliciesPanel view={policies} verified={analysis} served={served} onSelect={setSelected} />
             ) : tab === "steps" ? (
               <VirtualList testId="steps" items={rows} selected={selected} keyOf={rowKey}
+                follow={Boolean(analysis.open)} attention={attention}
                 render={(r) => "ask" in r ? (
                   <AskRow ask={r.ask} left={left(r.ask)} busy={busy.has(r.ask.id)} selected={selected === rowKey(r)}
                     onSelect={setSelected} onAnswer={(allow, explore) => void answer(r.ask, allow, undefined, explore)} />
@@ -957,16 +959,25 @@ function TabButton({ id, tab, setTab, title, children }: {
 }
 
 /** Renders only the rows in view, so a run of 100,000 blocks scrolls as fast as one of ten. */
-function VirtualList<T>({ items, render, keyOf, selected, testId }: {
+function VirtualList<T>({ items, render, keyOf, selected, testId, follow = false, attention = NO_KEYS }: {
   items: T[];
   render: (item: T) => ReactNode;
   keyOf: (item: T) => string;
   selected: string | null;
   testId: string;
+  /** A live run: open at its latest steps, and keep to them while the reader is there. */
+  follow?: boolean;
+  /** Items that need the reader (actions to answer, ways to choose): each new one is brought into view. */
+  attention?: readonly string[];
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState(0);
   const [height, setHeight] = useState(300);
+  // Whether the reader is at the latest steps (so new ones keep them there).
+  const atEnd = useRef(follow);
+  const [behind, setBehind] = useState(0);
+  const shown = useRef(items.length);
+  const asked = useRef<ReadonlySet<string>>(new Set());
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -974,6 +985,36 @@ function VirtualList<T>({ items, render, keyOf, selected, testId }: {
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+  const toEnd = () => {
+    const el = box.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    atEnd.current = true;
+    setBehind(0);
+  };
+  // A live run opens at its latest steps.
+  useLayoutEffect(() => {
+    if (follow) toEnd();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- on opening only
+  // New steps: keep to the latest when the reader is there; else count them.
+  useLayoutEffect(() => {
+    const added = items.length - shown.current;
+    shown.current = items.length;
+    if (added <= 0 || !follow) return;
+    if (atEnd.current) toEnd();
+    else setBehind((n) => n + added);
+  }, [items.length, follow]);
+  // Something new that needs the reader comes into view, wherever they are.
+  useLayoutEffect(() => {
+    const el = box.current;
+    const fresh = attention.filter((key) => !asked.current.has(key));
+    asked.current = new Set(attention);
+    if (!el || !fresh.length) return;
+    const index = items.findIndex((i) => keyOf(i) === fresh[0]);
+    if (index < 0) return;
+    const y = index * ROW;
+    if (y < el.scrollTop || y + ROW > el.scrollTop + el.clientHeight) el.scrollTop = y - el.clientHeight / 2;
+  }, [attention, items, keyOf]);
   // A block chosen in the graph scrolls into view here.
   useEffect(() => {
     const el = box.current;
@@ -985,18 +1026,32 @@ function VirtualList<T>({ items, render, keyOf, selected, testId }: {
   const first = Math.max(0, Math.floor(top / ROW) - 10);
   const last = Math.min(items.length, Math.ceil((top + height) / ROW) + 10);
   return (
-    <div ref={box} className="h-full overflow-y-auto" onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-      <ol data-testid={testId} className="relative" style={{ height: items.length * ROW }}>
-        {items.slice(first, last).map((item, i) => (
-          <li key={keyOf(item)} className="absolute inset-x-0" style={{ top: (first + i) * ROW, height: ROW }}>
-            {render(item)}
-          </li>
-        ))}
-      </ol>
+    <div className="relative h-full">
+      <div ref={box} className="h-full overflow-y-auto" data-testid={`${testId}-scroll`} onScroll={(e) => {
+        const el = e.currentTarget;
+        setTop(el.scrollTop);
+        atEnd.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 2 * ROW;
+        if (atEnd.current) setBehind(0);
+      }}>
+        <ol data-testid={testId} className="relative" style={{ height: items.length * ROW }}>
+          {items.slice(first, last).map((item, i) => (
+            <li key={keyOf(item)} className="absolute inset-x-0" style={{ top: (first + i) * ROW, height: ROW }}>
+              {render(item)}
+            </li>
+          ))}
+        </ol>
+      </div>
+      {behind > 0 && (
+        <button onClick={toEnd} data-testid={`${testId}-latest`}
+                className="absolute bottom-2 right-4 rounded-full bg-neutral-800 px-3 py-1 text-xs text-white shadow hover:bg-neutral-700 dark:bg-neutral-200 dark:text-neutral-900">
+          {behind} new step{behind === 1 ? "" : "s"} ↓
+        </button>
+      )}
     </div>
   );
 }
 
+const NO_KEYS: readonly string[] = [];
 const NO_ASKS: readonly Ask[] = [];
 const NO_WAYS: readonly Ways[] = [];
 
