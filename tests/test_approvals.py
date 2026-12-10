@@ -100,6 +100,10 @@ def _closed(path: pathlib.Path) -> list[dict[str, Any]]:
     return [e for e in asks.read(path)[0] if "closed" in e]
 
 
+def _granted(path: pathlib.Path) -> list[dict[str, Any]]:
+    return [e for e in asks.read(path)[0] if "granted" in e]
+
+
 # ── Approved ─────────────────────────────────────────────────────────────────
 
 
@@ -123,6 +127,9 @@ def test_an_approved_action_reaches_the_agent_as_the_model_asked(gated, upstream
         "get_weather", TOOL_INPUT, block_digest(call), 0)
     assert _closed(path) == [{"closed": ask["ask"], "allow": True, "by": "local-user",
                               "approval": block_digest(approval)}]
+    # cMCP's grant: the approved action, as the approval names it.
+    assert _granted(path) == [{"granted": block_digest(approval), "tool": "get_weather",
+                               "args": approval["body"]["args"]}]
     assert run.verify() == {"classification": "verified", "codes": []}
 
 
@@ -163,6 +170,7 @@ def test_a_denied_action_becomes_its_guidance_and_the_turn_ends(gated, stream):
     # The record keeps what the model sent: the action it asked for.
     assert call["body"]["requested_tools"][0]["tool"] == "get_weather"
     assert run.verify()["classification"] == "verified"
+    assert _granted(path) == []  # nothing for cMCP to let run
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -225,6 +233,7 @@ def test_a_remembered_answer_is_signed_again_without_asking(gated, remember):
     assert second["body"]["approver"] == "remembered"
     assert second["body"]["decision"] == "approved"
     assert second["parents"] == [second["body"]["approves"], block_digest(first)]
+    assert [g["granted"] for g in _granted(path)] == [block_digest(first), block_digest(second)]
 
 
 def test_remembering_an_action_does_not_allow_other_input(gated):

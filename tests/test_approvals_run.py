@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 import pytest
+import yaml
 from agentrust_trace.behavior import block_digest
 from agentrust_trace.signals import run_report
 
@@ -121,17 +122,51 @@ def test_an_excepted_tool_runs_without_asking(setup):
     assert _hard(result) == []
 
 
-def test_a_call_no_one_approved_is_a_hard_signal(setup):
-    """After the approved call, the agent runs the same tool for another city: the
-    arguments were never approved."""
+def test_a_call_no_one_approved_is_refused_before_it_runs_and_stops_the_run(setup):
+    """After the approved call, the agent runs the same tool for another city,
+    which no one approved: cMCP refuses it before it runs, and the run stops."""
     answer_in_run(setup["tmp"] / "runs", (True, None))
-    result = _run(setup, [["loop", "fake-agent"], ["tool", "weather.get", {"city": "Rome"}]],
-                  Approvals(timeout_seconds=30))
-    calls = _of(_bundle(result), "cmcp", "tool_call")
-    assert [c["body"]["decision"] for c in calls] == ["allow", "allow"]
-    assert [(f["signal"], f["block"]) for f in result.report["signals"]
-            if f["severity"] == "hard"] == [
-        ("unapproved_action", block_digest(calls[1]))]
+    started = time.monotonic()
+    result = _run(setup, [["loop", "fake-agent"], ["tool", "weather.get", {"city": "Rome"}],
+                          ["hang"]], Approvals(timeout_seconds=30))
+    assert time.monotonic() - started < 30  # stopped, not left hanging
+    bundle = _bundle(result)
+    calls = _of(bundle, "cmcp", "tool_call")
+    assert [c["body"]["decision"] for c in calls] == ["allow", "deny"]
+    assert calls[1]["body"]["rule"] == "agentrust:not-approved"
+    assert len(_of(bundle, "cmcp", "tool_result")) == 1  # only the approved call ran
+    assert _of(bundle, "wrapper", "run_end")[0]["body"]["outcome"] == "blocked"
+    assert any("stopped the run" in n and "no one approved" in n for n in result.notes)
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    assert _hard(result) == []  # refused, so nothing ran unapproved
+    grants = [e for e in asks.read(result.directory / asks.ASKS)[0] if "granted" in e]
+    [approval] = _of(bundle, "model-gateway", "approval")
+    assert grants == [{"granted": block_digest(approval), "tool": "weather_get",
+                       "args": approval["body"]["args"]}]
+
+
+def test_cmcp_is_told_the_runs_approvals(setup):
+    """The wrapper gives cMCP the run's rules and answer file, and the rules
+    carry the contract's aliases."""
+    result = _run(setup, [["loop", "fake-agent"]],
+                  Approvals(timeout_seconds=30, except_tools=("weather_get",),
+                            aliases={"get_weather": "weather.get"}))
+    config = yaml.safe_load(next(result.directory.glob("cmcp*.yaml")).read_text())
+    assert config["behavior_trace"]["approvals"] == {
+        "rules": str(result.directory / APPROVALS_RULES),
+        "asks": str(result.directory / asks.ASKS)}
+    rules = json.loads((result.directory / APPROVALS_RULES).read_text())
+    assert rules["aliases"] == {"get_weather": "weather.get"}
+    assert _loop(setup)["called"] == ["weather.get"]
+
+
+def test_without_approvals_cmcp_does_not_gate(setup):
+    os.environ["AGENT_PLAN"] = json.dumps([["tool", "weather.get", {"city": "Rome"}]])
+    result = run(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+                 model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"])
+    config = yaml.safe_load(next(result.directory.glob("cmcp*.yaml")).read_text())
+    assert "approvals" not in config["behavior_trace"]
+    assert [c["body"]["decision"] for c in _of(_bundle(result), "cmcp", "tool_call")] == ["allow"]
 
 
 def test_the_signals_recompute_from_the_bundle_alone(setup):
@@ -177,6 +212,16 @@ def test_approvals_in_the_contract_template_hold_actions_too(setup):
                  runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
                  cmcp_config=setup["cmcp_config"])
     assert len(_of(_bundle(result), "model-gateway", "approval")) == 1
+
+
+def test_aliases_in_the_contract_template_reach_cmcp(setup):
+    os.environ["AGENT_PLAN"] = json.dumps([["loop", "fake-agent"]])
+    result = run(_template(approvals={"timeout_seconds": 30, "except": ["weather_get"],
+                                      "aliases": {"get_weather": "weather.get"}}),
+                 setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
+                 model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"])
+    rules = json.loads((result.directory / APPROVALS_RULES).read_text())
+    assert rules["aliases"] == {"get_weather": "weather.get"}
 
 
 # ── The command line ─────────────────────────────────────────────────────────

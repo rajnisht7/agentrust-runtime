@@ -124,6 +124,14 @@ contract's commitment. While an action waits it is not reported as
 - Tools the provider runs itself (Anthropic web search, web fetch, code
   execution, MCP connectors, any unknown typed tool; OpenAI web search) would run
   before anyone could approve them, so the request is refused, naming them.
+- **A call no one approved**: cMCP runs a tool call only if an approved action
+  covers it: the same arguments, and the same tool as the model named it (see
+  below), each approval covering one call. Anything else (other arguments,
+  another tool, the same action twice on one approval, a call the model never
+  asked for) is refused before it runs, signed as a `deny` with rule
+  `agentrust:not-approved`, and the run is stopped; it ends `blocked`. No one
+  has to check: the agent cannot run what was not approved. `--approval-alias
+  MODEL_NAME=CMCP_NAME` names a tool an agent renames.
 
 The contract signs the rules: timeout, exceptions, limit, and a salted
 commitment to each guidance text (kept, with its salt, in the run directory as
@@ -136,9 +144,10 @@ no one answered, `approval_invalid` for an answer that does not fit,
 asked for `weather_get`, cMCP carried `weather.get`: the same tool; the same
 tool with other arguments: not), and `approval_denied`.
 
-Questions and answers go through `approvals.jsonl` in the run directory (0600).
-In the quick tier the agent runs as the same user and could write an answer
-there itself; what it would have to do so is an action that waits for approval
+Questions and answers go through `approvals.jsonl` in the run directory (0600);
+the gateway also writes each approved action there for cMCP, before the agent
+gets it. In the quick tier the agent runs as the same user and could write an
+answer, or an approved action, there itself; what it would have to do so is an action that waits for approval
 too. An action the client runs (a shell command) is released only once
 approved, but the gateway does not see it run; the confined tier observes that.
 

@@ -14,6 +14,10 @@ line, only ever appended to:
 - ``{"closed": id, "allow": bool, "by": who, "approval": digest}``: the gateway
   signed its answer. ``by`` is ``local-user``, ``timeout``, ``remembered`` or
   ``shutdown``.
+- ``{"granted": approval digest, "tool", "args"}``: the gateway approved an action
+  (a person, or a remembered answer): the tool as the model named it and the
+  commitment to its arguments, before the agent gets it. cMCP refuses a call no
+  grant covers.
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
 
 In the quick tier the agent runs as the same user and could write here too; the

@@ -207,8 +207,8 @@ def _with_approvals(
         if "guidance" in given or "default_guidance" in given:
             raise RunError("guidance in a contract is a commitment the gateway cannot send: "
                            "give its text as the approvals' guidance instead")
-        return template, {k: given[k] for k in ("timeout_seconds", "except", "deny_limit")
-                          if k in given}
+        return template, {k: given[k] for k in ("timeout_seconds", "except", "deny_limit",
+                                                "aliases") if k in given}
     if "approvals" in template:
         raise RunError('give approvals once: as approvals, or as the contract\'s "approvals"')
     signed: dict[str, Any] = {"timeout_seconds": approvals.timeout_seconds}
@@ -233,7 +233,7 @@ def _with_approvals(
         signed["default_guidance"] = kept_default["commitment"]
         rules["default_guidance"] = kept_default
     if approvals.aliases:
-        signed["aliases"] = dict(approvals.aliases)
+        signed["aliases"] = rules["aliases"] = dict(approvals.aliases)
     return {**template, "approvals": signed}, rules
 
 
@@ -385,7 +385,8 @@ class RecordedRun:
                        "AGENTRUST_DELEGATE_TOKEN": self._delegate_token}
             if "cmcp" in self.edges:
                 assert self.cmcp_config is not None
-                _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env)
+                _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env,
+                            approvals=self._approval_rules is not None)
         except RunError as exc:
             self.notes.append(f"setup failed: {exc}")
             self._record_stops()  # an edge that died while starting, signed
@@ -415,6 +416,9 @@ class RecordedRun:
             if isinstance(entry.get("stop"), str):
                 if entry["stop"] == "deny_limit":
                     why = f"{entry.get('denied')} actions were not approved (the deny limit)"
+                elif entry["stop"] == "not_approved":
+                    why = (f"the agent ran {entry.get('tool')}, which no one approved; "
+                           "it was refused")
                 else:
                     why = f"{entry['stop']}"
                 self.stopped = f"{entry.get('by', 'an edge')} stopped the run: {why}"
@@ -763,7 +767,8 @@ def _start_delegation(edge: Edge, directory: pathlib.Path) -> None:
 
 
 def _start_cmcp(
-    edge: Edge, config: pathlib.Path, directory: pathlib.Path, env: Mapping[str, str]
+    edge: Edge, config: pathlib.Path, directory: pathlib.Path, env: Mapping[str, str],
+    *, approvals: bool = False,
 ) -> None:
     import yaml
 
@@ -778,6 +783,10 @@ def _start_cmcp(
     assert edge.run_file is not None
     settings["listen_addr"] = f"127.0.0.1:{port}"
     settings["behavior_trace"] = {"run_file": str(edge.run_file)}
+    if approvals:
+        # cMCP refuses, before it runs, a call no approval covers.
+        settings["behavior_trace"]["approvals"] = {"rules": str(directory / APPROVALS_RULES),
+                                                   "asks": str(directory / asks.ASKS)}
     # cMCP's own audit chain for this run, in the run directory: each entry is on
     # disk (SQLite, synchronous) when recorded, so the dashboard shows it live and
     # a crash keeps everything already written.

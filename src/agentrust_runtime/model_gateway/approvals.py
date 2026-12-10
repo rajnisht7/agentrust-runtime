@@ -121,8 +121,9 @@ class Gate:
                     continue
                 source = self._remembered(tool.name, call.requested[i]["args"])
                 if source is not None:
-                    await asyncio.to_thread(self.edge.approve, call, i, allow=True,
-                                            approver=REMEMBERED, source=source)
+                    digest = await asyncio.to_thread(self.edge.approve, call, i, allow=True,
+                                                     approver=REMEMBERED, source=source)
+                    self._granted(call, i, digest)
                     continue
                 ask = secrets.token_hex(8)
                 until = self._clock() + self.rules.timeout_seconds
@@ -172,6 +173,8 @@ class Gate:
         digest = self.edge.approve(call, index, allow=allow, approver=by,
                                    guidance=guide.commitment if guide else None)
         asks.append(self.asks_path, {"closed": ask, "allow": allow, "by": by, "approval": digest})
+        if allow:
+            self._granted(call, index, digest)
         if not allow:
             denied[index] = _denial(tool.name, by, self.rules.timeout_seconds, guide)
         with self._lock:
@@ -189,6 +192,13 @@ class Gate:
                 self.stopped = f"{self._denied} actions were not approved (the run allows {limit})"
                 asks.append(self.asks_path, {"stop": "deny_limit", "by": "model-gateway",
                                              "denied": self._denied})
+
+    def _granted(self, call: Recorded, index: int, digest: str) -> None:
+        """Tell the run's other gates (cMCP) the action is approved, before the
+        agent gets it: the tool and arguments commitment, as the approval names them."""
+        action = call.requested[index]
+        asks.append(self.asks_path, {"granted": digest, "tool": action["tool"],
+                                     "args": action["args"]})
 
     def _read(self) -> None:
         entries, self._offset = asks.read(self.asks_path, self._offset)
