@@ -26,8 +26,10 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+#: The tool's name, as cMCP carries it.
+NAME = "agent.delegate"
 TOOL = {
-    "name": "agent.delegate",
+    "name": NAME,
     "description": "Hand a task to another agent and wait for its answer. The run's "
                    "instructions say which agents there are.",
     "inputSchema": {

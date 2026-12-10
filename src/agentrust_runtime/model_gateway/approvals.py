@@ -71,6 +71,11 @@ class Rules:
     default_guidance: Guidance | None = None
     #: Every action a person denies is explored.
     explore_all: bool = False
+    #: A model's tool name to cMCP's (the contract's aliases).
+    aliases: dict[str, str] = field(default_factory=dict)
+    #: The hand-off tool, as cMCP names it, when the run delegates: allowing a
+    #: call of it, the person chooses what of the approvals the child gets.
+    handoff: str | None = None
 
     @classmethod
     def load(cls, path: pathlib.Path) -> Rules:
@@ -88,6 +93,8 @@ class Rules:
                       for tool, g in data.get("guidance", {}).items()},
             default_guidance=guide(data.get("default_guidance")),
             explore_all=data.get("explore_all") is True,
+            aliases=dict(data.get("aliases", {})),
+            handoff=data.get("handoff"),
         )
 
     def guide(self, tool: str) -> Guidance | None:
@@ -127,6 +134,43 @@ class Gate:
     def needs(self, tools: list[RequestedTool]) -> bool:
         """Whether any of these actions is held for an answer."""
         return any(t.client and t.name not in self.rules.except_tools for t in tools)
+
+    def hands_off(self, tool: str) -> bool:
+        """Whether a call of *tool* (as the model names it) hands a task to another agent."""
+        from agentrust_trace.signals import same_tool
+
+        return self.rules.handoff is not None and same_tool(tool, self.rules.handoff,
+                                                            self.rules.aliases)
+
+    def handed(self, handover: str, keep: Any = None) -> dict[str, Any] | None:
+        """The approvals a hand-off gives the child run: all of the run's (its
+        wait, deny limit, exploring, aliases, and as exceptions its own and the
+        tools a person allowed for the run), none, or of all only the items
+        *keep* names (the wait always: keeping none of the asking is "none")."""
+        if handover == "none":
+            return None
+        with self._lock:
+            free = sorted({*self.rules.except_tools, *self._tools})
+        rules = self.rules
+        whole: dict[str, Any] = {"timeout_seconds": rules.timeout_seconds}
+        if rules.deny_limit is not None:
+            whole["deny_limit"] = rules.deny_limit
+        if rules.explore_all:
+            whole["explore_all"] = True
+        if rules.aliases:
+            whole["aliases"] = dict(rules.aliases)
+        if free:
+            whole["except"] = free
+        if handover == "all":
+            return whole
+        kept = set(keep) if isinstance(keep, list) else set()
+        out = {"timeout_seconds": whole["timeout_seconds"]}
+        out.update({k: whole[k] for k in ("deny_limit", "explore_all", "aliases")
+                    if k in whole and k in kept})
+        chosen = [t for t in free if f"except:{t}" in kept]
+        if chosen:
+            out["except"] = chosen
+        return out
 
     def goes_on(self, tools: list[RequestedTool], denials: Denials) -> bool:
         """Whether to ask the model to go on: a person denied every action the
@@ -178,6 +222,8 @@ class Gate:
             for i, tool in enumerate(tools):
                 if not tool.client or tool.name in self.rules.except_tools:
                     continue
+                # A hand-off is always asked (it is never remembered: see _settle).
+                handoff = self.hands_off(tool.name)
                 source = self._remembered(tool.name, call.requested[i]["args"])
                 if source is not None:
                     digest = await asyncio.to_thread(self.edge.approve, call, i, allow=True,
@@ -190,6 +236,7 @@ class Gate:
                 asks.append(self.asks_path, {
                     "ask": ask, "edge": "model-gateway", "call": call.digest, "index": i,
                     "tool": tool.name, "input": _shown(tool.args), "until": round(until, 3),
+                    **({"handover": {"all": self.handed("all")}} if handoff else {}),
                 })
             while pending:
                 self._read()
@@ -198,16 +245,17 @@ class Gate:
                     given = self._answers.get(ask)
                     if given is not None:
                         allow, by, remember = given["allow"] is True, PERSON, given["remember"]
-                        explore = given["explore"]
+                        explore, handing = given["explore"], given["handover"]
                     elif now >= until:
-                        allow, by, remember, explore = False, TIMEOUT, None, False
+                        allow, by, remember, explore, handing = False, TIMEOUT, None, False, None
                     else:
                         continue
                     # Out of pending first: once its answer is being signed, a
                     # cancellation must not sign a second one.
                     del pending[ask]
                     await asyncio.to_thread(
-                        self._settle, call, ask, i, tool, allow, by, remember, denied, explore)
+                        self._settle, call, ask, i, tool, allow, by, remember, denied, explore,
+                        handing)
                 if pending:
                     await asyncio.sleep(self.POLL_SECONDS)
         except BaseException:
@@ -228,14 +276,23 @@ class Gate:
     def _settle(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
         remember: Any, denied: Denials, explore: bool = False,
+        handing: tuple[str, Any] | None = None,
     ) -> None:
         guide = None if allow else self.rules.guide(tool.name)
         explore = explore and not allow and by == PERSON
+        handoff = allow and by == PERSON and self.hands_off(tool.name)
+        if handoff:
+            remember = None  # never allowed again unasked: what it hands over is a choice
+        # Allowing a hand-off with no choice of what it hands over hands over all.
+        handover, keep = (handing or ("all", None)) if handoff else (None, None)
         digest = self.edge.approve(call, index, allow=allow, approver=by,
-                                   guidance=guide.commitment if guide else None, explore=explore)
+                                   guidance=guide.commitment if guide else None, explore=explore,
+                                   remember=remember if allow and by == PERSON else None,
+                                   handover=handover)
         asks.append(self.asks_path, {"closed": ask, "allow": allow, "by": by, "approval": digest})
         if allow:
-            self._granted(call, index, digest)
+            self._granted(call, index, digest, handover,
+                          self.handed(handover, keep) if handover is not None else None)
         if not allow:
             denied.texts[index] = _denial(tool.name, by, self.rules.timeout_seconds, guide)
             if by == PERSON:
@@ -257,12 +314,16 @@ class Gate:
                 asks.append(self.asks_path, {"stop": "deny_limit", "by": "model-gateway",
                                              "denied": self._denied})
 
-    def _granted(self, call: Recorded, index: int, digest: str) -> None:
-        """Tell the run's other gates (cMCP) the action is approved, before the
-        agent gets it: the tool and arguments commitment, as the approval names them."""
+    def _granted(self, call: Recorded, index: int, digest: str, handover: str | None = None,
+                 handed: dict[str, Any] | None = None) -> None:
+        """Tell the run's other gates (cMCP, the ca2a edge) the action is approved,
+        before the agent gets it: the tool and arguments commitment, as the
+        approval names them; for a hand-off, what it hands the child run."""
         action = call.requested[index]
-        asks.append(self.asks_path, {"granted": digest, "tool": action["tool"],
-                                     "args": action["args"]})
+        asks.append(self.asks_path, {
+            "granted": digest, "tool": action["tool"], "args": action["args"],
+            **({"handover": handover} if handover is not None else {}),
+            **({"handed": handed} if handed is not None else {})})
 
     def _read(self) -> None:
         entries, self._offset = asks.read(self.asks_path, self._offset)
@@ -271,10 +332,13 @@ class Gate:
             if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                     ask not in self._answers):
                 remember = entry.get("remember")
+                handover = entry.get("handover")
                 self._answers[ask] = {
                     "allow": entry["allow"],
                     "remember": remember if remember in asks.REMEMBER and entry["allow"] else None,
                     "explore": entry.get("explore") is True and not entry["allow"],
+                    "handover": (handover, entry.get("keep")) if (
+                        handover in asks.HANDOVER and entry["allow"]) else None,
                 }
             ways = entry.get("choose")
             path = entry.get("path")

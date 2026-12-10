@@ -118,12 +118,16 @@ class ModelEdge:
         guidance: str | None = None,
         source: str | None = None,
         explore: bool = False,
+        remember: str | None = None,
+        handover: str | None = None,
     ) -> str:
         """Sign the answer to action *index* of *call*: an approval naming it, after
         the call. *guidance*, on a denial, is the contract's guidance commitment
         whose text went back to the agent; *source*, for a remembered answer, the
         approval it repeats; *explore*, on a person's denial, that they asked for
-        other ways. Returns the block digest."""
+        other ways. Allowing: *remember*, the person allowed this action or tool
+        for the rest of the run; *handover*, allowing a hand-off, what of the
+        run's approvals they handed over. Returns the block digest."""
         action = call.requested[index]
         body: dict[str, Any] = {
             "approver": approver,
@@ -137,6 +141,10 @@ class ModelEdge:
             body["guidance"] = guidance
         if explore and not allow:
             body["explore"] = True
+        if remember is not None and allow:
+            body["remember"] = remember
+        if handover is not None and allow:
+            body["handover"] = handover
         parents = [call.digest] + ([source] if source is not None else [])
         return block_digest(self._live.append("approval", body, parents=parents))
 

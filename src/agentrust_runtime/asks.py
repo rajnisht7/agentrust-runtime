@@ -10,8 +10,12 @@ line, only ever appended to:
   deciding, and never in the record, which holds commitments only.
 - ``{"answer": id, "allow": bool}``, optionally ``"remember": "action"`` (allow
   this same action again in this run) or ``"tool"`` (allow this tool again), or,
-  on a denial, ``"explore": true`` (ask the model for other ways): written by the
-  dashboard or ``agentrust approve``.
+  on a denial, ``"explore": true`` (ask the model for other ways); allowing a
+  hand-off to another agent, ``"handover"``: ``"all"``, ``"none"`` or
+  ``"selected"`` with ``"keep"``, the items of the ask's ``handover.all`` kept
+  (``"deny_limit"``, ``"explore_all"``, ``"aliases"``, ``"except:<tool>"``):
+  written by the dashboard or ``agentrust approve``. A hand-off's ask carries
+  ``"handover": {"all": approvals}``, what handing over all would give.
 - ``{"closed": id, "allow": bool, "by": who, "approval": digest}``: the gateway
   signed its answer. ``by`` is ``local-user``, ``timeout``, ``remembered`` or
   ``shutdown``.
@@ -102,16 +106,27 @@ def waiting(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]
             if ask not in settled and isinstance(e.get("until"), (int, float)) and e["until"] > now]
 
 
+#: What a person allowing a hand-off may hand the child run of this run's approvals.
+HANDOVER = ("all", "none", "selected")
+
+
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
-           explore: bool = False) -> bool:
+           explore: bool = False, handover: str | None = None,
+           keep: list[str] | None = None) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
-    *explore*, on a denial: ask the model for other ways."""
+    *explore*, on a denial: ask the model for other ways. *handover*, allowing a
+    hand-off: what of the approvals the child run gets; *keep* with "selected"."""
     if remember is not None and remember not in REMEMBER:
         raise ValueError(f"remember is one of {', '.join(REMEMBER)}")
     if remember is not None and not allow:
         raise ValueError("only an allowed action can be remembered")
     if explore and allow:
         raise ValueError("only a denied action can be explored")
+    if handover is not None and (handover not in HANDOVER or not allow):
+        raise ValueError(f"handover is one of {', '.join(HANDOVER)}, allowing a hand-off")
+    if (keep is not None) != (handover == "selected") or (keep is not None and not (
+            isinstance(keep, list) and all(isinstance(k, str) for k in keep))):
+        raise ValueError("keep lists what a selected handover keeps, and goes with it only")
     if ask not in {e["ask"] for e in waiting(path)}:
         return False
     entry: dict[str, Any] = {"answer": ask, "allow": allow}
@@ -119,6 +134,10 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["remember"] = remember
     if explore:
         entry["explore"] = True
+    if handover is not None:
+        entry["handover"] = handover
+    if keep is not None:
+        entry["keep"] = keep
     append(path, entry)
     return True
 
@@ -175,7 +194,8 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
         return (200, {"chosen": body["ways"]}) if done else (
             409, {"error": "nothing is waiting for that choice"})
     if (not isinstance(body, dict)
-            or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore"}
+            or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
+                                                    "handover", "keep"}
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
             or body.get("remember") not in (None, *REMEMBER)
             or (body.get("remember") is not None and not body["allow"])
@@ -185,7 +205,10 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
                               '"remember": "action" or "tool", or, denying, "explore": true'}
     try:
         done = answer(path, body["id"], body["allow"], body.get("remember"),
-                      explore=body.get("explore") is True)
+                      explore=body.get("explore") is True, handover=body.get("handover"),
+                      keep=body.get("keep"))
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
     except OSError:
         return 500, {"error": "the answer could not be written"}
     return (200, {"answered": body["id"]}) if done else (

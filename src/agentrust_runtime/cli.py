@@ -101,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="deny it and have the model propose other ways to choose from")
     answer.add_argument("--choose", metavar="N",
                         help="for a list of ways: the path to take, by its number, or none")
+    answer.add_argument("--handover", choices=asks.HANDOVER,
+                        help="allowing a hand-off: what of this run's approvals the other agent's "
+                             "run gets (default all)")
+    answer.add_argument("--keep", action="append", metavar="ITEM",
+                        help="with --handover selected: an item to hand over (deny_limit, "
+                             "explore_all, aliases, except:TOOL); repeatable")
 
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
@@ -196,8 +202,13 @@ def _approve(args: argparse.Namespace) -> int:
         now = time.time()
         for entry in asks.waiting(path, now):
             shown = json.dumps(entry.get("input"), ensure_ascii=False)
-            print(f"{entry['ask']}  {entry.get('tool')}  {shown}  "
+            who = f"[{entry['agent']}] " if entry.get("agent") else ""
+            print(f"{entry['ask']}  {who}{entry.get('tool')}  {shown}  "
                   f"({round(entry['until'] - now)} s left)")
+            handing = entry.get("handover")
+            if isinstance(handing, dict):
+                print("  a hand-off: --handover all|none|selected; handing over all gives "
+                      + json.dumps(handing.get("all"), ensure_ascii=False))
         for entry in asks.ways(path, now):
             print(f"{entry['ways']}  other ways ({round(entry['until'] - now)} s left); "
                   "choose with --choose N, or --choose none")
@@ -224,7 +235,8 @@ def _approve(args: argparse.Namespace) -> int:
         return 0
     allow = not (args.deny or args.explore)
     try:
-        done = asks.answer(path, args.ask, allow, args.remember, explore=args.explore)
+        done = asks.answer(path, args.ask, allow, args.remember, explore=args.explore,
+                           handover=args.handover, keep=args.keep)
     except (OSError, ValueError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return 2

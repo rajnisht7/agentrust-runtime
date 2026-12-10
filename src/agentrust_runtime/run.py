@@ -286,6 +286,18 @@ class RecordedRun:
         self.delegate = dict(delegate or {})
         if self.delegate and cmcp_config is None:
             raise RunError("delegation goes through cMCP's agent.delegate tool: give a cMCP config")
+        if self._approval_rules is not None and self.delegate:
+            # Allowing a hand-off, the person chooses what of the approvals the
+            # child run gets: so a hand-off is always asked.
+            from agentrust_trace.signals import same_tool
+
+            from agentrust_runtime.delegation.tool import NAME
+
+            aliases = self._approval_rules.get("aliases", {})
+            if any(same_tool(e, NAME, aliases) for e in self._approval_rules.get("except", [])):
+                raise RunError(f"{NAME} hands tasks to other agents and is always asked: "
+                               "it cannot run without asking")
+            self._approval_rules["handoff"] = NAME
         names = ["wrapper"]
         if self.upstreams:
             names.append("model-gateway")
