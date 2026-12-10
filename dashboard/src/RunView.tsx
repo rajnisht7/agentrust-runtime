@@ -8,7 +8,7 @@ import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type C
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
-import { answerAsk, checkedGuidance, inputText, type Ask, type Remember } from "./asks";
+import { answerAsk, checkedGuidance, inputText, secondsLeft, type Ask, type Remember } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
@@ -80,7 +80,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     const timer = setInterval(() => setNow(performance.now()), 1000);
     return () => clearInterval(timer);
   }, [asks]);
-  const left = (a: Ask) => Math.max(0, Math.round(a.seconds_left - (now - asksAt) / 1000));
+  const left = (a: Ask) => secondsLeft(a.seconds_left, asksAt, now);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
   const answer = async (ask: Ask, allow: boolean, remember?: Remember) => {

@@ -145,6 +145,27 @@ def test_a_call_no_one_approved_is_refused_before_it_runs_and_stops_the_run(setu
                        "args": approval["body"]["args"]}]
 
 
+@pytest.mark.parametrize("case", ["deny_limit", "not_approved"])
+def test_a_stop_asked_for_just_before_the_agent_exits_still_blocks_the_run(setup, monkeypatch,
+                                                                          case):
+    """The agent ends on its own right after the denial or the refused call,
+    before the wrapper's watcher looks (here it would look only after 60 s): the
+    run ends blocked all the same."""
+    from agentrust_runtime.run import RecordedRun
+
+    monkeypatch.setattr(RecordedRun, "WATCH_SECONDS", 60)
+    if case == "deny_limit":
+        answer_in_run(setup["tmp"] / "runs", (False, None))
+        result = _run(setup, [["loop", "fake-agent"]], Approvals(timeout_seconds=30, deny_limit=1))
+    else:
+        answer_in_run(setup["tmp"] / "runs", (True, None))
+        result = _run(setup, [["loop", "fake-agent"], ["tool", "weather.get", {"city": "Rome"}]],
+                      Approvals(timeout_seconds=30))
+    assert result.exit_code == 0  # the agent itself finished
+    assert _of(_bundle(result), "wrapper", "run_end")[0]["body"]["outcome"] == "blocked"
+    assert any("stopped the run" in n for n in result.notes)
+
+
 def test_cmcp_is_told_the_runs_approvals(setup):
     """The wrapper gives cMCP the run's rules and answer file, and the rules
     carry the contract's aliases."""

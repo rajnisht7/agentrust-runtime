@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { approverWords, checkedGuidance, inputText } from "../src/asks";
+import { approverWords, checkedGuidance, inputText, secondsLeft } from "../src/asks";
 import { lines, NOTHING_KEPT, type Context } from "../src/content";
 import { describe, type Block, type Verified } from "../src/model";
 import { stepRows, waitingAside } from "../src/RunView";
@@ -118,5 +118,17 @@ group("where a held action is shown", () => {
 
   it("at the end when its call is not shown yet", () => {
     expect(keys(stepRows([node("A"), node("B")], [ask("x", "M"), ask("y", null)]))).toEqual(["A", "B", "ask:x", "ask:y"]);
+  });
+});
+
+group("the countdown", () => {
+  it("counts down from what the service said", () => {
+    expect(secondsLeft(300, 1000, 1000)).toBe(300);
+    expect(secondsLeft(300, 1000, 31_000)).toBe(270);
+    expect(secondsLeft(5, 0, 9_000)).toBe(0);
+  });
+
+  it("never shows more than the service said, whatever the timer", () => {
+    expect(secondsLeft(300, 6_000, 1_000)).toBe(300);
   });
 });

@@ -76,3 +76,10 @@ export function approverWords(approver: unknown): string {
     default: return String(approver);
   }
 }
+
+/** What is left of *given* seconds, said by the service at *at*, at *now*
+ * (both performance.now()). A *now* older than *at* (a timer that has not
+ * ticked since) counts as no time passed: never more than the service said. */
+export function secondsLeft(given: number, at: number, now: number): number {
+  return Math.max(0, Math.round(given - Math.max(0, now - at) / 1000));
+}

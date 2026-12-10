@@ -302,6 +302,7 @@ class RecordedRun:
         self._lock: int | None = None
         #: Why an edge asked to stop the run, once one has.
         self.stopped: str | None = None
+        self._stop_lock = threading.Lock()  # the watcher's checks and the last one
         #: The agent's process, while run_agent runs one (stopped when an edge asks).
         self.agent: subprocess.Popen[bytes] | None = None
         self._asks_read = 0
@@ -409,6 +410,10 @@ class RecordedRun:
     def _check_stop(self) -> None:
         """Act on an edge's request to stop the run (approvals.jsonl): stop the
         agent, so the run ends blocked."""
+        with self._stop_lock:
+            self._check_stop_locked()
+
+    def _check_stop_locked(self) -> None:
         if self._approval_rules is None or self.stopped is not None:
             return
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
@@ -585,6 +590,9 @@ def run_agent(
         try:
             exit_code, outcome, returned = _run_agent(
                 command, {**os.environ, **recorded.env}, started)
+            # An edge asks to stop before it answers the agent, so by now every
+            # request is written; the watcher may not have read it yet.
+            recorded._check_stop()
             if recorded.stopped is not None:
                 outcome = "blocked"
         finally:

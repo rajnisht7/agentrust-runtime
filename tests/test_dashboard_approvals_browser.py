@@ -48,9 +48,33 @@ def page(browser: Any) -> Iterator[Any]:
     context.close()
 
 
-def _held_run(setup: dict[str, Any]) -> tuple[subprocess.Popen[str], pathlib.Path]:
+def _claude_code(setup: dict[str, Any]) -> tuple[list[str], dict[str, str], pathlib.Path]:
+    """Claude Code itself, isolated as in test_e2e_agents, every model call to the
+    fake model ("fake-agent" asks for the weather tool, then answers with its result)."""
+    import shutil
+
+    if shutil.which("claude") is None:
+        pytest.skip("needs Claude Code (`claude`)")
+    tmp = setup["tmp"]
+    (tmp / "mcp.json").write_text(json.dumps(
+        {"mcpServers": {"cmcp": {"type": "http", "url": "${AGENTRUST_CMCP_URL}"}}}))
+    home, project = tmp / "home", tmp / "project"
+    home.mkdir()
+    project.mkdir()
+    command = ["claude", "-p", "What is the weather in Paris?", "--model", "fake-agent",
+               "--mcp-config", str(tmp / "mcp.json"), "--strict-mcp-config",
+               "--allowedTools", "mcp__cmcp", "--output-format", "json"]
+    env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+           "ANTHROPIC_API_KEY": "test-key", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+           "DISABLE_AUTOUPDATER": "1", "ENABLE_TOOL_SEARCH": "false"}
+    return command, env, project
+
+
+def _held_run(setup: dict[str, Any], agent: list[str] | None = None,
+              env: dict[str, str] | None = None, cwd: pathlib.Path | None = None,
+              options: tuple[str, ...] = ()) -> tuple[subprocess.Popen[str], pathlib.Path]:
     """Start `agentrust run --approvals` with an agent that asks for the weather
-    tool; return once the action is held."""
+    tool (our test agent, or *agent*); return once the action is held."""
     tmp, runs = setup["tmp"], setup["tmp"] / "runs"
     key = tmp / "requester.pem"
     key.write_bytes(setup["requester"].private_bytes(
@@ -62,9 +86,11 @@ def _held_run(setup: dict[str, Any]) -> tuple[subprocess.Popen[str], pathlib.Pat
         [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
          "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
          "--cmcp-config", str(setup["cmcp_config"]), "--approvals",
-         "--approval-timeout", "120", "--deny-guidance", f"weather_get={GUIDE}", "--", *AGENT],
-        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]])},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+         "--approval-timeout", "120", "--deny-guidance", f"weather_get={GUIDE}",
+         "--deny-guidance", f"mcp__cmcp__weather_get={GUIDE}", *options, "--",
+         *(agent or AGENT)],
+        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]]), **(env or {})},
+        cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
@@ -158,3 +184,59 @@ def test_an_answer_that_comes_too_late_says_so(page, setup):
         stop()
     # The refused answer (409) is the only thing the browser reports.
     assert all("409" in p for p in page.problems), page.problems
+
+
+# ── Claude Code ──────────────────────────────────────────────────────────────
+
+
+def test_claude_code_runs_the_action_approved_in_the_dashboard(page, setup):
+    process, directory = _held_run(setup, *_claude_code(setup))
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        ask = page.get_by_test_id("ask")
+        sync_api.expect(ask).to_be_visible(timeout=10000)
+        assert "mcp__cmcp__weather_get" in ask.inner_text() and "Paris" in ask.inner_text()
+        page.get_by_test_id("ask-allow").click()
+        out, err = process.communicate(timeout=120)
+        assert process.returncode == 0, err[-800:]
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        steps = _steps(page)
+        assert any("approved: mcp__cmcp__weather_get (person)" in s for s in steps), steps
+        assert any("weather.get: allow" in s for s in steps), steps
+        assert _status(page)[0] in ("info", "none")
+    finally:
+        stop()
+    bundle = json.loads((directory / "bundle.json").read_text())
+    assert bundle["report"]["verification"] == {"classification": "verified", "codes": []}
+    assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []
+    assert page.problems == []
+
+
+def test_claude_code_gets_the_guidance_for_an_action_denied_in_the_dashboard(page, setup):
+    command, env, project = _claude_code(setup)
+    process, directory = _held_run(setup, command, env, project, ("--deny-limit", "1"))
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("ask-deny").click()
+        out, err = process.communicate(timeout=120)
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        steps = _steps(page)
+        assert any("denied: mcp__cmcp__weather_get (person)" in s for s in steps), steps
+        assert not any("weather.get:" in s for s in steps), steps  # cMCP never saw it
+        # The deny limit (1) was reached: the run ends blocked, even though
+        # Claude Code ended its turn before the wrapper's next look.
+        assert "run ended: blocked" in steps[-1], steps
+    finally:
+        stop()
+    assert json.loads(out)["result"].endswith(GUIDE)
+    bundle = json.loads((directory / "bundle.json").read_text())
+    assert bundle["report"]["verification"] == {"classification": "verified", "codes": []}
+    signals = [f["signal"] for f in bundle["report"]["signals"]]
+    assert "approval_denied" in signals
+    assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []
+    assert page.problems == []
