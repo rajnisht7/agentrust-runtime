@@ -8,6 +8,7 @@ import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type C
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
+import { AgentsPanel, type Related } from "./AgentsPanel";
 import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
@@ -42,12 +43,14 @@ const ROW = 26;
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
 export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null, asks = NO_ASKS,
-                          ways = NO_WAYS }: {
+                          ways = NO_WAYS, related = NO_RELATED }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
   /** Actions the run holds for a person now (a served, live run only). */
   asks?: readonly Ask[];
   /** Other ways the model proposed, waiting for a person's choice (likewise). */
   ways?: readonly Ways[];
+  /** Runs linked to this one by hand-offs, for the agents panel. */
+  related?: readonly Related[];
   /** A run with no end that has written nothing for longer than a missed heartbeat. */
   quiet?: Quiet | null;
   /** Names the run list already checked for this run, shown until rechecked here. */
@@ -56,6 +59,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   links?: ReactNode;
 }) {
   const [details, setDetails] = useState(false);
+  const [agentsOpen, setAgentsOpen] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
@@ -311,6 +315,15 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                     outcome={outcomeOf(analysis.blocks)} />
           <CoverageBar coverage={analysis.coverage} />
         </div>
+        <button onClick={() => setAgentsOpen(true)} data-testid="agents-open" aria-label="The run's agents"
+          title="The run's agents: who each is, what each may do and must ask, and what each did"
+          className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
+          <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden className="mr-1 inline fill-current">
+            <circle cx="7" cy="6" r="3" /><circle cx="14" cy="7" r="2.5" />
+            <path d="M1 17c0-3.3 2.7-6 6-6s6 2.7 6 6z" /><path d="M12.5 17c0-2.2-.8-4.1-2-5.4a5 5 0 0 1 8.5 5.4z" />
+          </svg>
+          Agents{related.length ? ` (${related.length + 1})` : ""}
+        </button>
         <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
           title="Hover over a block to see what it did, from the signed record and the content kept with it"
           className={`shrink-0 self-center rounded border px-2 py-1 text-xs ${details
@@ -422,6 +435,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             : <Findings run={run} verified={analysis} />}
         </section>
       </div>
+      {agentsOpen && verified && (
+        <AgentsPanel onClose={() => setAgentsOpen(false)} related={related}
+          current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,
+                     manifest, guidance, command: commandOf(verified, context) }} />
+      )}
       {hovered && context && byDigest.get(hovered.digest) && !byDigest.get(hovered.digest)?.missing && (
         <InfoBox at={hovered} node={byDigest.get(hovered.digest) as Node} context={context} />
       )}
@@ -1053,6 +1071,16 @@ function VirtualList<T>({ items, render, keyOf, selected, testId, follow = false
 
 const NO_KEYS: readonly string[] = [];
 const NO_ASKS: readonly Ask[] = [];
+const NO_RELATED: readonly Related[] = [];
+
+/** The command the run started, when its kept content matches run_start's commitment. */
+function commandOf(verified: Verified, context: Context | null): string | null {
+  const at = verified.blocks.findIndex((b) => b.kind === "run_start" && b.edge === "wrapper");
+  const start = verified.blocks[at];
+  if (!start || !context) return null;
+  const line = lines(verified.digests[at] ?? "", start, context).find((l) => l.label === "command");
+  return line?.source === "kept" ? line.value : null;
+}
 const NO_WAYS: readonly Ways[] = [];
 
 /** *verified* with each approval_missing set aside whose actions all wait for an answer now. */

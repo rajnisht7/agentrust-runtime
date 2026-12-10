@@ -225,6 +225,7 @@ export function App() {
             <RunView run={v.run} served={v.served} label={v.label}
                      asks={v.served && v.key === current?.key ? asks : undefined}
                      ways={v.served && v.key === current?.key ? ways : undefined}
+                     related={v.served ? relatedRuns(runs ?? [], v.run.name, titleFor) : undefined}
                      links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
@@ -347,6 +348,19 @@ function notifyOn(): boolean {
   } catch {
     return false;
   }
+}
+
+/** The runs linked to *name* by hand-offs, as listed: the run that handed it its
+ * task, and the runs it handed tasks to. */
+function relatedRuns(runs: readonly Summary[], name: string, titleOf: (name: string) => string) {
+  const me = runs.find((r) => r.name === name);
+  if (!me) return [];
+  const parent = me.parent ? runs.find((r) => r.run_id === me.parent?.run) : undefined;
+  const children = me.run_id ? runs.filter((r) => r.parent?.run === me.run_id) : [];
+  return [
+    ...(parent ? [{ name: parent.name, role: "handed this run its task", label: titleOf(parent.name) }] : []),
+    ...children.map((c) => ({ name: c.name, role: "was handed a task by this run", label: titleOf(c.name) })),
+  ];
 }
 
 /** A browser notification each time more answers wait than before. */

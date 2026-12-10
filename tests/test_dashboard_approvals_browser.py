@@ -551,3 +551,26 @@ def test_the_steps_keep_to_the_latest_and_bring_a_question_into_view(page, setup
     finally:
         stop()
     assert page.problems == []
+
+
+def test_the_agents_panel_describes_the_runs_agent(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        page.get_by_test_id("agents-open").click()
+        panel = page.get_by_test_id("agents-panel")
+        sync_api.expect(panel).to_be_visible()
+        sync_api.expect(page.get_by_test_id("agents-count")).to_have_text("1 agent in this run")
+        tool = page.get_by_test_id("agent-tool").filter(has_text="weather.get")
+        sync_api.expect(tool.get_by_test_id("agent-tool-status")).to_have_text("asks first")
+        sync_api.expect(page.get_by_test_id("agent-oversight")).to_contain_text(
+            "each action waits up to 120 s for a person")
+        sync_api.expect(page.get_by_test_id("agent-identity")).to_contain_text("workload:test")
+        page.keyboard.press("Escape")
+        sync_api.expect(panel).to_have_count(0)
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    assert page.problems == []
