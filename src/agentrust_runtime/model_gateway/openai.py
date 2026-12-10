@@ -15,6 +15,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from agentrust_runtime.model_gateway import explore
 from agentrust_runtime.model_gateway.observe import (
     Action,
     Observation,
@@ -114,7 +115,8 @@ class ChatCompletionsAdapter:
         return _dumps(completion)
 
     def continuation(
-        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str],
+        note: str | None = None,
     ) -> bytes | None:
         """Only for one reply (no ``n`` above 1) whose actions are tool_calls."""
         params = _object(request)
@@ -135,9 +137,33 @@ class ChatCompletionsAdapter:
             return None
         assistant = {"role": "assistant", "content": message.get("content"), "tool_calls": calls}
         params["messages"] = [*params["messages"], assistant, *results]
+        if note is not None:
+            params["messages"].append({"role": "user", "content": note})
         params.pop("stream", None)
         params.pop("stream_options", None)
         return _dumps(params)
+
+    def exploration(
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+    ) -> bytes | None:
+        following = self.continuation(request, reply, denied, explore.INSTRUCTION)
+        params = _object(following) if following is not None else None
+        if params is None:
+            return None
+        params["tools"] = [*_list(params.get("tools")), {"type": "function", "function": {
+            "name": explore.PROPOSE, "description": explore.DESCRIPTION,
+            "parameters": explore.SCHEMA}}]
+        params["tool_choice"] = {"type": "function", "function": {"name": explore.PROPOSE}}
+        return _dumps(params)
+
+    def proposed(self, body: bytes) -> list[dict[str, Any]] | None:
+        completion = _object(body)
+        message = _only_message(completion) if completion is not None else None
+        for call in _list(message.get("tool_calls")) if message is not None else []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict) and function.get("name") == explore.PROPOSE:
+                return explore.paths(_arguments(function.get("arguments")))
+        return None
 
     def merged(self, first: bytes, later: list[bytes]) -> bytes:
         completion = _object(first)

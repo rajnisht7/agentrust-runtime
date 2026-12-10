@@ -58,13 +58,16 @@ class ModelEdge:
 
     def record(
         self, request: bytes, response: bytes, seen: Observation, duration_ms: int | None = None,
-        *, continues: str | None = None, denials: tuple[str, ...] = (),
+        *, continues: str | None = None, explores: str | None = None,
+        after: tuple[str, ...] = (),
     ) -> Recorded:
         """Sign one call: the request as sent upstream, the response as the
         upstream sent it, what the adapter read from them, and how long the call
         took (from receiving the request to the end of the response).
-        *continues*: this gateway made the call itself, after a person's
-        *denials* (approvals, its parents) of every action of that call."""
+        *continues*: this gateway made the call itself, *after* (its parents) a
+        person's denials of every action of that call, or after their choice of
+        a way (a path_choice); *explores*: likewise, after the denials, to ask
+        the model for other ways."""
         body: dict[str, Any] = {
             "model": "",
             "request": self._commit.bytes(request),
@@ -97,8 +100,10 @@ class ModelEdge:
             body["error"] = seen.error
         if continues is not None:
             body["continues"] = continues
+        if explores is not None:
+            body["explores"] = explores
         block = self._live.append(
-            "model_call", body, parents=denials, provenance=provenance or None,
+            "model_call", body, parents=after, provenance=provenance or None,
             duration_ms=duration_ms,
         )
         return Recorded(block_digest(block), list(body.get("requested_tools", [])))
@@ -112,11 +117,13 @@ class ModelEdge:
         approver: str,
         guidance: str | None = None,
         source: str | None = None,
+        explore: bool = False,
     ) -> str:
         """Sign the answer to action *index* of *call*: an approval naming it, after
         the call. *guidance*, on a denial, is the contract's guidance commitment
         whose text went back to the agent; *source*, for a remembered answer, the
-        approval it repeats. Returns the block digest."""
+        approval it repeats; *explore*, on a person's denial, that they asked for
+        other ways. Returns the block digest."""
         action = call.requested[index]
         body: dict[str, Any] = {
             "approver": approver,
@@ -128,8 +135,39 @@ class ModelEdge:
         }
         if guidance is not None and not allow:
             body["guidance"] = guidance
+        if explore and not allow:
+            body["explore"] = True
         parents = [call.digest] + ([source] if source is not None else [])
         return block_digest(self._live.append("approval", body, parents=parents))
+
+    def alternatives(self, explored: Recorded, paths: list[dict[str, Any]]) -> str:
+        """Sign the ways the model proposed in *explored* (each ``{title, plan,
+        tools}``): the texts as commitments, the tools as identifiers."""
+        listed = []
+        provenance: dict[str, str] = {}
+        for i, path in enumerate(paths):
+            tools = []
+            for j, tool in enumerate(path["tools"]):
+                name, hashed = identifier(tool)
+                if hashed:
+                    provenance[f"/body/paths/{i}/tools/{j}"] = "derived"
+                tools.append(name)
+            listed.append({"title": self._text(path["title"]), "plan": self._text(path["plan"]),
+                           "tools": tools})
+        block = self._live.append("alternatives", {"explored": explored.digest, "paths": listed},
+                                  parents=[explored.digest], provenance=provenance or None)
+        return block_digest(block)
+
+    def _text(self, text: str) -> str:
+        return self._commit.bytes(text.encode("utf-8", "surrogatepass"))
+
+    def choose(self, alternatives: str, approver: str, index: int | None) -> str:
+        """Sign the answer to *alternatives*: path *index* chosen, or none."""
+        body: dict[str, Any] = {"approver": approver, "alternatives": alternatives,
+                                "decision": "declined" if index is None else "chosen"}
+        if index is not None:
+            body["index"] = index
+        return block_digest(self._live.append("path_choice", body, parents=[alternatives]))
 
     def _args(self, args: Any) -> str:
         if isinstance(args, (bytes, bytearray)):

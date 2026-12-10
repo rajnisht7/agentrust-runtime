@@ -267,6 +267,68 @@ def test_agentrust_approve_lists_and_answers(tmp_path, capsys):
     assert cli(["approve", str(tmp_path / "nowhere")]) == 2
 
 
+def test_agentrust_approve_explores_and_chooses(tmp_path, capsys):
+    path = tmp_path / asks.ASKS
+    asks.create(path)
+    asks.append(path, {"ask": "a1", "tool": "Bash", "input": {}, "until": time.time() + 60})
+    assert cli(["approve", str(tmp_path), "a1", "--explore"]) == 0
+    assert asks.read(path)[0][-1] == {"answer": "a1", "allow": False, "explore": True}
+    asks.append(path, {"ways": "w1", "call": "c", "until": time.time() + 60,
+                       "paths": [{"title": "Use the forecast", "plan": "1. Ask.\n2. Sum up.",
+                                  "tools": ["get_forecast"]}]})
+    capsys.readouterr()
+    assert cli(["approve", str(tmp_path)]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert listed[0].startswith("w1  other ways (")
+    assert listed[1:] == [
+        "  0. Use the forecast  [get_forecast]", "       1. Ask.", "       2. Sum up."]
+    assert cli(["approve", str(tmp_path), "w1", "--choose", "3"]) == 2  # no such path
+    assert cli(["approve", str(tmp_path), "w1", "--choose", "0", "--deny"]) == 2
+    assert cli(["approve", str(tmp_path), "w1", "--choose", "0"]) == 0
+    assert asks.read(path)[0][-1] == {"choose": "w1", "path": 0}
+    assert cli(["approve", str(tmp_path), "w1", "--choose", "none"]) == 1  # chosen already
+
+
+def choose_in_run(runs: pathlib.Path, index: int | None) -> threading.Thread:
+    """Find the run's approvals.jsonl, then choose path *index* of the first ways."""
+
+    def go() -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
+            listed = asks.ways(found[-1]) if found else []
+            if listed:
+                asks.choose(found[-1], listed[0]["ways"], index)
+                return
+            time.sleep(0.05)
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_run_that_explores_every_denial(setup):
+    answer_in_run(setup["tmp"] / "runs", (False, None))
+    choose_in_run(setup["tmp"] / "runs", 0)
+    result = _run(setup, [["loop", "fake-agent"]],
+                  Approvals(timeout_seconds=30, explore_all=True))
+    assert _loop(setup)["answer"].splitlines() == [
+        "Let me look.",
+        "Not approved: weather_get (the person approving this run's actions denied it).",
+        "Taking the way: Use the forecast"]
+    bundle = _bundle(result)
+    assert bundle["contract"]["approvals"] == {"timeout_seconds": 30, "explore_all": True}
+    rules = json.loads((result.directory / APPROVALS_RULES).read_text())
+    assert rules["explore_all"] is True
+    assert [b["kind"] for b in _of(bundle, "model-gateway", "alternatives")] == ["alternatives"]
+    [choice] = _of(bundle, "model-gateway", "path_choice")
+    signals = {f["signal"]: f for f in result.report["signals"]}
+    assert signals["path_chosen"]["block"] == block_digest(choice)
+    assert _hard(result) == []
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    assert _of(bundle, "cmcp", "tool_call") == []  # the denied action never ran
+
+
 def test_the_approval_options_need_approvals(setup):
     contract = setup["tmp"] / "c.json"
     contract.write_text(json.dumps(_template()))
@@ -278,6 +340,8 @@ def test_the_approval_options_need_approvals(setup):
         serialization.NoEncryption()))
     assert cli(["run", "--contract", str(contract), "--requester-key", str(key),
                 "--deny-limit", "2", "--", "true"]) == 70
+    assert cli(["run", "--contract", str(contract), "--requester-key", str(key),
+                "--explore-all", "--", "true"]) == 70
 
 
 # ── Claude Code ──────────────────────────────────────────────────────────────

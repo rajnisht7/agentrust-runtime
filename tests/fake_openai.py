@@ -25,6 +25,8 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 ARGS = {"city": "Paris", "days": 3}
+PROPOSE = "agentrust_propose_paths"
+CHOSE = "The person approving this run's actions chose this way: "
 #: Requests received, newest last: (path, headers, body).
 RECEIVED: list[tuple[str, dict[str, str], bytes]] = []
 
@@ -34,6 +36,17 @@ def _calls(model: str, params: dict[str, Any]) -> tuple[str | None, list[dict[st
     weather = {"id": "call_1", "type": "function",
                "function": {"name": "get_weather", "arguments": json.dumps(ARGS)}}
     messages = params.get("messages") or []
+    for tool in params.get("tools") or []:
+        if isinstance(tool, dict) and tool.get("function", {}).get("name") == PROPOSE:
+            from tests.fake_model import WAYS
+
+            ways = {"id": "call_ways", "type": "function",
+                    "function": {"name": PROPOSE, "arguments": json.dumps({"paths": WAYS})}}
+            return None, [ways]
+    last = messages[-1] if messages else {}
+    if last.get("role") == "user" and str(last.get("content", "")).startswith(CHOSE) and (
+            model != "gpt-insist"):
+        return "Taking the way: " + str(last["content"])[len(CHOSE):].splitlines()[0], []
     if model in ("gpt-tool", "gpt-two-tools") and messages and messages[-1].get("role") == "tool":
         said = [str(m.get("content")) for m in messages if m.get("role") == "tool"]
         return "Going on without it. " + " | ".join(said[-2:]), []

@@ -37,6 +37,7 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
+from agentrust_runtime.model_gateway import explore
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
 from agentrust_runtime.model_gateway.approvals import Denials, Gate
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
@@ -244,10 +245,29 @@ async def _go_on(
     agent gets what the model answers. Its actions are held in turn, and while a
     person keeps denying all of them, the model is asked again. Yields
     *keepalive* meanwhile; the last item is the replies after *reply*, each with
-    its own denials in place, or none when the model could not be asked."""
+    its own denials in place, or none when the model could not be asked.
+
+    When the contract explores every denial, or the person denying asked to,
+    the model first proposes other ways and the person chooses one (_explore);
+    it then goes on with that way, and a declined list ends the turn."""
     later: list[bytes] = []
     while True:
-        following = adapter.continuation(request, reply, denials.texts)
+        note: str | None = None
+        after = tuple(denials.by_person[i] for i in sorted(denials.by_person))
+        if gate.rules.explore_all or denials.explore:
+            outcome: tuple[str, str] | str | None = None
+            async for step in _explore(gate, adapter, edge, send, request, reply, recorded,
+                                       denials, keepalive):
+                if isinstance(step, Done):
+                    outcome = step.value
+                else:
+                    yield step
+            if outcome == _DECLINED:
+                break  # the agent gets the denial, and its turn ends
+            if isinstance(outcome, tuple):
+                note, choice = outcome
+                after = (choice,)
+        following = adapter.continuation(request, reply, denials.texts, note)
         if following is None:
             break
         started = time.monotonic()
@@ -267,7 +287,7 @@ async def _go_on(
         try:
             again = await asyncio.to_thread(
                 edge.record, following, data, seen, _since(started), continues=recorded.digest,
-                denials=tuple(denials.by_person[i] for i in sorted(denials.by_person)))
+                after=after)
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             break
@@ -288,6 +308,63 @@ async def _go_on(
             break
         request, reply, recorded, denials = following, parsed, again, answered
     yield Done(later)
+
+
+#: The person declined every way proposed (or no one chose in time).
+_DECLINED = "declined"
+
+
+async def _explore(
+    gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
+    reply: dict[str, Any], recorded: Recorded, denials: Denials, keepalive: bytes,
+) -> AsyncIterator[bytes | Done[tuple[str, str] | str | None]]:
+    """Ask the model for other ways after the denials of *reply*'s actions, and
+    the person to choose one. Yields *keepalive* meanwhile; the last item is
+    (what to tell the model, the choice's digest) for a way chosen, _DECLINED,
+    or None when no ways came (then the model is simply asked to go on)."""
+    asking = adapter.exploration(request, reply, denials.texts)
+    if asking is None:
+        yield Done(None)
+        return
+    started = time.monotonic()
+    try:
+        async for item in _keeping(send(asking), keepalive):
+            if isinstance(item, Done):
+                status, data = item.value
+            else:
+                yield item
+    except httpx.HTTPError as exc:
+        logger.warning("model gateway: could not ask the model for other ways: %s", exc)
+        yield Done(None)
+        return
+    seen = adapter.response(data)
+    seen.status, seen.error = status, status >= 400 or seen.error
+    seen.model = seen.model or adapter.request_model(asking)
+    seen.returned = adapter.request_returned(asking)
+    after = tuple(denials.by_person[i] for i in sorted(denials.by_person))
+    try:
+        explored = await asyncio.to_thread(edge.record, asking, data, seen, _since(started),
+                                           explores=recorded.digest, after=after)
+    except Exception:
+        logger.exception("model gateway: %s", _UNRECORDED)
+        yield Done(None)
+        return
+    ways = None if seen.error else adapter.proposed(data)
+    if not ways:
+        yield Done(None)
+        return
+    try:
+        listed = await asyncio.to_thread(edge.alternatives, explored, ways)
+    except Exception:
+        logger.exception("model gateway: could not record the ways the model proposed")
+        yield Done(None)
+        return
+    async for waited in _keeping(gate.choose(recorded, listed, ways), keepalive):
+        if isinstance(waited, Done):
+            index, choice = waited.value
+        else:
+            yield waited
+    yield Done(_DECLINED if index is None else (explore.chosen_note(ways[index]), choice))
 
 
 async def _answered(

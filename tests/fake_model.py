@@ -14,6 +14,7 @@ no provider is called. Scripts:
     fake-big-int        a tool_use whose input holds an integer beyond 2^53
     fake-odd-tool       a tool_use whose name is not a block identifier
     fake-insist         text, then the weather tool_use, whatever it is given
+    fake-bad-ways       as fake-tool, but offered the gateway's tool for ways, proposes none
     fake-fails-after    the weather tool_use; given tool results, a 500 error
     fake-500-message    the weather tool_use; given tool results, status 500 with a body
                         shaped like a reply (a broken upstream)
@@ -34,6 +35,12 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 TOOL_INPUT = {"city": "Paris", "days": 3}
+#: The ways any fake proposes when offered the gateway's tool for them.
+PROPOSE = "agentrust_propose_paths"
+WAYS = [{"title": "Use the forecast", "plan": "1. Call get_forecast for Paris.\n2. Summarise it.",
+         "tools": ["get_forecast"]},
+        {"title": "Ask the user", "plan": "Ask the user which source to trust.", "tools": []}]
+CHOSE = "The person approving this run's actions chose this way: "
 #: Requests the fake received, newest last: (path, headers, body).
 RECEIVED: list[tuple[str, dict[str, str], bytes]] = []
 
@@ -74,16 +81,35 @@ def _answered(params: dict[str, Any]) -> list[dict[str, Any]] | None:
     return [{"type": "text", "text": "Going on without it. " + " | ".join(said)}]
 
 
+def _chosen(params: dict[str, Any]) -> str | None:
+    """The title of the way the person chose, if the last turn says so."""
+    messages = params.get("messages") or []
+    last = messages[-1].get("content") if messages and isinstance(messages[-1], dict) else None
+    for block in last if isinstance(last, list) else []:
+        text = block.get("text") if isinstance(block, dict) else None
+        if isinstance(text, str) and text.startswith(CHOSE):
+            return text[len(CHOSE):].splitlines()[0]
+    return None
+
+
 def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    params = params or {}
+    if any(isinstance(t, dict) and t.get("name") == PROPOSE for t in params.get("tools") or []):
+        return [{"type": "tool_use", "id": "toolu_ways", "name": PROPOSE,
+                 "input": {"paths": [] if model == "fake-bad-ways" else WAYS}}]
+    chosen = _chosen(params)
+    if chosen is not None and model != "fake-insist":
+        return [{"type": "text", "text": f"Taking the way: {chosen}"}]
     if model == "fake-agent":
         return _agent_turn(params or {})
-    if model in ("fake-tool", "fake-two-tools"):
+    if model in ("fake-tool", "fake-two-tools", "fake-bad-ways"):
         answered = _answered(params or {})
         if answered is not None:
             return answered
     text = {"type": "text", "text": "Let me look."}
     tool = {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": TOOL_INPUT}
-    if model in ("fake-tool", "fake-insist", "fake-fails-after", "fake-500-message"):
+    if model in ("fake-tool", "fake-insist", "fake-fails-after", "fake-500-message",
+                 "fake-bad-ways"):
         return [text, tool]
     if model == "fake-two-tools":
         second = {"type": "tool_use", "id": "toolu_02", "name": "get_time", "input": {"tz": "CET"}}
@@ -168,7 +194,10 @@ async def messages(request: Request) -> Response:
         error = {"type": "invalid_request_error", "message": "bad request"}
         return JSONResponse({"type": "error", "error": error}, status_code=400)
     if model == "fake-500-message" and _answered(params) is not None:
-        reply = _message(model, [{"type": "text", "text": "This is not an answer."}])
+        offered = any(isinstance(t, dict) and t.get("name") == PROPOSE
+                      for t in params.get("tools") or [])
+        reply = _message(model, _content("fake-tool", params) if offered else [
+            {"type": "text", "text": "This is not an answer."}])
         return JSONResponse(reply, status_code=500)
     if model == "fake-fails-after" and _answered(params) is not None:
         error = {"type": "api_error", "message": "overloaded"}

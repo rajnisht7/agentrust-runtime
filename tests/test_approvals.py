@@ -51,19 +51,29 @@ def gated(upstream: str, openai_upstream: str, tmp_path: pathlib.Path) -> Iterat
         stop()
 
 
-def answering(path: pathlib.Path, *answers: tuple[bool, str | None],
+def answering(path: pathlib.Path, *answers: tuple[Any, Any],
               delay: float = 0.0) -> threading.Thread:
-    """Answer the asks as they come, in order, each with (allow, remember)."""
+    """Answer the asks as they come, in order, each with (allow, remember);
+    (False, "explore") denies and asks for other ways, ("choose", n or None)
+    answers the next list of ways."""
 
     def go() -> None:
         done: set[str] = set()
         deadline = time.monotonic() + 20
-        for allow, remember in answers:
+        for first, second in answers:
             while time.monotonic() < deadline:
-                open_ = [e["ask"] for e in asks.waiting(path) if e["ask"] not in done]
+                if first == "choose":
+                    open_ = [e["ways"] for e in asks.ways(path) if e["ways"] not in done]
+                else:
+                    open_ = [e["ask"] for e in asks.waiting(path) if e["ask"] not in done]
                 if open_:
                     time.sleep(delay)
-                    asks.answer(path, open_[0], allow, remember)
+                    if first == "choose":
+                        asks.choose(path, open_[0], second)
+                    elif second == "explore":
+                        asks.answer(path, open_[0], False, explore=True)
+                    else:
+                        asks.answer(path, open_[0], first, second)
                     done.add(open_[0])
                     break
                 time.sleep(0.02)
@@ -819,3 +829,293 @@ def test_a_failed_call_to_go_on_is_never_the_answer(gated):
     assert message.content[-1].text.startswith("Not approved: get_weather")
     _, failed = run.calls()
     assert (failed["body"]["status"], failed["body"]["error"]) == (500, True)
+
+
+# ── Exploring other ways ─────────────────────────────────────────────────────
+
+
+def _ways(run: Run) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return ([b for b in run.blocks if b["kind"] == "alternatives"],
+            [b for b in run.blocks if b["kind"] == "path_choice"])
+
+
+DENIED = "Not approved: get_weather (the person approving this run's actions denied it)."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_person_explores_other_ways_and_chooses_one(gated, stream):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"), ("choose", 0))
+    client = _sdk(url)
+    params = {"model": "fake-tool", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    before = len(fake_model.RECEIVED)
+    if stream:
+        with client.messages.stream(**params) as s:
+            message = s.get_final_message()
+    else:
+        message = client.messages.create(**params)
+    # The agent gets the denial, then the model going on the chosen way.
+    assert [b.text for b in message.content] == [
+        "Let me look.", DENIED, "Taking the way: Use the forecast"]
+    first, exploring, going_on = run.calls()
+    [approval] = _approvals(run)
+    [listed], [choice] = _ways(run)
+    commit = Committer(run.commitment_key)
+    assert approval["body"]["explore"] is True
+    assert exploring["body"]["explores"] == block_digest(first)
+    assert exploring["parents"] == [block_digest(approval)]
+    assert listed["body"] == {"explored": block_digest(exploring), "paths": [
+        {"title": commit.bytes(w["title"].encode()), "plan": commit.bytes(w["plan"].encode()),
+         "tools": w["tools"]} for w in fake_model.WAYS]}
+    assert listed["parents"] == [block_digest(exploring)]
+    assert choice["body"] == {"approver": "local-user", "alternatives": block_digest(listed),
+                              "decision": "chosen", "index": 0}
+    assert going_on["body"]["continues"] == block_digest(first)
+    assert going_on["parents"] == [block_digest(choice)]
+    # What the gateway asked: for ways through its own tool, forced; then to go
+    # on with the chosen way, stated after the denial.
+    [_, (_, _, asking), (_, _, following)] = fake_model.RECEIVED[before:]
+    asked, went = json.loads(asking), json.loads(following)
+    assert [t["name"] for t in asked["tools"]][-1] == "agentrust_propose_paths"
+    assert asked["tool_choice"] == {"type": "tool", "name": "agentrust_propose_paths"}
+    assert asked["messages"][-1]["content"][-1]["text"].startswith(
+        "The person approving this run's actions did not approve that.")
+    assert went["messages"][-1]["content"] == [
+        {"type": "tool_result", "tool_use_id": "toolu_01", "content": DENIED, "is_error": True},
+        {"type": "text", "text": "The person approving this run's actions chose this way: "
+                                 "Use the forecast\nPlan: 1. Call get_forecast for Paris.\n"
+                                 "2. Summarise it.\nGo on with it."}]
+    assert "tool_choice" not in went and [t["name"] for t in went.get("tools", [])] == []
+    # The person saw the ways as the model wrote them, and the gateway's answer.
+    entries = asks.read(path)[0]
+    [ways] = [e for e in entries if "ways" in e]
+    assert ways["paths"] == fake_model.WAYS and ways["call"] == block_digest(first)
+    assert [e for e in entries if "chosen" in e] == [
+        {"chosen": ways["ways"], "path": 0, "by": "local-user", "choice": block_digest(choice)}]
+    assert run.verify()["classification"] == "verified"
+
+
+def test_explore_all_explores_every_denial(gated):
+    url, run, _, path = gated(explore_all=True)
+    answering(path, (False, None), ("choose", 1))
+    message = _sdk(url).messages.create(model="fake-tool", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.content[-1].text == "Taking the way: Ask the user"
+    [approval] = _approvals(run)
+    assert "explore" not in approval["body"]  # the contract asked, not the person
+    assert [c["body"].get("explores") is not None for c in run.calls()] == [False, True, False]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_declining_every_way_ends_the_turn(gated, stream):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"), ("choose", None))
+    client = _sdk(url)
+    params = {"model": "fake-tool", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    if stream:
+        with client.messages.stream(**params) as s:
+            message = s.get_final_message()
+    else:
+        message = client.messages.create(**params)
+    assert [b.text for b in message.content] == ["Let me look.", DENIED]
+    assert message.stop_reason == "end_turn"
+    assert len(run.calls()) == 2  # asked for ways, never to go on
+    [_], [choice] = _ways(run)
+    assert (choice["body"]["approver"], choice["body"]["decision"]) == ("local-user", "declined")
+
+
+def test_no_choice_in_time_declines(gated):
+    url, run, _, path = gated(timeout_seconds=2)
+    answering(path, (False, "explore"))
+    message = _sdk(url).messages.create(model="fake-tool", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.content[-1].text == DENIED
+    [_], [choice] = _ways(run)
+    assert choice["body"] == {"approver": "timeout", "alternatives": choice["parents"][0],
+                              "decision": "declined"}
+    assert asks.ways(path) == []
+
+
+def test_the_chosen_ways_actions_are_held_too(gated):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"), ("choose", 0), (True, None))
+    message = _sdk(url).messages.create(model="fake-insist", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.stop_reason == "tool_use" and message.content[-1].type == "tool_use"
+    approvals = _approvals(run)
+    assert [a["body"]["decision"] for a in approvals] == ["rejected", "approved"]
+    going_on = run.calls()[2]
+    assert approvals[1]["body"]["approves"] == block_digest(going_on)
+    assert _granted(path)[0]["granted"] == block_digest(approvals[1])
+
+
+def test_no_usable_ways_and_the_model_just_goes_on(gated):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"))
+    message = _sdk(url).messages.create(model="fake-bad-ways", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.content[-1].text == "Going on without it. " + DENIED
+    first, exploring, going_on = run.calls()
+    [approval] = _approvals(run)
+    assert exploring["body"]["explores"] == block_digest(first)
+    assert _ways(run) == ([], [])  # nothing to choose from
+    assert going_on["parents"] == [block_digest(approval)]  # after the denial itself
+
+
+def test_a_failed_call_for_ways_falls_back_to_going_on(gated):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"))
+    message = _sdk(url).messages.create(model="fake-fails-after", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.content[-1].text == DENIED
+    _, exploring, going_on = run.calls()
+    assert (exploring["body"]["error"], going_on["body"]["error"]) == (True, True)
+
+
+def test_a_client_that_leaves_while_choosing_leaves_a_signed_decline(gated):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"))
+    with pytest.raises(httpx.ReadTimeout):
+        _anthropic_timeout(url, 2.5)
+    deadline = time.monotonic() + 10
+    while not _ways(run)[1] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    [choice] = _ways(run)[1]
+    assert (choice["body"]["approver"], choice["body"]["decision"]) == ("shutdown", "declined")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_completions_explore_and_choose(gated, stream):
+    url, run, _, path = gated()
+    answering(path, (False, "explore"), ("choose", 0))
+    client = _openai(url)
+    params = {"model": "gpt-tool", "messages": [{"role": "user", "content": "hi"}]}
+    before = len(fake_openai.RECEIVED)
+    if stream:
+        with client.chat.completions.stream(**params) as s:
+            choice = s.get_final_completion().choices[0]
+    else:
+        choice = client.chat.completions.create(**params).choices[0]
+    assert choice.message.content == f"Let me look.\n\n{DENIED}\n\nTaking the way: Use the forecast"
+    assert choice.finish_reason == "stop"
+    asked = json.loads(fake_openai.RECEIVED[before + 1][2])
+    assert asked["tool_choice"] == {"type": "function",
+                                    "function": {"name": "agentrust_propose_paths"}}
+    went = json.loads(fake_openai.RECEIVED[before + 2][2])
+    assert went["messages"][-1]["role"] == "user"
+    assert went["messages"][-1]["content"].startswith(
+        "The person approving this run's actions chose this way: Use the forecast")
+    assert len(run.calls()) == 3 and run.verify()["classification"] == "verified"
+
+
+def test_with_thinking_the_tool_for_ways_is_offered_not_forced():
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
+
+    request = json.dumps({"model": "m", "max_tokens": 9, "thinking": {
+        "type": "enabled", "budget_tokens": 1024}, "tools": [{"name": "get_weather"}],
+        "messages": [{"role": "user", "content": "hi"}]}).encode()
+    asking = json.loads(MessagesAdapter().exploration(
+        request, {"content": REPLY}, {0: "Not approved."}) or b"null")
+    assert asking["tool_choice"] == {"type": "auto"}
+    assert [t["name"] for t in asking["tools"]] == ["get_weather", "agentrust_propose_paths"]
+
+
+@pytest.mark.parametrize("given, expected", [
+    ({"paths": [{"title": " T ", "plan": " P ", "tools": ["a", "a", "b"]}]},
+     [{"title": "T", "plan": "P", "tools": ["a", "b"]}]),
+    ({"paths": []}, None),
+    ({"paths": [{"title": "", "plan": "P", "tools": []}]}, None),
+    ({"paths": [{"title": "T", "plan": "P", "tools": [1]}]}, None),
+    ({"paths": [{"title": "T", "plan": "P"}]}, None),
+    ({"paths": [{"title": "T", "plan": "P", "tools": []}] * 9}, None),
+    ("not an object", None),
+])
+def test_only_well_formed_ways_are_taken(given, expected):
+    from agentrust_runtime.model_gateway import explore
+
+    assert explore.paths(given) == expected
+
+
+def test_choices_are_checked_and_the_first_counts(tmp_path):
+    path = tmp_path / "approvals.jsonl"
+    asks.create(path)
+    asks.append(path, {"ways": "w1", "edge": "model-gateway", "call": "c",
+                       "until": time.time() + 60, "paths": fake_model.WAYS})
+    with pytest.raises(ValueError):
+        asks.choose(path, "w1", 2)
+    with pytest.raises(ValueError):
+        asks.choose(path, "w1", True)  # type: ignore[arg-type]
+    assert asks.choose(path, "nope", 0) is False
+    assert asks.choose(path, "w1", 1) is True
+    assert asks.choose(path, "w1", 0) is False  # answered already
+    assert asks.ways(path) == []
+    with pytest.raises(ValueError):
+        asks.answer(path, "any", True, explore=True)
+
+
+def test_ways_from_a_failed_call_are_never_offered(gated):
+    """An upstream failing with a body that looks like ways: none is shown."""
+    url, run, _, path = gated()
+    answering(path, (False, "explore"))
+    message = _sdk(url).messages.create(model="fake-500-message", max_tokens=64,
+                                        messages=[{"role": "user", "content": "hi"}])
+    assert message.content[-1].text == DENIED
+    assert _ways(run) == ([], []) and [e for e in asks.read(path)[0] if "ways" in e] == []
+
+
+def _choosing(tmp_path: pathlib.Path, *written: dict[str, Any]) -> tuple[Run, Any]:
+    """The gate waiting for a choice among fake_model.WAYS, the answers file
+    holding *written* (each with "choose" set to the list's id, unless it names
+    another) once it waits."""
+    import asyncio
+
+    run = Run(tmp_path)
+    path = tmp_path / "approvals.jsonl"
+    asks.create(path)
+    gate = Gate(Rules(timeout_seconds=5), path, run.edge)
+    call = run.edge.record(b"{}", b"{}", Observation(model="m"))
+
+    def write() -> None:
+        deadline = time.monotonic() + 5
+        while not asks.ways(path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        ways = asks.ways(path)[0]["ways"]
+        for entry in written:
+            asks.append(path, {"choose": ways, **entry})
+
+    threading.Thread(target=write, daemon=True).start()
+    return run, asyncio.run(gate.choose(call, "sha256:" + "a" * 64, fake_model.WAYS))
+
+
+def test_the_gate_takes_the_first_well_formed_choice(tmp_path):
+    _, (index, _) = _choosing(tmp_path, {"path": True}, {"path": -1}, {"path": "1"},
+                              {"path": 1}, {"path": 0})
+    assert index == 1
+
+
+def test_a_choice_of_a_path_not_listed_declines(tmp_path):
+    run, (index, digest) = _choosing(tmp_path, {"path": 7})
+    assert index is None
+    [choice] = [b for b in run.blocks if b["kind"] == "path_choice"]
+    assert (choice["body"]["approver"], choice["body"]["decision"]) == ("local-user", "declined")
+    assert block_digest(choice) == digest
+
+
+def test_only_the_gateways_own_tool_proposes_ways():
+    from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
+    from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
+
+    ways = {"paths": fake_model.WAYS}
+    other = {"content": [{"type": "tool_use", "id": "t", "name": "get_weather", "input": ways}]}
+    assert MessagesAdapter().proposed(json.dumps(other).encode()) is None
+    chat = {"object": "chat.completion", "choices": [{"index": 0, "message": {
+        "role": "assistant", "tool_calls": [{"id": "c", "type": "function", "function": {
+            "name": "get_weather", "arguments": json.dumps(ways)}}]}}]}
+    assert ChatCompletionsAdapter().proposed(json.dumps(chat).encode()) is None
+
+
+def test_a_choice_for_another_list_is_not_this_ones(tmp_path):
+    _, (index, _) = _choosing(tmp_path, {"choose": "another", "path": 0}, {"path": 1})
+    assert index == 1

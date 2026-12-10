@@ -9,8 +9,9 @@ line, only ever appended to:
   ``input`` are what the model asked for, as it asked: kept here, for the person
   deciding, and never in the record, which holds commitments only.
 - ``{"answer": id, "allow": bool}``, optionally ``"remember": "action"`` (allow
-  this same action again in this run) or ``"tool"`` (allow this tool again):
-  written by the dashboard or ``agentrust approve``.
+  this same action again in this run) or ``"tool"`` (allow this tool again), or,
+  on a denial, ``"explore": true`` (ask the model for other ways): written by the
+  dashboard or ``agentrust approve``.
 - ``{"closed": id, "allow": bool, "by": who, "approval": digest}``: the gateway
   signed its answer. ``by`` is ``local-user``, ``timeout``, ``remembered`` or
   ``shutdown``.
@@ -18,6 +19,13 @@ line, only ever appended to:
   (a person, or a remembered answer): the tool as the model named it and the
   commitment to its arguments, before the agent gets it. cMCP refuses a call no
   grant covers.
+- ``{"ways": id, "edge", "call", "paths", "until"}``: after a person denied every
+  action of model call ``call``, the model proposed other ways; each path is
+  ``{"title", "plan", "tools"}`` as the model wrote it. The gateway waits for a
+  choice until ``until``.
+- ``{"choose": id, "path": index or null}``: a person chose a path, or none.
+- ``{"chosen": id, "path": index or null, "by": who, "choice": digest}``: the
+  gateway signed the choice (``by`` as for ``closed``; null when declined).
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
 
 In the quick tier the agent runs as the same user and could write here too; the
@@ -94,18 +102,53 @@ def waiting(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]
             if ask not in settled and isinstance(e.get("until"), (int, float)) and e["until"] > now]
 
 
-def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None) -> bool:
-    """Answer *ask* if it is still open. False when nothing waits for that answer."""
+def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
+           explore: bool = False) -> bool:
+    """Answer *ask* if it is still open. False when nothing waits for that answer.
+    *explore*, on a denial: ask the model for other ways."""
     if remember is not None and remember not in REMEMBER:
         raise ValueError(f"remember is one of {', '.join(REMEMBER)}")
     if remember is not None and not allow:
         raise ValueError("only an allowed action can be remembered")
+    if explore and allow:
+        raise ValueError("only a denied action can be explored")
     if ask not in {e["ask"] for e in waiting(path)}:
         return False
     entry: dict[str, Any] = {"answer": ask, "allow": allow}
     if remember is not None:
         entry["remember"] = remember
+    if explore:
+        entry["explore"] = True
     append(path, entry)
+    return True
+
+
+def ways(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]]:
+    """The lists of ways still waiting for a choice."""
+    entries, _ = read(path)
+    now = time.time() if now is None else now
+    listed: dict[str, dict[str, Any]] = {}
+    settled: set[str] = set()
+    for entry in entries:
+        if isinstance(entry.get("ways"), str):
+            listed[entry["ways"]] = entry
+        for key in ("choose", "chosen"):
+            if isinstance(entry.get(key), str):
+                settled.add(entry[key])
+    return [e for w, e in listed.items()
+            if w not in settled and isinstance(e.get("until"), (int, float)) and e["until"] > now]
+
+
+def choose(path: pathlib.Path, ways_id: str, index: int | None) -> bool:
+    """Choose path *index* of the ways *ways_id*, or none. False when nothing
+    waits for that choice; ValueError for a path the list does not hold."""
+    open_ = {e["ways"]: e for e in ways(path)}
+    if ways_id not in open_:
+        return False
+    if index is not None and (isinstance(index, bool) or not isinstance(index, int)
+                              or not 0 <= index < len(open_[ways_id]["paths"])):
+        raise ValueError("no such path")
+    append(path, {"choose": ways_id, "path": index})
     return True
 
 

@@ -13,6 +13,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from agentrust_runtime.model_gateway import explore
 from agentrust_runtime.model_gateway.observe import (
     Action,
     Observation,
@@ -91,7 +92,8 @@ class MessagesAdapter:
         return _dumps(message)
 
     def continuation(
-        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str],
+        note: str | None = None,
     ) -> bytes | None:
         params = _object(request)
         content = reply.get("content")
@@ -111,10 +113,38 @@ class MessagesAdapter:
                                 "content": denied[position], "is_error": True})
         if not results:
             return None
+        if note is not None:
+            results.append({"type": "text", "text": note})
         params["messages"] = [*params["messages"], {"role": "assistant", "content": content},
                               {"role": "user", "content": results}]
         params.pop("stream", None)
         return _dumps(params)
+
+    def exploration(
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+    ) -> bytes | None:
+        following = self.continuation(request, reply, denied, explore.INSTRUCTION)
+        params = _object(following) if following is not None else None
+        if params is None:
+            return None
+        tools: list[Any] = params["tools"] if isinstance(params.get("tools"), list) else []
+        params["tools"] = [*tools, {"name": explore.PROPOSE, "description": explore.DESCRIPTION,
+                                    "input_schema": explore.SCHEMA}]
+        thinking = params.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") not in (None, "disabled"):
+            params["tool_choice"] = {"type": "auto"}  # a forced tool is refused with thinking
+        else:
+            params["tool_choice"] = {"type": "tool", "name": explore.PROPOSE}
+        return _dumps(params)
+
+    def proposed(self, body: bytes) -> list[dict[str, Any]] | None:
+        message = _object(body)
+        content = message.get("content") if message is not None else None
+        for block in content if isinstance(content, list) else []:
+            if (isinstance(block, dict) and block.get("type") == "tool_use"
+                    and block.get("name") == explore.PROPOSE):
+                return explore.paths(block.get("input"))
+        return None
 
     def merged(self, first: bytes, later: list[bytes]) -> bytes:
         message = _object(first)

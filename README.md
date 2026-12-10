@@ -122,6 +122,20 @@ contract's commitment. While an action waits it is not reported as
   yours explains. Streamed or not, Anthropic Messages and Chat Completions (one
   reply, `tool_calls`); otherwise the turn ends with the denial, as it does when
   you allowed some of the actions.
+- **Explore other ways**: denying, you can ask the model for other ways instead
+  (`agentrust approve RUN ASK --explore`, or Explore in the dashboard); with
+  `--explore-all` (`Approvals(explore_all=True)` in code, off by default) every
+  action you deny is explored. The gateway asks the model, through a tool of its
+  own (`agentrust_propose_paths`, forced; only offered when extended thinking is
+  on), for 2 to 5 ways, each a title, a plan and the tools it would use, and
+  nothing runs while you read them (`agentrust approve RUN` lists them). Choose
+  one (`--choose N`) and the model goes on with it in the same turn, every action
+  of it held for you again; choose none (`--choose none`), or let the time run
+  out, and the turn ends with the denial. If no usable ways come back, the model
+  simply goes on, as after a plain denial. Signed: the call asking for ways
+  (`explores`), the ways (`alternatives`, commitments to their texts) and your
+  choice (`path_choice`); trace-spec's `exploration_invalid` flags any of them
+  no denial or choice of yours explains, and `path_chosen` notes the way taken.
 - **No answer** within `--approval-timeout` is a denial. A request that ends
   while it waits (the agent stopped, the run ended) is denied as `shutdown`.
   Neither asks the model to go on: only a person's denial does.

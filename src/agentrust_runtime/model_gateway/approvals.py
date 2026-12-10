@@ -56,6 +56,8 @@ class Denials:
     texts: dict[int, str] = field(default_factory=dict)
     #: By position: the approval, when a person denied it (not a timeout or shutdown).
     by_person: dict[int, str] = field(default_factory=dict)
+    #: Whether a person denying asked for other ways.
+    explore: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,8 @@ class Rules:
     deny_limit: int | None = None
     guidance: dict[str, Guidance] = field(default_factory=dict)
     default_guidance: Guidance | None = None
+    #: Every action a person denies is explored.
+    explore_all: bool = False
 
     @classmethod
     def load(cls, path: pathlib.Path) -> Rules:
@@ -83,6 +87,7 @@ class Rules:
             guidance={tool: Guidance(g["text"], g["commitment"])
                       for tool, g in data.get("guidance", {}).items()},
             default_guidance=guide(data.get("default_guidance")),
+            explore_all=data.get("explore_all") is True,
         )
 
     def guide(self, tool: str) -> Guidance | None:
@@ -109,6 +114,7 @@ class Gate:
         self._clock = clock
         self._offset = 0
         self._answers: dict[str, dict[str, Any]] = {}
+        self._choices: dict[str, int | None] = {}  # ways -> the path a person chose
         # What a person said to allow again: (tool, args commitment) or tool,
         # mapped to the approval that said so.
         self._actions: dict[tuple[str, str], str] = {}
@@ -126,6 +132,42 @@ class Gate:
         """Whether to ask the model to go on: a person denied every action the
         call asked for, and the run was not stopped."""
         return bool(tools) and self.stopped is None and len(denials.by_person) == len(tools)
+
+    async def choose(self, call: Recorded, alternatives: str, paths: list[dict[str, Any]]
+                     ) -> tuple[int | None, str]:
+        """Wait for a person to choose one of *paths* (the ways signed as
+        *alternatives*, for model call *call*), or none; sign the choice.
+        Returns the path chosen (None: declined) and the choice's digest."""
+        ways = secrets.token_hex(8)
+        until = self._clock() + self.rules.timeout_seconds
+        asks.append(self.asks_path, {"ways": ways, "edge": "model-gateway", "call": call.digest,
+                                     "paths": paths, "until": round(until, 3)})
+        try:
+            while True:
+                self._read()
+                if ways in self._choices:
+                    given = self._choices[ways]
+                    index = given if given is not None and given < len(paths) else None
+                    by = PERSON
+                    break
+                if self._clock() >= until:
+                    index, by = None, TIMEOUT
+                    break
+                await asyncio.sleep(self.POLL_SECONDS)
+        except BaseException:
+            # The request ended first: the ways are declined, so none is left unanswered.
+            try:
+                self._chose(ways, alternatives, SHUTDOWN, None)
+            except Exception:
+                logger.exception("approvals: could not sign a shutdown choice")
+            raise
+        digest = await asyncio.to_thread(self._chose, ways, alternatives, by, index)
+        return index, digest
+
+    def _chose(self, ways: str, alternatives: str, by: str, index: int | None) -> str:
+        digest = self.edge.choose(alternatives, by, index)
+        asks.append(self.asks_path, {"chosen": ways, "path": index, "by": by, "choice": digest})
+        return digest
 
     async def answer(self, call: Recorded, tools: list[RequestedTool]) -> Denials:
         """Answer each held action of *call*, signing each answer. Returns the
@@ -156,15 +198,16 @@ class Gate:
                     given = self._answers.get(ask)
                     if given is not None:
                         allow, by, remember = given["allow"] is True, PERSON, given["remember"]
+                        explore = given["explore"]
                     elif now >= until:
-                        allow, by, remember = False, TIMEOUT, None
+                        allow, by, remember, explore = False, TIMEOUT, None, False
                     else:
                         continue
                     # Out of pending first: once its answer is being signed, a
                     # cancellation must not sign a second one.
                     del pending[ask]
                     await asyncio.to_thread(
-                        self._settle, call, ask, i, tool, allow, by, remember, denied)
+                        self._settle, call, ask, i, tool, allow, by, remember, denied, explore)
                 if pending:
                     await asyncio.sleep(self.POLL_SECONDS)
         except BaseException:
@@ -184,11 +227,12 @@ class Gate:
 
     def _settle(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
-        remember: Any, denied: Denials,
+        remember: Any, denied: Denials, explore: bool = False,
     ) -> None:
         guide = None if allow else self.rules.guide(tool.name)
+        explore = explore and not allow and by == PERSON
         digest = self.edge.approve(call, index, allow=allow, approver=by,
-                                   guidance=guide.commitment if guide else None)
+                                   guidance=guide.commitment if guide else None, explore=explore)
         asks.append(self.asks_path, {"closed": ask, "allow": allow, "by": by, "approval": digest})
         if allow:
             self._granted(call, index, digest)
@@ -196,6 +240,7 @@ class Gate:
             denied.texts[index] = _denial(tool.name, by, self.rules.timeout_seconds, guide)
             if by == PERSON:
                 denied.by_person[index] = digest
+                denied.explore = denied.explore or explore
         with self._lock:
             if allow:
                 if remember == "action":
@@ -229,7 +274,14 @@ class Gate:
                 self._answers[ask] = {
                     "allow": entry["allow"],
                     "remember": remember if remember in asks.REMEMBER and entry["allow"] else None,
+                    "explore": entry.get("explore") is True and not entry["allow"],
                 }
+            ways = entry.get("choose")
+            path = entry.get("path")
+            if isinstance(ways, str) and ways not in self._choices and (
+                    path is None or (isinstance(path, int) and not isinstance(path, bool)
+                                     and path >= 0)):
+                self._choices[ways] = path
 
 
 def _denial(tool: str, by: str, timeout: int, guide: Guidance | None) -> str:

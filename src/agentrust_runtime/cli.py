@@ -60,6 +60,9 @@ def main(argv: list[str] | None = None) -> int:
     start.add_argument("--approval-alias", action="append", metavar="ASKED=CARRIED",
                        help="the name cMCP carries a tool under, for a model name that differs "
                             "beyond the usual rule; repeatable")
+    start.add_argument("--explore-all", action="store_true",
+                       help="explore every action a person denies: the model proposes other "
+                            "ways and the person chooses one")
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
     host = sub.add_parser("host", help="run an agent for other runs: each task handed over "
@@ -89,10 +92,15 @@ def main(argv: list[str] | None = None) -> int:
     answer = sub.add_parser("approve", help="list the actions a run holds for a person, or "
                             "answer one")
     answer.add_argument("run_dir", type=pathlib.Path, help="the run's directory")
-    answer.add_argument("ask", nargs="?", help="the ask to answer; omitted, list what waits")
+    answer.add_argument("ask", nargs="?",
+                        help="the ask (or list of ways) to answer; omitted, list what waits")
     answer.add_argument("--deny", action="store_true", help="deny it (the default is to allow)")
     answer.add_argument("--remember", choices=asks.REMEMBER,
                         help="allow this same action, or this tool, again for the rest of the run")
+    answer.add_argument("--explore", action="store_true",
+                        help="deny it and have the model propose other ways to choose from")
+    answer.add_argument("--choose", metavar="N",
+                        help="for a list of ways: the path to take, by its number, or none")
 
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
@@ -148,7 +156,8 @@ def _run(args: argparse.Namespace) -> int:
 def _approvals(args: argparse.Namespace) -> Approvals | None:
     given = [args.approval_except, args.deny_limit, args.deny_guidance, args.approval_alias]
     if not args.approvals:
-        if any(v is not None for v in given) or args.approval_timeout != 300:
+        if any(v is not None for v in given) or args.approval_timeout != 300 or (
+                args.explore_all):
             raise ValueError("the approval options go with --approvals")
         return None
     guidance = _pairs("--deny-guidance", args.deny_guidance, "TOOL=TEXT")
@@ -159,6 +168,7 @@ def _approvals(args: argparse.Namespace) -> Approvals | None:
         guidance={tool: text for tool, text in guidance.items() if tool != "*"},
         default_guidance=guidance.get("*"),
         aliases=_pairs("--approval-alias", args.approval_alias, "ASKED=CARRIED"),
+        explore_all=args.explore_all,
     )
 
 
@@ -178,7 +188,7 @@ def _approve(args: argparse.Namespace) -> int:
         print(f"agentrust: {args.run_dir} holds no actions for approval", file=sys.stderr)
         return 2
     if args.ask is None:
-        if args.deny or args.remember:
+        if args.deny or args.remember or args.explore or args.choose is not None:
             print("agentrust: name the ask to answer", file=sys.stderr)
             return 2
         import time
@@ -188,16 +198,41 @@ def _approve(args: argparse.Namespace) -> int:
             shown = json.dumps(entry.get("input"), ensure_ascii=False)
             print(f"{entry['ask']}  {entry.get('tool')}  {shown}  "
                   f"({round(entry['until'] - now)} s left)")
+        for entry in asks.ways(path, now):
+            print(f"{entry['ways']}  other ways ({round(entry['until'] - now)} s left); "
+                  "choose with --choose N, or --choose none")
+            for n, way in enumerate(entry["paths"]):
+                print(f"  {n}. {way['title']}  [{', '.join(way['tools'])}]")
+                for line in str(way["plan"]).splitlines():
+                    print(f"       {line}")
         return 0
+    if args.choose is not None:
+        if args.deny or args.remember or args.explore:
+            print("agentrust: --choose answers a list of ways on its own", file=sys.stderr)
+            return 2
+        try:
+            index = None if args.choose == "none" else int(args.choose)
+            done = asks.choose(path, args.ask, index)
+        except (OSError, ValueError) as exc:
+            print(f"agentrust: {exc}", file=sys.stderr)
+            return 2
+        if not done:
+            print(f"agentrust: no list of ways {args.ask} waits for a choice", file=sys.stderr)
+            return 1
+        print(f"agentrust: {'declined' if index is None else f'chose path {index} of'} "
+              f"{args.ask}", file=sys.stderr)
+        return 0
+    allow = not (args.deny or args.explore)
     try:
-        done = asks.answer(path, args.ask, not args.deny, args.remember)
+        done = asks.answer(path, args.ask, allow, args.remember, explore=args.explore)
     except (OSError, ValueError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return 2
     if not done:
         print(f"agentrust: nothing waits for an answer to {args.ask}", file=sys.stderr)
         return 1
-    print(f"agentrust: {'denied' if args.deny else 'allowed'} {args.ask}", file=sys.stderr)
+    said = "allowed" if allow else "denied, exploring other ways for" if args.explore else "denied"
+    print(f"agentrust: {said} {args.ask}", file=sys.stderr)
     return 0
 
 

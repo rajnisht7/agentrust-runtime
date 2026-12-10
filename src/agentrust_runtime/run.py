@@ -104,7 +104,10 @@ class Approvals:
     per tool, the text the agent gets back with a denial, so it can take another
     way; *default_guidance* for a tool without its own. Each text's salted
     commitment is signed into the contract. *aliases*: a name the model uses
-    mapped to the name cMCP carries the call under.
+    mapped to the name cMCP carries the call under. *explore_all*: every action
+    a person denies is explored: the model proposes other ways, the person
+    chooses one, and the model goes on with it (without it, a person may still
+    ask for that when denying).
     """
 
     timeout_seconds: int = 300
@@ -113,6 +116,7 @@ class Approvals:
     guidance: Mapping[str, str] = field(default_factory=dict)
     default_guidance: str | None = None
     aliases: Mapping[str, str] = field(default_factory=dict)
+    explore_all: bool = False
 
 
 @dataclass
@@ -208,7 +212,7 @@ def _with_approvals(
             raise RunError("guidance in a contract is a commitment the gateway cannot send: "
                            "give its text as the approvals' guidance instead")
         return template, {k: given[k] for k in ("timeout_seconds", "except", "deny_limit",
-                                                "aliases") if k in given}
+                                                "aliases", "explore_all") if k in given}
     if "approvals" in template:
         raise RunError('give approvals once: as approvals, or as the contract\'s "approvals"')
     signed: dict[str, Any] = {"timeout_seconds": approvals.timeout_seconds}
@@ -234,6 +238,8 @@ def _with_approvals(
         rules["default_guidance"] = kept_default
     if approvals.aliases:
         signed["aliases"] = rules["aliases"] = dict(approvals.aliases)
+    if approvals.explore_all:
+        signed["explore_all"] = rules["explore_all"] = True
     return {**template, "approvals": signed}, rules
 
 

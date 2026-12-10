@@ -124,12 +124,25 @@ class Adapter(Protocol):
         ...
 
     def continuation(
-        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str],
+        note: str | None = None,
     ) -> bytes | None:
         """The request again, followed by *reply* (a complete response) and, for
         each action it asked for, a tool result saying it was not approved (its
-        text in *denied*, by position); not streamed. None when that cannot be
-        built (an action with no id, a form without one reply)."""
+        text in *denied*, by position), then *note* from the user if given; not
+        streamed. None when that cannot be built (an action with no id, a form
+        without one reply)."""
+        ...
+
+    def exploration(
+        self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+    ) -> bytes | None:
+        """As continuation(), asking the model to propose other ways through the
+        gateway's own tool (explore.PROPOSE), added to the tools it has."""
+        ...
+
+    def proposed(self, body: bytes) -> list[dict[str, Any]] | None:
+        """The ways a complete response proposed through explore.PROPOSE, or None."""
         ...
 
     def merged(self, first: bytes, later: list[bytes]) -> bytes:
