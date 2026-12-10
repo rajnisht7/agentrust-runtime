@@ -356,3 +356,49 @@ group("kept content read in parts", () => {
     expect(mergeKept(NOTHING_KEPT, NOTHING_KEPT).any).toBe(false);
   });
 });
+
+group("exploring other ways, read", () => {
+  const text = (s: string) => new TextEncoder().encode(s);
+  const block = (kind: string, body: object, parents: string[] = []) =>
+    ({ kind, edge: "model-gateway", seq: 0, prev: null, parents, t: { observed_at: 0 }, body }) as unknown as Block;
+  const ways = block("alternatives", { explored: "sha256:x", paths: [
+    { title: "t0", plan: "p0", tools: ["search"] }, { title: "t1", plan: "p1", tools: [] }] });
+  const ctx = (values: [string, string][]): Context => ({
+    kept: { values: new Map(values.map(([c, s]) => [c, text(s)])), rejected: 0, any: true }, available: true,
+    byDigest: new Map([["sha256:ways", ways]]), askedBy: new Map(), modelEdge: true });
+  const all = ctx([["t0", "Use the forecast"], ["p0", "1. Ask.\n2. Sum up."], ["t1", "Ask the user"], ["p1", "Ask."]]);
+
+  it("names the ways by their checked titles, and the one chosen", () => {
+    expect(summary(ways, all)).toBe("2 other ways proposed: Use the forecast · Ask the user");
+    expect(summary(block("path_choice", { approver: "local-user", alternatives: "sha256:ways",
+                                          decision: "chosen", index: 1 }), all)).toBe("way 1 chosen: Ask the user");
+  });
+
+  it("a title not kept is never guessed", () => {
+    const some = ctx([["t0", "Use the forecast"]]);
+    expect(summary(ways, some)).toBeNull();
+    expect(summary(block("path_choice", { approver: "local-user", alternatives: "sha256:ways",
+                                          decision: "chosen", index: 1 }), some)).toBeNull();
+  });
+
+  it("the gateway's own calls say so", () => {
+    expect(summary(block("model_call", { model: "m", request: "r", response: "s", explores: "sha256:a" }), all))
+      .toBe("asks m for other ways, after the denial");
+    const going = block("model_call", { model: "m", request: "r", response: "s", continues: "sha256:a" });
+    const said = ctx([["s", JSON.stringify({ type: "message", content: [{ type: "text", text: "Fine." }] })]]);
+    expect(summary(going, said)).toBe("goes on after the person's answer: m answers: Fine.");
+  });
+
+  it("each way's text in the details, checked, and its tools as signed", () => {
+    const shown = lines("d", ways, all);
+    expect(shown.find((l) => l.label === "way 1")).toEqual({ label: "way 1", value: "Ask the user", source: "kept" });
+    expect(shown.find((l) => l.label === "way 0, plan")?.value).toBe("1. Ask.\n2. Sum up.");
+    expect(shown.find((l) => l.label === "way 1, tools")).toEqual({ label: "way 1, tools", value: "none", source: "signed" });
+  });
+
+  it("a denial that explores says so", () => {
+    const denied = block("approval", { approver: "local-user", approves: "sha256:a", decision: "rejected",
+                                       index: 0, tool: "search", args: "a0", explore: true });
+    expect(summary(denied, ctx([["a0", "{\"q\":1}"]]))).toBe("denied, exploring other ways: search(q: 1)");
+  });
+});

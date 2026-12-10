@@ -104,7 +104,14 @@ marks runs with actions waiting, the page counts down each one's time, and
 answered, the action is an `approved` or `denied` step; with Details on, a
 denial shows what the agent got instead, its guidance checked against the
 contract's commitment. While an action waits it is not reported as
-`approval_missing`.
+`approval_missing`. Explore, next to Allow and Deny, denies the action and has
+the model propose other ways: they open by themselves in the detail pane, each
+with its tools and plan, to Choose one or none (a row in the steps and a node in
+the graph wait for the choice too). In the record, what never ran branches off,
+dashed, where it would have: each denied action from the model call that asked
+for it, and the ways not chosen from the ways proposed; the chosen way goes on
+as the run's main line. With Details on, the ways read as the model wrote them,
+each checked against its commitment.
 
 - **Approved**: the action reaches the agent exactly as the model asked.
   `--remember action` allows the same action (tool and input) again for the rest

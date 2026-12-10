@@ -523,22 +523,41 @@ export function summary(block: Block, ctx: Context): string | null {
   }
   if (block.kind === "approval" && typeof body.tool === "string") {
     const args = value(body.args);
-    const verb = body.decision === "approved" ? "approved" : "denied";
+    const verb = body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
+      : "denied";
     if (args) return `${verb}: ${body.tool}(${compact(parse(args) ?? text(args))})`;
   }
   if (block.kind === "tool_result") {
     const result = value(body.result);
     if (result) return `${String(body.status)}: ${clip(text(result).replace(/\s+/g, " "), 160)}`;
   }
+  // The ways the model proposed, by the titles kept for them (checked).
+  const titles = (ways: Block | undefined) =>
+    (Array.isArray(ways?.body?.paths) ? (ways.body.paths as { title?: unknown }[]) : [])
+      .map((w) => value(w.title)).map((b) => (b ? clip(text(b), 80) : null));
+  if (block.kind === "alternatives") {
+    const named = titles(block);
+    if (named.length && named.every((n) => n !== null)) {
+      return `${named.length} other way${named.length === 1 ? "" : "s"} proposed: ${named.join(" · ")}`;
+    }
+  }
+  if (block.kind === "path_choice" && body.decision === "chosen" && typeof body.alternatives === "string") {
+    const title = titles(ctx.byDigest.get(body.alternatives))[Number(body.index)];
+    if (title) return `way ${String(body.index)} chosen: ${title}`;
+  }
+  if (block.kind === "model_call" && typeof body.explores === "string") {
+    return `asks ${String(body.model)} for other ways, after the denial`;
+  }
   if (block.kind === "model_call") {
+    const going = typeof body.continues === "string" ? "goes on after the person's answer: " : "";
     const asked = (Array.isArray(body.requested_tools) ? body.requested_tools : []) as { tool?: unknown; args?: unknown }[];
     const first = asked[0];
     const args = first ? value(first.args) : undefined;
-    if (first && args) return `${String(body.model)} asks for ${String(first.tool)}(${compact(parse(args) ?? text(args))})`;
+    if (first && args) return `${going}${String(body.model)} asks for ${String(first.tool)}(${compact(parse(args) ?? text(args))})`;
     const response = value(body.response);
     const answer = response ? readResponse(response) : null;
-    if (answer?.error !== undefined) return `${String(body.model)} returned an error: ${clip(answer.error, 160)}`;
-    if (answer?.text) return `${String(body.model)} answers: ${clip(answer.text.replace(/\s+/g, " "), 160)}`;
+    if (answer?.error !== undefined) return `${going}${String(body.model)} returned an error: ${clip(answer.error, 160)}`;
+    if (answer?.text) return `${going}${String(body.model)} answers: ${clip(answer.text.replace(/\s+/g, " "), 160)}`;
   }
   return null;
 }

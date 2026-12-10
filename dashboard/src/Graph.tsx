@@ -493,10 +493,12 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     // from the model call that asked for it; the ways not chosen, from the ways
     // the model proposed. The chosen way goes on as the run's main line.
     const never: FlowNode[] = [];
-    const ghost = (id: string, from: string, at: Node, label: ReactNode) => {
+    const ghost = (id: string, from: string, at: Node, label: ReactNode, title: string) => {
       never.push({
         id, position: { x: xOf(at.rank), y: at.lane * Y + Y / 2 }, draggable: false, selectable: true,
-        data: { label: <div className="text-left text-[11px] leading-tight text-neutral-500" data-testid="graph-never">{label}</div> },
+        // One line, so it stays clear of the lane below; the rest on hover.
+        data: { label: <div className="truncate text-left text-[11px] leading-tight text-neutral-500" title={title}
+                            data-testid="graph-never">{label}</div> },
         style: { width: BOX_WIDTH, border: "2px dashed #a3a3a3", background: "transparent", zIndex: 1001 },
       });
       if (placed.has(from)) {
@@ -507,9 +509,9 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       if (n.missing) continue;
       const body = n.block.body ?? {};
       if (n.block.kind === "approval" && body.decision === "rejected" && typeof body.approves === "string") {
-        ghost(`never:${n.digest}`, body.approves, n, (
-          <><div className="font-semibold">never run</div><div className="truncate">{String(body.tool ?? "an action")} (denied)</div></>
-        ));
+        const what = `${String(body.tool ?? "an action")} (denied)`;
+        ghost(`never:${n.digest}`, body.approves, n, <><span className="font-semibold">never run:</span> {what}</>,
+              `Never run: ${what}. The person denied it, so the agent never received it.`);
       }
       if (n.block.kind === "alternatives" && Array.isArray(body.paths)) {
         const choice = within.find((m) => !m.missing && m.block.kind === "path_choice" && m.block.body?.alternatives === n.digest);
@@ -517,12 +519,10 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         const chosen = choice.block.body?.decision === "chosen" ? choice.block.body.index : null;
         const left = (body.paths as { tools?: unknown }[]).map((w, i) => [i, w] as const).filter(([i]) => i !== chosen);
         if (!left.length) continue;
-        ghost(`never:${n.digest}`, n.digest, n, (
-          <><div className="font-semibold">never run</div>
-            {left.map(([i, w]) => (
-              <div key={i} className="truncate">way {i}{Array.isArray(w.tools) && w.tools.length ? `: ${w.tools.join(", ")}` : ""}</div>
-            ))}</>
-        ));
+        const ways = left.map(([i]) => `way ${i}`).join(" · ");
+        const tools = left.map(([i, w]) => `way ${i}: ${Array.isArray(w.tools) && w.tools.length ? w.tools.join(", ") : "no tools"}`);
+        ghost(`never:${n.digest}`, n.digest, n, <><span className="font-semibold">never run:</span> {ways}</>,
+              `Never run, not chosen: ${tools.join("; ")}`);
       }
     }
     // Ways waiting for a choice, under the ways the model proposed (the last such block).
