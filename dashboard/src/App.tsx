@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Ask } from "./asks";
+import { waitingWords, type Ask, type Ways } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
@@ -26,6 +26,8 @@ interface Summary {
   process?: "gone" | "held" | "unknown";
   /** A run that holds actions for a person: how many wait for an answer now. */
   waiting?: number;
+  /** Lists of other ways waiting for a person's choice. */
+  choosing?: number;
 }
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
@@ -43,7 +45,7 @@ export function App() {
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
   const [expanded, setExpanded] = useExpanded();
-  const { run: live, asks } = useLiveRun(opened ? null : selected);
+  const { run: live, asks, ways } = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
 
   useEffect(() => {
@@ -62,9 +64,10 @@ export function App() {
     const timer = setInterval(() => setNow(performance.now()), 5000);
     return () => clearInterval(timer);
   }, [unfinished]);
-  const waitingRuns = (runs ?? []).filter((r) => (r.waiting ?? 0) > 0);
+  const waitingRuns = (runs ?? []).filter((r) => (r.waiting ?? 0) + (r.choosing ?? 0) > 0);
   const waiting = waitingRuns.reduce((n, r) => n + (r.waiting ?? 0), 0);
-  useNotifyOnMore(waiting);
+  const choosing = waitingRuns.reduce((n, r) => n + (r.choosing ?? 0), 0);
+  useNotifyOnMore(waiting + choosing);
   const quietOf = (name: string): Quiet | null => {
     const r = runs?.find((s) => s.name === name);
     const q = r ? quietFor(r, serverClock, now) : null;
@@ -130,13 +133,13 @@ export function App() {
             />
           </label>
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
-          {waiting > 0 && (
+          {waiting + choosing > 0 && (
             <button data-testid="waiting-all" onClick={() => {
               setOpened(null);
               setSelected(waitingRuns[0]?.name ?? null);
               setWhole(false);
             }} className="mt-2 block w-full rounded bg-amber-500 px-2 py-1 text-center text-xs font-semibold text-white hover:bg-amber-600">
-              {waiting} action{waiting === 1 ? "" : "s"} wait{waiting === 1 ? "s" : ""} for your approval
+              {waitingWords(waiting, choosing)}
             </button>
           )}
           <NotifyToggle />
@@ -218,6 +221,7 @@ export function App() {
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
             <RunView run={v.run} served={v.served} label={v.label}
                      asks={v.served && v.key === current?.key ? asks : undefined}
+                     ways={v.served && v.key === current?.key ? ways : undefined}
                      links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
@@ -300,16 +304,20 @@ function useSwap(current: Shown | null): { views: (Shown & { visible: boolean })
 }
 
 /** A run from the service, kept current: a snapshot, new blocks, then its
- * bundle; and the actions it holds for a person, as they change. */
-function useLiveRun(name: string | null): { run: RunData | null; asks: readonly Ask[] } {
+ * bundle; and the actions it holds for a person, and the ways waiting for
+ * their choice, as they change. */
+function useLiveRun(name: string | null): { run: RunData | null; asks: readonly Ask[]; ways: readonly Ways[] } {
   const [run, setRun] = useState<RunData | null>(null);
   const [asks, setAsks] = useState<readonly Ask[]>([]);
+  const [ways, setWays] = useState<readonly Ways[]>([]);
   useEffect(() => {
     setRun(null);
     setAsks([]);
+    setWays([]);
     if (!name) return;
     const source = new EventSource(`api/runs/${encodeURIComponent(name)}/events`);
     source.addEventListener("asks", (e) => setAsks(JSON.parse((e as MessageEvent).data)));
+    source.addEventListener("ways", (e) => setWays(JSON.parse((e as MessageEvent).data)));
     source.addEventListener("run", (e) => setRun(JSON.parse((e as MessageEvent).data)));
     source.addEventListener("blocks", (e) => {
       const blocks = JSON.parse((e as MessageEvent).data) as unknown[];
@@ -318,11 +326,12 @@ function useLiveRun(name: string | null): { run: RunData | null; asks: readonly 
     source.addEventListener("finished", (e) => {
       setRun(JSON.parse((e as MessageEvent).data));
       setAsks([]);
+      setWays([]);
       source.close();
     });
     return () => source.close();
   }, [name]);
-  return { run, asks };
+  return { run, asks, ways };
 }
 
 const NOTIFY_KEY = "agentrust.notify";
@@ -337,14 +346,14 @@ function notifyOn(): boolean {
   }
 }
 
-/** A browser notification each time more actions wait than before. */
+/** A browser notification each time more answers wait than before. */
 function useNotifyOnMore(waiting: number): void {
   const last = useRef(waiting);
   useEffect(() => {
     if (waiting > last.current && notifyOn()) {
       try {
-        new Notification("AgenTrust: an action waits for your approval", {
-          body: `${waiting} action${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} for an answer`,
+        new Notification("AgenTrust: a run waits for your answer", {
+          body: `${waiting} answer${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""}`,
           tag: "agentrust-asks",
         });
       } catch {
@@ -430,6 +439,12 @@ function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Ch
           <span className="shrink-0 rounded bg-amber-500 px-1 text-[10px] font-semibold text-white" data-testid="run-waiting"
                 title="Actions this run holds until you answer them">
             {summary.waiting} waiting
+          </span>
+        )}
+        {(summary.choosing ?? 0) > 0 && (
+          <span className="shrink-0 rounded bg-indigo-600 px-1 text-[10px] font-semibold text-white" data-testid="run-choosing"
+                title="Other ways the model proposed, waiting for your choice">
+            {summary.choosing} to choose
           </span>
         )}
       </div>

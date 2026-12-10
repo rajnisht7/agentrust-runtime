@@ -8,7 +8,8 @@ import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type C
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
-import { answerAsk, checkedGuidance, inputText, secondsLeft, type Ask, type Remember } from "./asks";
+import { answerAsk, checkedGuidance, chooseWay, inputText, secondsLeft, type Ask, type Remember,
+         type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
@@ -40,10 +41,13 @@ const ROW = 26;
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
-export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null, asks = NO_ASKS }: {
+export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null, asks = NO_ASKS,
+                          ways = NO_WAYS }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
   /** Actions the run holds for a person now (a served, live run only). */
   asks?: readonly Ask[];
+  /** Other ways the model proposed, waiting for a person's choice (likewise). */
+  ways?: readonly Ways[];
   /** A run with no end that has written nothing for longer than a missed heartbeat. */
   quiet?: Quiet | null;
   /** Names the run list already checked for this run, shown until rechecked here. */
@@ -73,28 +77,31 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     };
   }, [inputs, run.contract]);
   // Asks count down here from what the service last said.
-  const asksAt = useMemo(() => performance.now(), [asks]);
+  const asksAt = useMemo(() => performance.now(), [asks, ways]);
   const [now, setNow] = useState(() => performance.now());
   useEffect(() => {
-    if (!asks.length) return;
+    if (!asks.length && !ways.length) return;
     const timer = setInterval(() => setNow(performance.now()), 1000);
     return () => clearInterval(timer);
-  }, [asks]);
-  const left = (a: Ask) => secondsLeft(a.seconds_left, asksAt, now);
+  }, [asks, ways]);
+  const left = (a: Ask | Ways) => secondsLeft(a.seconds_left, asksAt, now);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
-  const answer = async (ask: Ask, allow: boolean, remember?: Remember) => {
-    setBusy((b) => new Set(b).add(ask.id));
-    const problem = await answerAsk(run.name, ask.id, allow, remember);
+  const answering = async (id: string, sent: Promise<string | null>) => {
+    setBusy((b) => new Set(b).add(id));
+    const problem = await sent;
     setAnswerProblem(problem);
     if (problem) {
       setBusy((b) => {
         const left = new Set(b);
-        left.delete(ask.id);
+        left.delete(id);
         return left;
       });
     }
   };
+  const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false) =>
+    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore));
+  const choose = (listed: Ways, path: number | null) => answering(listed.id, chooseWay(run.name, listed.id, path));
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
@@ -270,8 +277,16 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   }, [verified, kept, details, available, names.task, named, logs, guidance]);
   // The step list with each held action right after the model call that asked
   // for it: where the action's own block comes once it is approved.
-  const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks) : []), [analysis, asks]);
+  const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
   const selectedAsk = selected?.startsWith("ask:") ? asks.find((a) => `ask:${a.id}` === selected) ?? null : null;
+  const selectedWays = selected?.startsWith("ways:") ? ways.find((w) => `ways:${w.id}` === selected) ?? null : null;
+  // Ways just proposed open for choosing, unless the person is looking at something else.
+  const shownWays = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    const fresh = ways.find((w) => !shownWays.current.has(w.id));
+    shownWays.current = new Set(ways.map((w) => w.id));
+    if (fresh && (selected === null || (selected.startsWith("ask:") && !selectedAsk))) setSelected(`ways:${fresh.id}`);
+  }, [ways, selected, selectedAsk]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
@@ -307,7 +322,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
-               asks={asks} busy={busy} onAnswer={(a, allow) => void answer(a, allow)}
+               asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
+               ways={ways}
                fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
       </div>
@@ -319,7 +335,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                role="tablist">
             <TabButton id="steps" tab={tab} setTab={setTab}
               title="In signed-link order: signed links fix the order; steps they leave unordered follow the edges' clocks">
-              Steps ({analysis.nodes.length}){asks.length ? <span className="ml-1 rounded bg-amber-500 px-1 text-white">{asks.length} waiting</span> : null}
+              Steps ({analysis.nodes.length}){asks.length + ways.length ? <span className="ml-1 rounded bg-amber-500 px-1 text-white">{asks.length + ways.length} waiting</span> : null}
             </TabButton>
             <TabButton id="incidents" tab={tab} setTab={setTab}>Incidents ({analysis.incidents.length})</TabButton>
             <TabButton id="contract" tab={tab} setTab={setTab}>Contract</TabButton>
@@ -362,7 +378,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
               <VirtualList testId="steps" items={rows} selected={selected} keyOf={rowKey}
                 render={(r) => "ask" in r ? (
                   <AskRow ask={r.ask} left={left(r.ask)} busy={busy.has(r.ask.id)} selected={selected === rowKey(r)}
-                    onSelect={setSelected} onAnswer={(allow) => void answer(r.ask, allow)} />
+                    onSelect={setSelected} onAnswer={(allow, explore) => void answer(r.ask, allow, undefined, explore)} />
+                ) : "ways" in r ? (
+                  <WaysRow ways={r.ways} left={left(r.ways)} busy={busy.has(r.ways.id)} selected={selected === rowKey(r)}
+                    onSelect={setSelected} onDecline={() => void choose(r.ways, null)} />
                 ) : (
                   <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
                     text={(details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks)}
@@ -390,8 +409,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           {answerProblem && (
             <p className="mb-2 text-red-700 dark:text-red-400" data-testid="answer-problem">{answerProblem}</p>
           )}
-          {selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
-                                    onAnswer={(allow, remember) => void answer(selectedAsk, allow, remember)} />
+          {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
+                                      onChoose={(path) => void choose(selectedWays, path)} />
+            : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow, remember, explore) => void answer(selectedAsk, allow, remember, explore)} />
             : node ? <Detail node={node} context={details ? context : null} />
             : <Findings run={run} verified={analysis} />}
         </section>
@@ -974,6 +995,7 @@ function VirtualList<T>({ items, render, keyOf, selected, testId }: {
 }
 
 const NO_ASKS: readonly Ask[] = [];
+const NO_WAYS: readonly Ways[] = [];
 
 /** *verified* with each approval_missing set aside whose actions all wait for an answer now. */
 export function waitingAside(verified: Verified, asks: readonly Ask[]): Verified {
@@ -990,12 +1012,13 @@ export function waitingAside(verified: Verified, asks: readonly Ask[]): Verified
     .filter((i) => i.reasons.length > 0);
   return { ...verified, incidents };
 }
-export type Row = { node: Node } | { ask: Ask };
-const rowKey = (r: Row) => ("ask" in r ? `ask:${r.ask.id}` : r.node.digest);
+export type Row = { node: Node } | { ask: Ask } | { ways: Ways };
+const rowKey = (r: Row) => ("ask" in r ? `ask:${r.ask.id}` : "ways" in r ? `ways:${r.ways.id}` : r.node.digest);
 
 /** The steps, each held action right after the model call that asked for it
- * (one whose call is not shown yet, at the end). */
-export function stepRows(nodes: readonly Node[], asks: readonly Ask[]): Row[] {
+ * (one whose call is not shown yet, at the end), and ways waiting for a choice
+ * right after the ways the model proposed (the last such step), else at the end. */
+export function stepRows(nodes: readonly Node[], asks: readonly Ask[], ways: readonly Ways[] = []): Row[] {
   const byCall = new Map<string, Ask[]>();
   const loose: Ask[] = [];
   const known = new Set(nodes.map((n) => n.digest));
@@ -1008,14 +1031,18 @@ export function stepRows(nodes: readonly Node[], asks: readonly Ask[]): Row[] {
     out.push({ node: n });
     for (const a of byCall.get(n.digest) ?? []) out.push({ ask: a });
   }
-  return [...out, ...loose.map((a) => ({ ask: a }))];
+  const rows = [...out, ...loose.map((a) => ({ ask: a }))];
+  if (!ways.length) return rows;
+  const at = rows.findLastIndex((r) => "node" in r && r.node.block.kind === "alternatives");
+  const waiting = ways.map((w) => ({ ways: w }));
+  return at < 0 ? [...rows, ...waiting] : [...rows.slice(0, at + 1), ...waiting, ...rows.slice(at + 1)];
 }
 
 /** A held action, in the step list where its block will come: answer it here,
  * or choose it to see all of its input and the other answers. */
 function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
   ask: Ask; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void;
-  onAnswer: (allow: boolean) => void;
+  onAnswer: (allow: boolean, explore?: boolean) => void;
 }) {
   return (
     <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
@@ -1032,13 +1059,76 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
               className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Allow</button>
       <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
               className="shrink-0 rounded bg-red-600 px-2 text-white hover:bg-red-700 disabled:opacity-50">Deny</button>
+      <button disabled={busy} onClick={() => onAnswer(false, true)} data-testid="ask-explore"
+              title="Deny it, and have the model propose other ways for you to choose from"
+              className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Explore</button>
+    </div>
+  );
+}
+
+/** Other ways the model proposed, waiting for a choice: choose to see them all. */
+function WaysRow({ ways, left, busy, selected, onSelect, onDecline }: {
+  ways: Ways; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void; onDecline: () => void;
+}) {
+  return (
+    <div data-testid="ways" data-ways={ways.id} aria-current={selected || undefined}
+         className={`flex h-full w-full items-center gap-2 border-l-4 border-indigo-500 bg-indigo-50 px-2 text-xs dark:bg-indigo-950 ${
+           selected ? "ring-1 ring-inset ring-indigo-500" : ""}`}>
+      <button onClick={() => onSelect(`ways:${ways.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              title="Other ways the model proposed: choose to read them and pick one">
+        <span className="shrink-0 font-semibold text-indigo-800 dark:text-indigo-300">Choose a way:</span>
+        <span className="min-w-0 flex-1 truncate">{ways.paths.map((w) => w.title).join(" · ")}</span>
+      </button>
+      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ways-left">{left} s</span>
+      <button disabled={busy} onClick={() => onSelect(`ways:${ways.id}`)} data-testid="ways-open"
+              className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Choose…</button>
+      <button disabled={busy} onClick={onDecline} data-testid="ways-decline"
+              className="shrink-0 rounded bg-neutral-500 px-2 text-white hover:bg-neutral-600 disabled:opacity-50">None</button>
+    </div>
+  );
+}
+
+/** Each way the model proposed in full, with its plan and tools, to choose from. */
+function WaysDetail({ ways, left, busy, onChoose }: {
+  ways: Ways; left: number; busy: boolean; onChoose: (path: number | null) => void;
+}) {
+  return (
+    <div data-testid="ways-detail">
+      <h3 className="mb-1 text-sm font-semibold">The model proposes other ways</h3>
+      <p className="mb-2 text-neutral-600 dark:text-neutral-400">
+        You denied what it asked for. Nothing runs until you choose; the model then goes on with that way, and each
+        action it asks for is held for you again. Not chosen in {left} s, the turn ends with the denial.
+      </p>
+      <ol className="mb-3 space-y-2">
+        {ways.paths.map((way, i) => (
+          <li key={i} className="rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="way">
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold">{i}. {way.title}</div>
+                <div className="text-neutral-500">tools: {way.tools.length ? way.tools.join(", ") : "none"}</div>
+              </div>
+              <button disabled={busy} onClick={() => onChoose(i)} data-testid="way-choose"
+                      className="shrink-0 rounded bg-indigo-600 px-2 py-1 text-white hover:bg-indigo-700 disabled:opacity-50">
+                Choose</button>
+            </div>
+            <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere]" data-testid="way-plan">{way.plan}</p>
+          </li>
+        ))}
+      </ol>
+      <button disabled={busy} onClick={() => onChoose(null)} data-testid="ways-none"
+              className="rounded bg-neutral-500 px-2 py-1 text-white hover:bg-neutral-600 disabled:opacity-50">
+        None of these: end the turn</button>
+      <p className="mt-3 text-neutral-500">
+        The ways are as the model wrote them. The run's record signs a commitment to each title and plan, and your
+        choice, linked to them.
+      </p>
     </div>
   );
 }
 
 /** A held action in full, with every answer. */
 function AskDetail({ ask, left, busy, onAnswer }: {
-  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, remember?: Remember) => void;
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, remember?: Remember, explore?: boolean) => void;
 }) {
   const shown = typeof ask.input === "string" ? ask.input : JSON.stringify(ask.input, null, 2);
   const button = "rounded px-2 py-1 text-white disabled:opacity-50";
@@ -1063,6 +1153,10 @@ function AskDetail({ ask, left, busy, onAnswer }: {
           Allow {ask.tool} for the run</button>
         <button disabled={busy} onClick={() => onAnswer(false)} className={`${button} bg-red-600 hover:bg-red-700`}
                 data-testid="detail-deny">Deny</button>
+        <button disabled={busy} onClick={() => onAnswer(false, undefined, true)} data-testid="detail-explore"
+                className={`${button} bg-indigo-600 hover:bg-indigo-700`}
+                title="Deny it, and have the model propose other ways for you to choose from">
+          Deny and explore other ways</button>
       </div>
       <p className="mt-3 text-neutral-500">
         Each answer is signed into the run's record as an approval naming exactly this action. A denied action never

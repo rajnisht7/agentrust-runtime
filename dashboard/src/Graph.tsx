@@ -1,4 +1,4 @@
-import type { Ask } from "./asks";
+import type { Ask, Ways } from "./asks";
 import {
   Background,
   Controls,
@@ -16,7 +16,7 @@ import {
   useStore,
   useViewport,
 } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { describe, failedBlock, NO_ANSWER, type Analysis, type Link, type Node } from "./model";
 
 const BOX_WIDTH = 170;
@@ -73,6 +73,7 @@ const NODE_TYPES = { block: BlockNode };
 
 const GAP_ROOM = 270;
 const NO_ASKS: readonly Ask[] = [];
+const NO_WAYS: readonly Ways[] = [];
 
 /** The highest rank (the list is in step order, not rank order). A loop, not
  * Math.max(...), which overflows the call stack on very long runs. */
@@ -295,12 +296,14 @@ function Ready({ onReady }: { onReady?: () => void }) {
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
 export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf,
-                       asks = NO_ASKS, busy, onAnswer }: {
+                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS }: {
   analysis: Analysis;
   /** Actions held for a person: each drawn under the model call that asked for it. */
   asks?: readonly Ask[];
   busy?: ReadonlySet<string>;
-  onAnswer?: (ask: Ask, allow: boolean) => void;
+  onAnswer?: (ask: Ask, allow: boolean, explore?: boolean) => void;
+  /** Other ways waiting for a person's choice: drawn under the ways the model proposed. */
+  ways?: readonly Ways[];
   selected: string | null;
   /** Changes when the view should be fitted again (heartbeats shown or hidden).
    * New blocks arriving in a live run must not refit it: that would undo the
@@ -470,6 +473,9 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
                 <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
                         onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
+                <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-explore"
+                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false, true); }}>Explore</button>
               </div>
             </div>
           ),
@@ -483,12 +489,68 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
                      style: { stroke: "#f59e0b", strokeWidth: 1.75, strokeDasharray: "4 3" } });
       }
     }
-    const nodes = [...blocks, ...held, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
+    // What never ran, branching off where it would have: each denied action,
+    // from the model call that asked for it; the ways not chosen, from the ways
+    // the model proposed. The chosen way goes on as the run's main line.
+    const never: FlowNode[] = [];
+    const ghost = (id: string, from: string, at: Node, label: ReactNode) => {
+      never.push({
+        id, position: { x: xOf(at.rank), y: at.lane * Y + Y / 2 }, draggable: false, selectable: true,
+        data: { label: <div className="text-left text-[11px] leading-tight text-neutral-500" data-testid="graph-never">{label}</div> },
+        style: { width: BOX_WIDTH, border: "2px dashed #a3a3a3", background: "transparent", zIndex: 1001 },
+      });
+      if (placed.has(from)) {
+        edges.push({ id, source: from, target: id, style: { stroke: "#a3a3a3", strokeWidth: 1.5, strokeDasharray: "4 3" } });
+      }
+    };
+    for (const n of within) {
+      if (n.missing) continue;
+      const body = n.block.body ?? {};
+      if (n.block.kind === "approval" && body.decision === "rejected" && typeof body.approves === "string") {
+        ghost(`never:${n.digest}`, body.approves, n, (
+          <><div className="font-semibold">never run</div><div className="truncate">{String(body.tool ?? "an action")} (denied)</div></>
+        ));
+      }
+      if (n.block.kind === "alternatives" && Array.isArray(body.paths)) {
+        const choice = within.find((m) => !m.missing && m.block.kind === "path_choice" && m.block.body?.alternatives === n.digest);
+        if (!choice) continue;  // still waiting: drawn as the ways to choose from
+        const chosen = choice.block.body?.decision === "chosen" ? choice.block.body.index : null;
+        const left = (body.paths as { tools?: unknown }[]).map((w, i) => [i, w] as const).filter(([i]) => i !== chosen);
+        if (!left.length) continue;
+        ghost(`never:${n.digest}`, n.digest, n, (
+          <><div className="font-semibold">never run</div>
+            {left.map(([i, w]) => (
+              <div key={i} className="truncate">way {i}{Array.isArray(w.tools) && w.tools.length ? `: ${w.tools.join(", ")}` : ""}</div>
+            ))}</>
+        ));
+      }
+    }
+    // Ways waiting for a choice, under the ways the model proposed (the last such block).
+    const proposed = [...within].reverse().find((n) => !n.missing && n.block.kind === "alternatives");
+    const listed: FlowNode[] = proposed ? ways.map((w, k) => ({
+      id: `ways:${w.id}`,
+      position: { x: xOf(proposed.rank), y: proposed.lane * Y + Y / 2 + k * 8 },
+      draggable: false, selectable: true,
+      data: { label: (
+        <div className="text-left text-[11px] leading-tight" data-testid="graph-ways">
+          <div className="font-semibold text-indigo-700 dark:text-indigo-400">Choose a way</div>
+          <div className="truncate">{w.paths.length} proposed: choose to read them</div>
+        </div>
+      ) },
+      style: { width: BOX_WIDTH, border: "2px dashed #6366f1", zIndex: 1002 },
+    })) : [];
+    for (const node of listed) {
+      if (proposed) {
+        edges.push({ id: node.id, source: proposed.digest, target: node.id,
+                     style: { stroke: "#6366f1", strokeWidth: 1.75, strokeDasharray: "4 3" } });
+      }
+    }
+    const nodes = [...blocks, ...never, ...held, ...listed, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
       const size = measured.current.get(node.id);
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);
@@ -534,7 +596,8 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
         fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
         onNodesChange={onNodesChange}
-        onNodeClick={(_e, n) => (n.id.startsWith("ask:") ? onSelect(n.id)
+        onNodeClick={(_e, n) => (n.id.startsWith("ask:") || n.id.startsWith("ways:") ? onSelect(n.id)
+          : n.id.startsWith("never:") ? onSelect(n.id.slice("never:".length))
           : n.id.startsWith("sha256:") && !analysis.nodes.find((m) => m.digest === n.id)?.missing && onSelect(n.id))}
         onNodeMouseEnter={(e, n) => {
           setPointed(n.id);

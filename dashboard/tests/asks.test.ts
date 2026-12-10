@@ -108,9 +108,21 @@ group("an action that waits for an answer", () => {
 });
 
 group("where a held action is shown", () => {
-  const node = (digest: string) => ({ digest }) as unknown as import("../src/model").Node;
+  const node = (digest: string, kind = "model_call") =>
+    ({ digest, block: { kind } }) as unknown as import("../src/model").Node;
   const ask = (id: string, call: string | null) => ({ id, call, index: 0, tool: "t", input: {}, seconds_left: 9 });
-  const keys = (rows: ReturnType<typeof stepRows>) => rows.map((r) => ("ask" in r ? `ask:${r.ask.id}` : r.node.digest));
+  const keys = (rows: ReturnType<typeof stepRows>) =>
+    rows.map((r) => ("ask" in r ? `ask:${r.ask.id}` : "ways" in r ? `ways:${r.ways.id}` : r.node.digest));
+  const ways = (id: string) => ({ id, call: "M", paths: [], seconds_left: 9 });
+
+  it("ways to choose from: right after the last ways the model proposed", () => {
+    const nodes = [node("M"), node("X"), node("L1", "alternatives"), node("P"), node("L2", "alternatives"), node("B")];
+    expect(keys(stepRows(nodes, [], [ways("w")]))).toEqual(["M", "X", "L1", "P", "L2", "ways:w", "B"]);
+  });
+
+  it("ways whose list is not shown yet: at the end", () => {
+    expect(keys(stepRows([node("M"), node("X")], [], [ways("w")]))).toEqual(["M", "X", "ways:w"]);
+  });
 
   it("right after the call that asked for it, before the steps after that call", () => {
     expect(keys(stepRows([node("A"), node("M"), node("B")], [ask("x", "M")]))).toEqual(["A", "M", "ask:x", "B"]);
@@ -130,5 +142,14 @@ group("the countdown", () => {
 
   it("never shows more than the service said, whatever the timer", () => {
     expect(secondsLeft(300, 6_000, 1_000)).toBe(300);
+  });
+});
+
+group("what waits, in words", () => {
+  it("names actions and choices apart", async () => {
+    const { waitingWords } = await import("../src/asks");
+    expect(waitingWords(1, 0)).toBe("1 action waits for your approval");
+    expect(waitingWords(2, 1)).toBe("2 actions wait for your approval; 1 choice of ways waits for you");
+    expect(waitingWords(0, 3)).toBe("3 choices of ways wait for you");
   });
 });

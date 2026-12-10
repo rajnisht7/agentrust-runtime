@@ -294,6 +294,7 @@ class Runs:
             found.update(self.quiet(directory, files))
             if (directory / asks.ASKS).exists():
                 found["waiting"] = len(asks.waiting(directory / asks.ASKS))
+                found["choosing"] = len(asks.ways(directory / asks.ASKS))
         return found
 
     def waiting(self, name: str) -> list[dict[str, Any]] | None:
@@ -310,13 +311,34 @@ class Runs:
                  "seconds_left": max(0, round(float(e["until"]) - now))}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 
-    def answer(self, name: str, ask: str, allow: bool, remember: str | None) -> bool:
+    def ways(self, name: str) -> list[dict[str, Any]] | None:
+        """The lists of other ways waiting for a person's choice, each with
+        ``seconds_left``. None for no such run."""
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        if (directory / "bundle.json").exists() or not (directory / asks.ASKS).exists():
+            return []
+        now = time.time()
+        return [{"id": e["ways"], "call": e.get("call"), "paths": e.get("paths"),
+                 "seconds_left": max(0, round(float(e["until"]) - now))}
+                for e in asks.ways(directory / asks.ASKS, now)]
+
+    def answer(self, name: str, ask: str, allow: bool, remember: str | None,
+               explore: bool = False) -> bool:
         """Answer a held action, if it still waits (``approvals.jsonl``, which
-        the model gateway reads)."""
+        the model gateway reads); *explore*, denying, asks for other ways."""
         directory = self.directory(name)
         if directory is None or (directory / "bundle.json").exists():
             return False
-        return asks.answer(directory / asks.ASKS, ask, allow, remember)
+        return asks.answer(directory / asks.ASKS, ask, allow, remember, explore=explore)
+
+    def choose(self, name: str, ways: str, path: int | None) -> bool:
+        """Choose a way (None: none of them), if the list still waits."""
+        directory = self.directory(name)
+        if directory is None or (directory / "bundle.json").exists():
+            return False
+        return asks.choose(directory / asks.ASKS, ways, path)
 
     def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:
         """For a run with no end yet: when a block was last written (this
@@ -617,6 +639,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             first, sent = await asyncio.to_thread(runs.snapshot, directory)
             yield _sse("finished" if first["finished"] else "run", first)
             held: Any = None
+            listed: Any = None
             asking = (directory / asks.ASKS).exists()  # a run that holds actions for a person
             while not first["finished"] and not await request.is_disconnected():
                 # What waits for a person, each time it changes (seconds left
@@ -627,6 +650,10 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                     if ids != held:
                         yield _sse("asks", waiting)
                         held = ids
+                    ways = await asyncio.to_thread(runs.ways, directory.name) or []
+                    if [w["id"] for w in ways] != listed:
+                        yield _sse("ways", ways)
+                        listed = [w["id"] for w in ways]
                 await asyncio.sleep(poll)
                 if (directory / "bundle.json").exists():
                     yield _sse("finished", (await asyncio.to_thread(runs.snapshot, directory))[0])
@@ -678,13 +705,16 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                                                                         404)
 
     async def run_asks(request: Request) -> Response:
-        """GET: the actions the run holds for a person. POST ``{"id", "allow"}``,
-        optionally ``"remember": "action"`` or ``"tool"``: answer one, from the
-        dashboard page only."""
+        """GET: the actions the run holds for a person, and the lists of ways
+        waiting for a choice. POST ``{"id", "allow"}``, optionally ``"remember":
+        "action"`` or ``"tool"`` (allowing) or ``"explore": true`` (denying):
+        answer one; or ``{"ways", "path"}`` (a path's number, or null for none):
+        choose. From the dashboard page only."""
         name = request.path_params["name"]
         if request.method == "GET":
             waiting = await asyncio.to_thread(runs.waiting, name)
-            return (JSONResponse({"asks": waiting}) if waiting is not None
+            ways = await asyncio.to_thread(runs.ways, name)
+            return (JSONResponse({"asks": waiting, "ways": ways}) if waiting is not None
                     else JSONResponse({"error": "no such run"}, 404))
         origin = request.headers.get("origin")
         if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
@@ -694,16 +724,33 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             body = json.loads(await request.body())
         except ValueError:
             body = None
-        if (not isinstance(body, dict) or not {"id", "allow"} <= set(body) <= {"id", "allow",
-                                                                            "remember"}
+        if isinstance(body, dict) and set(body) == {"ways", "path"}:
+            path = body["path"]
+            if not isinstance(body["ways"], str) or not (path is None or (
+                    isinstance(path, int) and not isinstance(path, bool))):
+                return JSONResponse({"error": 'send {"ways": text, "path": a number or null}'},
+                                    400)
+            try:
+                done = await asyncio.to_thread(runs.choose, name, body["ways"], path)
+            except ValueError:
+                return JSONResponse({"error": "no such way"}, 400)
+            except OSError:
+                return JSONResponse({"error": "the choice could not be written"}, 500)
+            return (JSONResponse({"chosen": body["ways"]}) if done
+                    else JSONResponse({"error": "nothing is waiting for that choice"}, 409))
+        if (not isinstance(body, dict)
+                or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore"}
                 or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
                 or body.get("remember") not in (None, *asks.REMEMBER)
-                or (body.get("remember") is not None and not body["allow"])):
+                or (body.get("remember") is not None and not body["allow"])
+                or body.get("explore") not in (None, True)
+                or (body.get("explore") is True and body["allow"])):
             return JSONResponse({"error": 'send {"id": text, "allow": true or false} and, '
-                                          'to allow again, "remember": "action" or "tool"'}, 400)
+                                          'to allow again, "remember": "action" or "tool", or, '
+                                          'denying, "explore": true'}, 400)
         try:
             done = await asyncio.to_thread(runs.answer, name, body["id"], body["allow"],
-                                           body.get("remember"))
+                                           body.get("remember"), body.get("explore") is True)
         except OSError:
             return JSONResponse({"error": "the answer could not be written"}, 500)
         return (JSONResponse({"answered": body["id"]}) if done

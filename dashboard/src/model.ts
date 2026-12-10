@@ -799,7 +799,12 @@ export function describe(block: Block, run?: readonly Block[]): string {
         : [];
       const error = body.error !== true ? ""
         : typeof body.status === "number" && body.status >= 400 ? `: error (HTTP ${body.status})` : ": error in its reply";
-      return `model ${str(body.model)}${error}${asked.length ? `, asks for ${asked.join(", ")}` : ""}`;
+      if (typeof body.explores === "string") {
+        return `asks model ${str(body.model)} for other ways, after the denial${error}`;
+      }
+      // The gateway's own call: after a denial, or a chosen way (its links show which).
+      const going = typeof body.continues === "string" ? "goes on after the person's answer: " : "";
+      return `${going}model ${str(body.model)}${error}${asked.length ? `, asks for ${asked.join(", ")}` : ""}`;
     }
     case "tool_call":
       return `${str(body.tool)}: ${str(body.decision)}`;
@@ -811,7 +816,18 @@ export function describe(block: Block, run?: readonly Block[]): string {
       const who = body.approver === "timeout" ? "no answer in time" : body.approver === "shutdown" ? "run ended first"
         : body.approver === "remembered" ? "allowed again" : "person";
       const what = typeof body.tool === "string" ? body.tool : "an action";
-      return `${body.decision === "approved" ? "approved" : "denied"}: ${what} (${who})`;
+      const said = body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
+        : "denied";
+      return `${said}: ${what} (${who})`;
+    }
+    case "alternatives": {
+      const n = Array.isArray(body.paths) ? body.paths.length : 0;
+      return `${n} other way${n === 1 ? "" : "s"} proposed`;
+    }
+    case "path_choice": {
+      const who = body.approver === "timeout" ? "no answer in time" : body.approver === "shutdown" ? "run ended first"
+        : "person";
+      return body.decision === "chosen" ? `way ${str(body.index)} chosen (${who})` : `no way chosen (${who})`;
     }
     case "delegation":
       return body.child_run ? "handed a task to another run" : "hand-off refused: no run started";

@@ -356,6 +356,13 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
     }
     case "model_call": {
       signed("model", String(body.model));
+      if (typeof body.explores === "string") {
+        signed("made by", "the model gateway itself, to ask the model for other ways after a person denied what it asked for");
+        signed("explores", body.explores);
+      } else if (typeof body.continues === "string") {
+        signed("made by", "the model gateway itself, so the model goes on after a person's answer");
+        signed("goes on from", body.continues);
+      }
       if (typeof body.status === "number") {
         signed("provider answered", body.error === true
           ? `with an error (HTTP ${body.status}${body.status < 400 ? ", the error came in the stream or the stream broke off" : ""}): the agent got no answer from this call`
@@ -418,6 +425,25 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         if (said) out.push({ label: "sent back instead", value: clip(said, max), source: "kept" });
         else signed("sent back instead", `guidance the contract commits to (${body.guidance})`);
       }
+      if (body.explore === true) signed("then", "the person asked the model for other ways");
+      break;
+    }
+    case "alternatives": {
+      signed("proposed in", String(body.explored));
+      const paths = Array.isArray(body.paths) ? (body.paths as { title?: unknown; plan?: unknown; tools?: unknown }[]) : [];
+      paths.forEach((way, i) => {
+        kept(`way ${i}`, way.title, text);
+        kept(`way ${i}, plan`, way.plan, text);
+        signed(`way ${i}, tools`, Array.isArray(way.tools) && way.tools.length ? way.tools.join(", ") : "none");
+      });
+      break;
+    }
+    case "path_choice": {
+      signed("decision", body.decision === "chosen"
+        ? `way ${String(body.index)}: the model went on with it`
+        : "none: the turn ended with the denial");
+      signed("answered by", approverWords(body.approver));
+      signed("answers", String(body.alternatives));
       break;
     }
     case "tool_call": {

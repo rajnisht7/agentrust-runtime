@@ -240,3 +240,90 @@ def test_claude_code_gets_the_guidance_for_an_action_denied_in_the_dashboard(pag
     assert "approval_denied" in signals
     assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []
     assert page.problems == []
+
+
+# ── Exploring other ways ─────────────────────────────────────────────────────
+
+
+def _never(page: Any) -> list[str]:
+    return [t.strip() for t in page.get_by_test_id("graph-never").all_inner_texts()]
+
+
+def test_a_denied_action_is_explored_and_a_way_chosen(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("ask-explore").click()
+        # The ways open by themselves, each with its plan and tools.
+        detail = page.get_by_test_id("ways-detail")
+        sync_api.expect(detail).to_be_visible(timeout=15000)
+        sync_api.expect(page.get_by_test_id("way")).to_have_count(2)
+        assert "Use the forecast" in page.get_by_test_id("way").first.inner_text()
+        assert page.get_by_test_id("way-plan").first.inner_text() == (
+            "1. Call get_forecast for Paris.\n2. Summarise it.")
+        sync_api.expect(page.get_by_test_id("ways")).to_contain_text("Use the forecast")
+        sync_api.expect(page.get_by_test_id("graph-ways")).to_be_visible()
+        page.get_by_test_id("way-choose").first.click()
+        assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        assert page.get_by_test_id("ways").count() == 0
+        steps = _steps(page)
+        for said in ("denied, exploring other ways: weather_get (person)",
+                     "asks model fake-agent for other ways, after the denial",
+                     "2 other ways proposed", "way 0 chosen (person)",
+                     "goes on after the person's answer: model fake-agent"):
+            assert any(said in s for s in steps), (said, steps)
+        assert _status(page)[0] in ("info", "none")  # verified, no hard rule
+        # What never ran branches off where it would have: the denied action,
+        # and the way not chosen.
+        never = _never(page)
+        assert any("weather_get (denied)" in n for n in never), never
+        assert any("way 1" in n and "way 0" not in n for n in never), never
+        # With details, the ways read as the model wrote them, checked.
+        page.get_by_test_id("details").click()
+        page.get_by_test_id("steps").locator("li", has_text="2 other ways proposed").click()
+        block = page.get_by_role("region", name="Block")
+        sync_api.expect(block).to_contain_text("Use the forecast", timeout=10000)
+        sync_api.expect(block).to_contain_text("Ask the user which source to trust.")
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_explore_all_and_no_way_chosen(page, setup):
+    process, directory = _held_run(setup, options=("--explore-all",))
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("ask-deny").click()  # explored all the same: the contract says so
+        sync_api.expect(page.get_by_test_id("ways")).to_be_visible(timeout=15000)
+        page.get_by_test_id("ways-decline").click()
+        assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        steps = _steps(page)
+        assert any("no way chosen (person)" in s for s in steps), steps
+        assert not any("goes on after the person's answer" in s for s in steps), steps
+        assert any("way 0" in n and "way 1" in n for n in _never(page)), _never(page)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_explore_from_the_graph(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("graph-ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("graph-ask-explore").click()
+        sync_api.expect(page.get_by_test_id("ways-detail")).to_be_visible(timeout=15000)
+        page.get_by_test_id("ways-none").click()
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    assert page.problems == []

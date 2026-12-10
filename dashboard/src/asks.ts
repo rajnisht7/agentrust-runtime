@@ -21,13 +21,41 @@ export interface Ask {
 
 export type Remember = "action" | "tool";
 
-/** Answer *id*; with *remember*, allow that action (or tool) again for the rest of the run. */
-export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember): Promise<string | null> {
+/** One way the model proposed, as it wrote it. */
+export interface Way {
+  title: string;
+  plan: string;
+  tools: string[];
+}
+
+/** Other ways the model proposed after a person denied what it asked for,
+ * waiting for the person to choose one (a "ways" event on the run's stream). */
+export interface Ways {
+  id: string;
+  /** The model_call whose actions were denied. */
+  call: string | null;
+  paths: Way[];
+  seconds_left: number;
+}
+
+/** Answer *id*; with *remember*, allow that action (or tool) again for the rest
+ * of the run; with *explore*, deny it and have the model propose other ways. */
+export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
+                                explore = false): Promise<string | null> {
+  return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}) });
+}
+
+/** Choose way *path* of the ways *id*, or none (null). */
+export async function chooseWay(run: string, id: string, path: number | null): Promise<string | null> {
+  return post(run, { ways: id, path });
+}
+
+async function post(run: string, body: unknown): Promise<string | null> {
   try {
     const r = await fetch(`api/runs/${encodeURIComponent(run)}/asks`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, allow, ...(remember ? { remember } : {}) }),
+      body: JSON.stringify(body),
     });
     if (r.ok) return null;
     const got = (await r.json().catch(() => null)) as { error?: string } | null;
@@ -82,4 +110,13 @@ export function approverWords(approver: unknown): string {
  * ticked since) counts as no time passed: never more than the service said. */
 export function secondsLeft(given: number, at: number, now: number): number {
   return Math.max(0, Math.round(given - Math.max(0, now - at) / 1000));
+}
+
+/** What waits for a person, in words: actions to approve, ways to choose from. */
+export function waitingWords(waiting: number, choosing: number): string {
+  const parts = [
+    ...(waiting ? [`${waiting} action${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} for your approval`] : []),
+    ...(choosing ? [`${choosing} choice${choosing === 1 ? "" : "s"} of ways wait${choosing === 1 ? "s" : ""} for you`] : []),
+  ];
+  return parts.join("; ");
 }

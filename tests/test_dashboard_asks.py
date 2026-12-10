@@ -61,7 +61,7 @@ def test_a_run_without_approvals_has_no_waiting_count(dashboard):
     _live_run(root)
     [listed] = httpx.get(url + "/api/runs").json()
     assert "waiting" not in listed
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
 
 
 @pytest.mark.parametrize("remember", [None, "action", "tool"])
@@ -72,7 +72,7 @@ def test_the_page_answers_and_the_answer_reaches_the_file(dashboard, remember):
     assert _answer(url, body).json() == {"answered": "a1"}
     sent = {"answer": "a1", "allow": True, **({"remember": remember} if remember else {})}
     assert asks.read(directory / asks.ASKS)[0][-1] == sent
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
     assert _answer(url, {"id": "a1", "allow": False}).status_code == 409  # answered already
 
 
@@ -104,7 +104,7 @@ def test_a_finished_run_takes_no_answer(dashboard):
     url, root = dashboard
     directory = _holding(root, ("a1", 60))
     (directory / "bundle.json").write_text(json.dumps({"blocks": [], "contract": None}))
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
     assert _answer(url, {"id": "a1", "allow": True}).status_code == 409
 
 
@@ -143,3 +143,95 @@ def test_no_approvals_no_guidance(dashboard):
     url, root = dashboard
     _live_run(root)
     assert "approvals" not in httpx.get(url + f"/api/runs/{NAME}/inputs").json()
+
+
+WAYS = [{"title": "Use the forecast", "plan": "1. Ask.\n2. Sum up.", "tools": ["get_forecast"]},
+        {"title": "Ask the user", "plan": "Ask.", "tools": []}]
+
+
+def _proposing(root: pathlib.Path, seconds: float = 60) -> pathlib.Path:
+    directory = _holding(root)
+    asks.append(directory / asks.ASKS, {"ways": "w1", "edge": "model-gateway",
+                                        "call": "sha256:" + "c" * 64, "paths": WAYS,
+                                        "until": time.time() + seconds})
+    return directory
+
+
+def test_ways_waiting_for_a_choice_are_listed_and_counted_apart(dashboard):
+    url, root = dashboard
+    _proposing(root)
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert (listed["waiting"], listed["choosing"]) == (0, 1)
+    got = httpx.get(url + f"/api/runs/{NAME}/asks").json()
+    assert got["asks"] == []
+    [ways] = got["ways"]
+    assert {k: ways[k] for k in ("id", "call", "paths")} == {
+        "id": "w1", "call": "sha256:" + "c" * 64, "paths": WAYS}
+    assert 55 <= ways["seconds_left"] <= 60
+
+
+@pytest.mark.parametrize("path", [1, None])
+def test_the_page_chooses_a_way_or_none(dashboard, path):
+    url, root = dashboard
+    directory = _proposing(root)
+    assert _answer(url, {"ways": "w1", "path": path}).json() == {"chosen": "w1"}
+    assert asks.read(directory / asks.ASKS)[0][-1] == {"choose": "w1", "path": path}
+    assert _answer(url, {"ways": "w1", "path": 0}).status_code == 409  # chosen already
+
+
+@pytest.mark.parametrize("body, status", [
+    ({"ways": "w1", "path": 2}, 400),        # no such way
+    ({"ways": "w1", "path": True}, 400),
+    ({"ways": "w1", "path": "1"}, 400),
+    ({"ways": 1, "path": 0}, 400),
+    ({"ways": "w1"}, 400),
+    ({"ways": "nope", "path": 0}, 409),
+])
+def test_a_malformed_choice_is_refused(dashboard, body, status):
+    url, root = dashboard
+    directory = _proposing(root)
+    assert _answer(url, body).status_code == status
+    assert [e for e in asks.read(directory / asks.ASKS)[0] if "choose" in e] == []
+
+
+def test_the_page_denies_and_explores(dashboard):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    assert _answer(url, {"id": "a1", "allow": False, "explore": True}).status_code == 200
+    assert asks.read(directory / asks.ASKS)[0][-1] == {"answer": "a1", "allow": False,
+                                                       "explore": True}
+
+
+@pytest.mark.parametrize("body", [
+    {"id": "a1", "allow": True, "explore": True},     # only a denial explores
+    {"id": "a1", "allow": False, "explore": False},
+    {"id": "a1", "allow": False, "explore": "yes"},
+])
+def test_explore_only_on_a_denial(dashboard, body):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    assert _answer(url, body).status_code == 400
+    assert [e for e in asks.read(directory / asks.ASKS)[0] if "answer" in e] == []
+
+
+def test_only_the_page_itself_may_choose(dashboard):
+    url, root = dashboard
+    _proposing(root)
+    assert _answer(url, {"ways": "w1", "path": 0}, origin="http://evil.example").status_code == 403
+
+
+def test_the_run_stream_sends_the_ways_as_they_change(dashboard):
+    url, root = dashboard
+    directory = _proposing(root)
+    seen: list[list[str]] = []
+    with httpx.stream("GET", url + f"/api/runs/{NAME}/events", timeout=10) as got:
+        for event, data in _events(got):
+            if event != "ways":
+                continue
+            seen.append([w["id"] for w in data])
+            if len(seen) == 1:
+                assert data[0]["paths"] == WAYS
+                asks.append(directory / asks.ASKS, {"choose": "w1", "path": 0})
+            else:
+                break
+    assert seen == [["w1"], []]
