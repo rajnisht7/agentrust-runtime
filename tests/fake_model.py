@@ -18,6 +18,8 @@ no provider is called. Scripts:
     fake-fails-after    the weather tool_use; given tool results, a 500 error
     fake-500-message    the weather tool_use; given tool results, status 500 with a body
                         shaped like a reply (a broken upstream)
+    fake-delegator      a tool-use loop: asks the request's hand-off tool to give the
+                        worker a task, then, given its result, answers quoting it
     fake-agent          a tool-use loop: asks for the request's weather tool, then,
                         given its tool_result, answers quoting it
     anything else       echoed as the model, with one text block
@@ -64,6 +66,19 @@ def _agent_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "I have no weather tool."}]
 
 
+def _delegator_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Hand the worker a task with the request's hand-off tool; given its result, quote it."""
+    answered = _answered(params)
+    if answered is not None:
+        return [{"type": "text", "text": "Done. " + answered[0]["text"]}]
+    for tool in params.get("tools") or []:
+        name = tool.get("name", "") if isinstance(tool, dict) else ""
+        if "delegate" in name:
+            return [{"type": "tool_use", "id": "toolu_handoff", "name": name,
+                     "input": {"agent": "worker", "task": "What is the weather in Paris?"}}]
+    return [{"type": "text", "text": "I have no one to hand the task to."}]
+
+
 def _answered(params: dict[str, Any]) -> list[dict[str, Any]] | None:
     """A reply quoting the tool results the request hands back, if it does."""
     messages = params.get("messages") or []
@@ -102,6 +117,8 @@ def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str,
         return [{"type": "text", "text": f"Taking the way: {chosen}"}]
     if model == "fake-agent":
         return _agent_turn(params or {})
+    if model == "fake-delegator":
+        return _delegator_turn(params)
     if model in ("fake-tool", "fake-two-tools", "fake-bad-ways"):
         answered = _answered(params or {})
         if answered is not None:

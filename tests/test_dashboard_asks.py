@@ -235,3 +235,21 @@ def test_the_run_stream_sends_the_ways_as_they_change(dashboard):
             else:
                 break
     assert seen == [["w1"], []]
+
+
+def test_a_run_lists_the_runs_its_relayed_questions_come_from(dashboard):
+    url, root = dashboard
+    directory = _holding(root, ("a1", 60))
+    child = "sha256:" + "1" * 64
+    asks.append(directory / asks.ASKS, {"ask": "c-a1", "edge": "ca2a", "agent": "worker",
+                                        "child_run": child, "call": None, "tool": "Bash",
+                                        "input": {}, "until": time.time() + 60})
+    asks.append(directory / asks.ASKS, {"ways": "c-w1", "edge": "ca2a", "agent": "worker",
+                                        "child_run": child, "call": None, "paths": WAYS,
+                                        "until": time.time() + 60})
+    [listed] = httpx.get(url + "/api/runs").json()
+    assert (listed["waiting"], listed["choosing"]) == (2, 1)
+    assert (listed["relayed"], listed["relayed_ways"]) == ([child], [child])
+    got = httpx.get(url + f"/api/runs/{NAME}/asks").json()
+    relayed = [a for a in got["asks"] if a["id"] == "c-a1"][0]
+    assert (relayed["agent"], relayed["child_run"]) == ("worker", child)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { waitingWords, type Ask, type Ways } from "./asks";
+import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
@@ -28,6 +28,10 @@ interface Summary {
   waiting?: number;
   /** Lists of other ways waiting for a person's choice. */
   choosing?: number;
+  /** For each action, and each list of ways, relayed from a run this one handed
+   * a task to: that run's id. */
+  relayed?: string[];
+  relayed_ways?: string[];
 }
 
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
@@ -65,8 +69,7 @@ export function App() {
     return () => clearInterval(timer);
   }, [unfinished]);
   const waitingRuns = (runs ?? []).filter((r) => (r.waiting ?? 0) + (r.choosing ?? 0) > 0);
-  const waiting = waitingRuns.reduce((n, r) => n + (r.waiting ?? 0), 0);
-  const choosing = waitingRuns.reduce((n, r) => n + (r.choosing ?? 0), 0);
+  const { waiting, choosing } = waitingTotals(waitingRuns, runs ?? []);
   useNotifyOnMore(waiting + choosing);
   const quietOf = (name: string): Quiet | null => {
     const r = runs?.find((s) => s.name === name);

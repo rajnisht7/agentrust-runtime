@@ -182,3 +182,15 @@ group("handing over approvals", () => {
     expect(GROUP_SIGNAL_WORD.delegation_loop).toContain("appears twice");
   });
 });
+
+group("what waits, counted once", () => {
+  it("a question relayed from a run listed here is counted there only", async () => {
+    const { waitingTotals } = await import("../src/asks");
+    const parent = { waiting: 2, choosing: 1, relayed: ["child", "gone"], relayed_ways: ["child"] };
+    const child = { waiting: 1, choosing: 1 };
+    // "child" is listed (its questions count there); "gone" is not (counted here).
+    expect(waitingTotals([parent, child], [{ run_id: "p" }, { run_id: "child" }]))
+      .toEqual({ waiting: 2, choosing: 1 });
+    expect(waitingTotals([parent], [{ run_id: "p" }])).toEqual({ waiting: 2, choosing: 1 });
+  });
+});

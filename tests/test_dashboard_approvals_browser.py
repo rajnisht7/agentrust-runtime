@@ -428,3 +428,56 @@ def test_the_other_agents_questions_are_answered_here(page, tmp_path):
         stop()
     assert _last(path) == {"answer": "c1-a1", "allow": True}
     assert page.problems == []
+
+
+@pytest.fixture
+def hosted_worker(setup: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    from tests.test_handover_e2e import start_worker
+
+    hosted, stop = start_worker(setup)
+    yield hosted
+    stop()
+
+
+def test_two_agents_answered_in_the_parents_page(page, setup, hosted_worker):
+    """The parent run (the CLI, approvals on) hands a task to a hosted worker:
+    the hand-off is chosen from its node in the graph, the worker's action is
+    answered here, and each question is counted once."""
+    from tests.test_delegation import delegation_cmcp_setup
+
+    tmp, runs = setup["tmp"], setup["tmp"] / "runs"
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template(scope={"tools": ["agent.delegate", "weather.get"]})))
+    process = subprocess.Popen(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(delegation_cmcp_setup(tmp / "parent-cmcp")),
+         "--delegate", f"worker={hosted_worker['url']}", "--approvals", "--approval-timeout", "120",
+         "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-delegator"]])},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url, stop = serve(create_app(runs, poll=0.1))
+    try:
+        deadline = time.monotonic() + 60
+        while not (runs.exists() and any(runs.iterdir())) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        _open_run(page, url, directory.name)
+        node = page.get_by_test_id("graph-ask")
+        sync_api.expect(node).to_contain_text("Hand off?", timeout=20000)
+        page.get_by_test_id("graph-ask-handover-choose").click()
+        page.get_by_test_id("handover-all").click()
+        relayed = page.get_by_test_id("ask-agent")
+        sync_api.expect(relayed).to_have_text("worker", timeout=30000)
+        sync_api.expect(page.get_by_test_id("waiting-all")).to_contain_text(
+            "1 action waits for your approval")
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(90) == 0, process.communicate()[1][-800:]
+        hosted_worker["host"].wait()
+    finally:
+        stop()
+    assert page.problems == []

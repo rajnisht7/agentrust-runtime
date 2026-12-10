@@ -293,8 +293,16 @@ class Runs:
         if not finished:
             found.update(self.quiet(directory, files))
             if (directory / asks.ASKS).exists():
-                found["waiting"] = len(asks.waiting(directory / asks.ASKS))
-                found["choosing"] = len(asks.ways(directory / asks.ASKS))
+                waiting = asks.waiting(directory / asks.ASKS)
+                ways = asks.ways(directory / asks.ASKS)
+                found["waiting"] = len(waiting)
+                found["choosing"] = len(ways)
+                # Relayed from runs this one handed tasks to: the page counts
+                # each only once when that run is listed too.
+                found["relayed"] = [e["child_run"] for e in waiting
+                                    if isinstance(e.get("child_run"), str)]
+                found["relayed_ways"] = [e["child_run"] for e in ways
+                                         if isinstance(e.get("child_run"), str)]
         return found
 
     def waiting(self, name: str) -> list[dict[str, Any]] | None:

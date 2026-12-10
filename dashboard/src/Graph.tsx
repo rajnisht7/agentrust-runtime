@@ -464,8 +464,21 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         data: {
           label: (
             <div className="text-left text-[11px] leading-tight" data-testid="graph-ask">
-              <div className="font-semibold text-amber-700 dark:text-amber-400">Approve?</div>
+              <div className="font-semibold text-amber-700 dark:text-amber-400">{a.handover ? "Hand off?" : "Approve?"}</div>
               <div className="truncate">{a.tool}</div>
+              {a.handover ? (
+              <div className="mt-1 flex gap-1">
+                <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
+                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Hand over all</button>
+                <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-handover-choose"
+                        onClick={(e) => { e.stopPropagation(); onSelect(`ask:${a.id}`); }}>Choose…</button>
+                <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
+                        disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
+                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
+              </div>
+              ) : (
               <div className="mt-1 flex gap-1">
                 <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
@@ -477,6 +490,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
                         disabled={busy?.has(a.id)} data-testid="graph-ask-explore"
                         onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false, true); }}>Explore</button>
               </div>
+              )}
             </div>
           ),
         },
@@ -550,7 +564,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways, onSelect]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);

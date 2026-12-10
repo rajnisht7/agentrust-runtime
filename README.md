@@ -221,6 +221,37 @@ In the quick tier the agent could reach the `ca2a` edge without cMCP (it could
 read the token from cMCP's environment); the record would still show the
 delegation, without cMCP's tool call.
 
+### Approvals across a hand-off
+
+In a run with `--approvals` that delegates, every hand-off is asked (the
+hand-off tool can never run without asking), and allowing it you choose what
+of the run's approvals the other agent's run gets:
+
+- **Hand over all**: its wait, deny limit, exploring, tool aliases, and as
+  tools it may run without asking the run's own and any you allowed "for the
+  run". Allowing with no choice (`agentrust approve RUN ASK`) hands over all.
+- **A selection** (`--handover selected --keep deny_limit --keep except:search`,
+  or the dashboard's Choose...): what it must still ask you, and what it may do
+  without asking, each ticked or not; the wait always comes along. It can
+  only narrow what the run had, never widen it.
+- **Don't hand over** (`--handover none`): the other agent's run acts without
+  asking you. The dashboard warns, and the record says it was your choice.
+
+The host gives the child run's contract the approvals handed, or its own where
+they are stricter; a host with no model gateway cannot hold actions and
+refuses the hand-off. While the parent waits, the child's held actions and its
+ways to choose from appear in the parent run, named by the agent (dashboard,
+`agentrust approve`), and your answers go back to it over the same cA2A
+connection (the host's status token), signed in the child's own record.
+"Allow this exact action for the run" is not handed over (each run commits to
+arguments with its own key); guidance texts stay with the parent.
+
+In the record: the approval of the hand-off says `handover`, the `delegation`
+the approvals handed; trace-spec flags a hand-off that is not what you chose
+or gives more than the run had (`handover_mismatch`, `handover_exceeds`), and
+the run group fails if the child's contract asks less than it was handed
+(`child_oversight_lower`); `oversight_dropped` notes a "Don't hand over".
+
 ## Dashboard
 
 ```

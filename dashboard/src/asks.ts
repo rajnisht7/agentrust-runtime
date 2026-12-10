@@ -154,3 +154,21 @@ export function waitingWords(waiting: number, choosing: number): string {
   ];
   return parts.join("; ");
 }
+
+/** What waits across *waiting* runs, each question once: one relayed into a
+ * run from a run it handed a task to is counted there, not again here, when
+ * that run is among *all* listed. */
+export function waitingTotals(
+  waiting: readonly { waiting?: number; choosing?: number; relayed?: string[]; relayed_ways?: string[] }[],
+  all: readonly { run_id?: string | null }[],
+): { waiting: number; choosing: number } {
+  const listed = new Set(all.map((r) => r.run_id).filter((id): id is string => typeof id === "string"));
+  const twice = (ids: string[] | undefined) => (ids ?? []).filter((id) => listed.has(id)).length;
+  let actions = 0;
+  let choices = 0;
+  for (const r of waiting) {
+    actions += (r.waiting ?? 0) - twice(r.relayed);
+    choices += (r.choosing ?? 0) - twice(r.relayed_ways);
+  }
+  return { waiting: Math.max(0, actions), choosing: Math.max(0, choices) };
+}
