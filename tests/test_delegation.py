@@ -245,3 +245,53 @@ def test_a_host_that_stops_answering_ends_the_wait() -> None:
     ended, why = edge._wait("http://127.0.0.1:9", "sha256:" + "0" * 64, "token")
     assert ended is None and "stopped answering" in why
     assert __import__("time").monotonic() - started < 5
+
+
+def test_a_revoked_agent_is_asked_for_and_kept_from_its_tasks(hosted: dict[str, Any],
+                                                               monkeypatch: Any) -> None:
+    import threading
+    import time
+
+    from agentrust_trace.signals import run_report
+
+    from agentrust_runtime import asks
+
+    tmp = hosted["tmp"]
+    runs = tmp / "runs"
+
+    def person() -> None:
+        deadline = time.monotonic() + 90
+        # After the first hand-off ends (its child run has a bundle), revoke the agent.
+        while time.monotonic() < deadline and not list(runs.glob("*/bundle.json")):
+            time.sleep(0.05)
+        [path] = [p for p in runs.glob(f"*/{asks.ASKS}")
+                  if not (p.parent / "bundle.json").exists()]
+        asks.change(path, "revoke", "agent", "worker")
+        for allow in (True, False):
+            while time.monotonic() < deadline:
+                open_ = [e["ask"] for e in asks.waiting(path) if "authority" in e]
+                if open_:
+                    asks.answer(path, open_[0], allow)
+                    break
+                time.sleep(0.05)
+
+    threading.Thread(target=person, daemon=True).start()
+    monkeypatch.setenv("DELEGATOR_PAUSE", "3")
+    result = run_agent(
+        {"requester": {"id": "workload:parent"}, "scope": {"tools": ["agent.delegate", "search"]}},
+        hosted["requester"],
+        [sys.executable, str(AGENTS / "delegator.py"), "worker", "one", "two", "three"],
+        runs_dir=runs, cmcp_config=delegation_cmcp_setup(tmp / "cmcp"),
+        delegate={"worker": hosted["url"]}, task="Ask the worker three things")
+    hosted["host"].wait()
+    assert result.exit_code == 1  # the third hand-off was refused
+    parent = _bundle(result.directory)
+    ca2a = [(b["kind"], b["body"].get("change") or b["body"].get("agent"))
+            for b in parent["blocks"] if b["edge"] == "ca2a"
+            and b["kind"] in ("authority", "delegation")]
+    assert ca2a == [("delegation", "worker"), ("authority", "revoke"),
+                    ("authority", "allow_once"), ("delegation", "worker"), ("authority", "keep")]
+    assert len([d for d in runs.iterdir() if d != result.directory]) == 2  # no third child
+    report = run_report(parent["blocks"], parent["contract"])
+    assert report["verification"] == {"classification": "verified", "codes": []}
+    assert [f for f in report["signals"] if f["severity"] == "hard"] == []

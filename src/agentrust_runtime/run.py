@@ -386,8 +386,8 @@ class RecordedRun:
 
             self._delegate_token = write_delegate_file(
                 directory / "edges" / DELEGATE_FILE, requester, self.delegate,
-                self.contract.get("scope", {}),
-                directory / asks.ASKS if self._approval_rules is not None else None,
+                self.contract.get("scope", {}), directory / asks.ASKS,
+                approvals=self._approval_rules is not None,
             )
 
     def start(self) -> None:

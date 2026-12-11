@@ -30,13 +30,17 @@ import json
 import os
 import pathlib
 import re
+import contextlib
+import logging
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Mapping
-from typing import Any
+from collections import Counter
+from collections.abc import Callable, Mapping
+from typing import Any, NamedTuple
 
 from agentrust_trace.behavior import block_digest
 from agentrust_trace.edge import ATTESTATION, RunContext, Sink, committer_for, open_edge
@@ -51,6 +55,8 @@ CREDENTIAL_SECONDS = 24 * 3600
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _OUTCOMES = ("completed", "blocked", "failed", "killed", "abandoned")
 _ANSWER_MAX = 64 * 1024
+
+logger = logging.getLogger(__name__)
 
 
 def _failed(agent: str, ended: Mapping[str, Any]) -> str:
@@ -81,10 +87,13 @@ def write_delegate_file(
     peers: Mapping[str, str],
     scope: Mapping[str, Any],
     asks_path: pathlib.Path | None = None,
+    approvals: bool = False,
 ) -> str:
     """Issue the run's credential and write the edge's settings (0600). Returns
     the token the agent.delegate tool must present to the edge. *asks_path*:
-    the run's approvals.jsonl, when it holds actions for a person."""
+    the run's approvals.jsonl, where a person may revoke an agent; *approvals*,
+    whether the run also holds each action for a person (then each hand-off
+    carries what of them the person handed over)."""
     from ca2a_runtime.delegation.credential import DelegationCredential
 
     for name, url in peers.items():
@@ -111,12 +120,159 @@ def write_delegate_file(
         "holder_key": _b64(holder.private_bytes_raw()),
         "scope": {k: v for k, v in scope.items() if k in ("tools", "models")},
         "token": token,
-        **({"asks": str(asks_path)} if asks_path is not None else {}),
+        **({"asks": str(asks_path), "approvals": approvals} if asks_path is not None else {}),
     }
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(settings, handle)
     return token
+
+
+class _Sent(NamedTuple):
+    """A hand-off that started a run on the host: where, which run, and its block."""
+
+    url: str
+    child_run: str
+    token: str
+    block: dict[str, Any]
+
+
+class AgentAuthority:
+    """Which agents a person revoked this run's hand-offs to, on the ca2a chain.
+
+    A person revokes or restores in the run's approvals.jsonl
+    (``{"authority": "revoke" | "restore", "kind": "agent", "name"}``); the
+    edge signs each as an ``authority`` block before its next hand-off. A
+    hand-off to a revoked agent waits for the person (``hold``): Allow once,
+    Restore, or Keep revoked; whether it is made is decided with its block
+    (``take``, under ``lock``), as trace-spec reads the chain.
+    """
+
+    POLL_SECONDS = 0.2
+    WAIT_SECONDS = 300
+    PERSON = "local-user"
+
+    def __init__(self, asks_path: pathlib.Path, sign: Callable[[str, str, str], str], *,
+                 wait_seconds: float = WAIT_SECONDS,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.asks_path = asks_path
+        self._sign_block = sign
+        self.wait_seconds = wait_seconds
+        self._clock = clock
+        #: Held from deciding a hand-off to signing it, and while a change is signed.
+        self.lock = threading.RLock()
+        self._offset = 0
+        self._queue: list[tuple[str, str]] = []
+        self._revoked: set[str] = set()
+        self._once: Counter[str] = Counter()
+        self._answers: dict[str, tuple[bool, bool]] = {}
+        self._stopping = threading.Event()
+        self._watcher: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Sign changes as they come."""
+        self._watcher = threading.Thread(target=self._watch, name="ca2a-authority", daemon=True)
+        self._watcher.start()
+
+    def stop(self) -> None:
+        """Stop signing changes; called before the chain closes."""
+        self._stopping.set()
+        if self._watcher is not None:
+            self._watcher.join(5)
+
+    def _watch(self) -> None:
+        while not self._stopping.wait(self.POLL_SECONDS):
+            try:
+                self.sync()
+            except Exception:
+                logger.exception("authority: could not sign a change")
+
+    def sync(self) -> None:
+        """Read what was written since; sign the person's changes in order."""
+        from agentrust_runtime import asks
+
+        with self.lock:
+            entries, self._offset = asks.read(self.asks_path, self._offset)
+            for entry in entries:
+                how, name = entry.get("authority"), entry.get("name")
+                if how in ("revoke", "restore") and entry.get("kind") == "agent" and (
+                        isinstance(name, str) and name):
+                    self._queue.append((how, name))
+                ask = entry.get("answer")
+                if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
+                        ask not in self._answers):
+                    allow = entry["allow"]
+                    self._answers[ask] = (allow, allow and entry.get("restore") is True)
+            while self._queue:
+                how, name = self._queue[0]
+                if (how == "revoke") != (name in self._revoked):
+                    self._sign(how, name, self.PERSON)
+                self._queue.pop(0)
+
+    def take(self, agent: str) -> bool:
+        """Whether a hand-off to *agent* may be made now; call under ``lock``. A
+        revoked agent takes a task on an allow-once, which it uses."""
+        with self.lock:
+            self.sync()
+            if agent not in self._revoked:
+                return True
+            if self._once[agent] > 0:
+                self._once[agent] -= 1
+                return True
+            return False
+
+    def hold(self, agent: str) -> None:
+        """While *agent* is revoked, wait for the person: Allow once, Restore, or
+        Keep revoked, signed here; then ``take`` decides."""
+        from agentrust_runtime import asks
+
+        self.sync()
+        with self.lock:
+            if agent not in self._revoked:
+                return
+        ask = secrets.token_hex(8)
+        until = self._clock() + self.wait_seconds
+        asks.append(self.asks_path, {"ask": ask, "edge": "ca2a",
+                                     "authority": {"kind": "agent", "name": agent},
+                                     "until": round(until, 3)})
+        how: str | None
+        while True:
+            self.sync()
+            with self.lock:
+                given = self._answers.get(ask)
+                back = agent not in self._revoked
+            if back:
+                how, by = None, self.PERSON  # restored meanwhile: nothing to sign
+                break
+            if given is not None:
+                how = "restore" if given[1] else "allow_once" if given[0] else "keep"
+                by = self.PERSON
+                break
+            if self._clock() >= until:
+                how, by = "keep", "timeout"
+                break
+            time.sleep(self.POLL_SECONDS)
+        with self.lock:
+            digest = None
+            if how is not None and agent in self._revoked:
+                digest = self._sign(how, agent, by)
+            asks.append(self.asks_path, {"closed": ask, "allow": how != "keep", "by": by,
+                                         "authority": digest})
+
+    def _sign(self, how: str, name: str, by: str) -> str:
+        from agentrust_runtime import asks
+
+        digest = self._sign_block(how, name, by)
+        if how == "revoke":
+            self._revoked.add(name)
+        elif how == "restore":
+            self._revoked.discard(name)
+            self._once.pop(name, None)
+        elif how == "allow_once":
+            self._once[name] += 1
+        asks.append(self.asks_path, {"signed": how, "edge": "ca2a", "kind": "agent",
+                                     "name": name, "by": by, "block": digest})
+        return digest
 
 
 class DelegationEdge:
@@ -148,6 +304,8 @@ class DelegationEdge:
         self.scope: dict[str, Any] = dict(settings["scope"])
         self.token: str = settings["token"]
         self.asks_path = pathlib.Path(settings["asks"]) if settings.get("asks") else None
+        # Settings from before "approvals" was its own key had "asks" only with them.
+        self.approvals = self.asks_path is not None and settings.get("approvals", True) is True
         self._used: set[str] = set()  # grants a hand-off has taken
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
@@ -157,29 +315,71 @@ class DelegationEdge:
         self._commit = committer_for(run)
         # The quick tier attests nothing: this edge's key was made for the run.
         self._live = open_edge(run, "ca2a", sink=sink, timer=timer, ext={ATTESTATION: "none"})
+        self.authority = (AgentAuthority(self.asks_path, self._sign_authority)
+                          if self.asks_path is not None else None)
+        if self.authority is not None:
+            self.authority.start()
 
     def close(self) -> None:
         """Stop heartbeats and write the last one."""
+        if self.authority is not None:
+            self.authority.stop()
         self._live.close()
+
+    def _sign_authority(self, how: str, name: str, by: str) -> str:
+        block = self._live.append("authority", {"change": how, "kind": "agent", "name": name,
+                                                "by": by})
+        return block_digest(block)
 
     def delegate(self, agent: str, task: str) -> tuple[bool, str]:
         """Hand *task* to *agent* and wait for its answer: (completed, text)."""
-        from ca2a_runtime.errors import CA2AError
-        from ca2a_runtime.transport.client import send_task
-
-        url = self.peers.get(agent)
-        if url is None:
+        if agent not in self.peers:
             return False, f"no agent named {agent!r}; this run may delegate to: " + (
                 ", ".join(sorted(self.peers)) or "none")
         if not isinstance(task, str) or not task.strip():
             return False, "the task is empty"
+        if self.authority is not None:
+            self.authority.hold(agent)  # a revoked agent waits for the person
+        with self.authority.lock if self.authority is not None else contextlib.nullcontext():
+            # Decided and signed together: no change a person makes falls between.
+            if self.authority is not None and not self.authority.take(agent):
+                return False, (f"handing tasks to {agent} was revoked for this run, and the "
+                               "person did not allow it back")
+            sent = self._send(agent, task)
+        if not isinstance(sent, _Sent):
+            return sent
+        url, child_run, token, handed = sent
+        relay = (_Relay(self.asks_path, url, child_run, token, agent)
+                 if self.approvals and self.asks_path is not None else None)
+        ended, why = self._wait(url, child_run, token, relay)
+        if ended is None:
+            # No end to record: the delegation stays without a result (the group
+            # check reports it unfinished). The agent gets an error, not a hang.
+            return False, f"{agent}'s run {child_run} has no recorded end: {why}"
+        ok = ended["outcome"] == "completed"
+        text = ended["answer"] if ok else _failed(agent, ended)
+        self._live.append("delegation_result", {
+            "child_run": child_run, "child_end": ended["child_end"], "outcome": ended["outcome"],
+            # The text the tool returns, which cMCP commits as its result.
+            "result": self._commit.bytes(text.encode("utf-8", "surrogatepass")),
+        }, parents=[block_digest(handed)])
+        return ok, text
+
+    def _send(self, agent: str, task: str) -> tuple[bool, str] | _Sent:
+        """Hand *task* to *agent*'s host and sign the delegation, or (False, why)
+        when no run was started."""
+        from ca2a_runtime.errors import CA2AError
+        from ca2a_runtime.transport.client import send_task
+
+        url = self.peers[agent]
         credential = self.chain[-1].credential_id
         # The agent.delegate call's arguments, as cMCP commits them.
-        given: dict[str, Any] = {"args": self._commit.json({"agent": agent, "task": task})}
+        given: dict[str, Any] = {"agent": agent,
+                                 "args": self._commit.json({"agent": agent, "task": task})}
         if self.scope:
             given["scope"] = self.scope
         handed: dict[str, Any] | None = None
-        if self.asks_path is not None:
+        if self.approvals:
             decided = self._handover(given["args"])
             if decided is None:
                 return False, (f"the hand-off to {agent} was not allowed with a choice of what "
@@ -206,23 +406,9 @@ class DelegationEdge:
                 and isinstance(token, str) and token):
             self._live.append("delegation", {"credential": credential, **given})
             return False, f"{agent} accepted the task but named no run for it"
-        handed = self._live.append(
+        block = self._live.append(
             "delegation", {"credential": credential, "child_run": child_run, **given})
-        relay = (_Relay(self.asks_path, url, child_run, token, agent)
-                 if self.asks_path is not None else None)
-        ended, why = self._wait(url, child_run, token, relay)
-        if ended is None:
-            # No end to record: the delegation stays without a result (the group
-            # check reports it unfinished). The agent gets an error, not a hang.
-            return False, f"{agent}'s run {child_run} has no recorded end: {why}"
-        ok = ended["outcome"] == "completed"
-        text = ended["answer"] if ok else _failed(agent, ended)
-        self._live.append("delegation_result", {
-            "child_run": child_run, "child_end": ended["child_end"], "outcome": ended["outcome"],
-            # The text the tool returns, which cMCP commits as its result.
-            "result": self._commit.bytes(text.encode("utf-8", "surrogatepass")),
-        }, parents=[block_digest(handed)])
-        return ok, text
+        return _Sent(url, child_run, token, block)
 
     def _handover(self, args: str) -> tuple[str, dict[str, Any] | None] | None:
         """What the person allowing this hand-off chose (the model gateway's

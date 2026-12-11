@@ -262,14 +262,18 @@ that enforces it, signed on that edge's chain before its next use:
 |---|---|
 | a model (model gateway) | the call is held before it reaches the model and asked: **Allow once**, **Restore** (back for the rest of the run) or **Keep revoked** (the agent gets an error). It waits up to the approvals timeout, at most 5 minutes (a client gives up after 10 with nothing sent). |
 | an "allow for the run" answer (model gateway) | the action is asked again like any other |
-| a tool the contract lets run without asking (model gateway) | its actions are asked, judged as of the model call that asked for them |
+| a tool the contract lets run without asking (model gateway and cMCP) | its actions are asked, judged as of the model call that asked for them; cMCP runs it only with an approval |
+| a tool (cMCP) | the call waits for you: Allow once, Restore or Keep revoked (it is refused, signed as `agentrust:revoked`, and the run goes on) |
+| handing tasks to an agent (cA2A edge) | the hand-off waits for you likewise; kept revoked, it is not made and the delegating agent gets an error |
 
 A revoke of a model waits until the calls to it already under way are
 recorded, so the record never shows a call that started before the revoke as
 coming after it; calls made meanwhile wait for the revoke. The gateway's own
 calls (going on after a denial, exploring) are not asked: with the model
-revoked, the agent's turn ends with its denials. A hand-off allowed after a
-revoke hands over only what the run still has.
+revoked, the agent's turn ends with its denials. cMCP and the cA2A edge decide
+a call or a hand-off as they sign it, with no change signed in between: revoked
+with no allow-once left, it is refused. A hand-off allowed after a revoke hands
+over only what the run still has.
 
 The record holds each change as an `authority` block (`revoke`, `restore`,
 `allow_once`, `keep`, and who); trace-spec flags a use after a revoke with no
