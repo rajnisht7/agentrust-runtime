@@ -18,6 +18,7 @@ from agentrust_trace.edge import load_run_file
 
 from agentrust_runtime.model_gateway.app import create_app, parse_upstreams
 from agentrust_runtime.model_gateway.approvals import Gate, Rules
+from agentrust_runtime.model_gateway.authority import Authority
 from agentrust_runtime.model_gateway.edge import ModelEdge
 
 
@@ -52,17 +53,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agentrust-model-gateway: {exc}", file=sys.stderr)
         return 2
     gate = None
-    if args.approvals is not None or args.asks is not None:
-        if args.approvals is None or args.asks is None:
-            print("agentrust-model-gateway: --approvals and --asks go together", file=sys.stderr)
-            return 2
+    authority = None
+    if args.approvals is not None and args.asks is None:
+        print("agentrust-model-gateway: --approvals needs --asks", file=sys.stderr)
+        return 2
+    if args.asks is not None:
         try:
-            gate = Gate(Rules.load(args.approvals), args.asks, edge)
+            rules = Rules.load(args.approvals) if args.approvals is not None else None
         except (OSError, ValueError, KeyError, TypeError) as exc:
             print(f"agentrust-model-gateway: cannot read the approvals rules: {exc}",
                   file=sys.stderr)
             return 2
-    uvicorn.run(create_app(edge, upstreams, gate=gate), host=args.host, port=args.port)
+        authority = Authority(args.asks, edge, wait_seconds=(
+            rules.timeout_seconds if rules is not None else Authority.HOLD_SECONDS))
+        if rules is not None:
+            gate = Gate(rules, args.asks, edge, authority=authority)
+    uvicorn.run(create_app(edge, upstreams, gate=gate, authority=authority),
+                host=args.host, port=args.port)
     return 0
 
 

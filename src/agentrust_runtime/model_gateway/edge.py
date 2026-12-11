@@ -28,6 +28,8 @@ class Recorded:
 
     digest: str
     requested: list[dict[str, str]] = field(default_factory=list)
+    #: Its place on the gateway's chain.
+    seq: int = -1
 
 
 class ModelEdge:
@@ -106,7 +108,7 @@ class ModelEdge:
             "model_call", body, parents=after, provenance=provenance or None,
             duration_ms=duration_ms,
         )
-        return Recorded(block_digest(block), list(body.get("requested_tools", [])))
+        return Recorded(block_digest(block), list(body.get("requested_tools", [])), block["seq"])
 
     def approve(
         self,
@@ -168,6 +170,22 @@ class ModelEdge:
 
     def _text(self, text: str) -> str:
         return self._commit.bytes(text.encode("utf-8", "surrogatepass"))
+
+    def authority(self, change: str, kind: str, by: str, *, name: str | None = None,
+                  approval: str | None = None) -> tuple[str, int]:
+        """Sign a change to what the agent may do (an ``authority`` block): *name*
+        the model or excepted tool, or for an allowance its *approval* (digest).
+        Returns the block digest and its seq."""
+        body: dict[str, Any] = {"change": change, "kind": kind, "by": by}
+        provenance: dict[str, str] = {}
+        if approval is not None:
+            body["approval"] = approval
+        else:
+            body["name"], hashed = identifier(name or "")
+            if hashed:
+                provenance["/body/name"] = "derived"
+        block = self._live.append("authority", body, provenance=provenance or None)
+        return block_digest(block), block["seq"]
 
     def choose(self, alternatives: str, approver: str, index: int | None) -> str:
         """Sign the answer to *alternatives*: path *index* chosen, or none."""

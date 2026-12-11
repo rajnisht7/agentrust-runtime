@@ -31,6 +31,16 @@ line, only ever appended to:
 - ``{"chosen": id, "path": index or null, "by": who, "choice": digest}``: the
   gateway signed the choice (``by`` as for ``closed``; null when declined).
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
+- ``{"authority": "revoke" | "restore", "kind", "name"}`` (or ``"approval"``, a
+  digest, for an ``allowance``): a person takes back, or gives back, what the
+  agent may do (``AUTHORITY``). Each edge enforcing that kind acts on it.
+- ``{"signed": change, "edge", "kind", "name" | "approval", "by", "block"}``: an
+  edge signed an ``authority`` block (``revoke``, ``restore``, ``allow_once``,
+  ``keep``).
+- ``{"ask": id, "edge", "authority": {"kind", "name"}, "until"}``: the agent
+  needs what was revoked; the edge holds that use. Answered ``{"answer": id,
+  "allow": bool}``, with ``"restore": true`` to give it back for the rest of
+  the run; not allowing keeps it revoked.
 
 In the quick tier the agent runs as the same user and could write here too; the
 confined tier keeps the run directory from it.
@@ -48,6 +58,10 @@ from typing import Any
 ASKS = "approvals.jsonl"
 #: What a person's answer may ask to remember for the rest of the run.
 REMEMBER = ("action", "tool")
+#: What a person may revoke during a run, and the edges that enforce each kind
+#: (docs/rfcs/behavior-trace.md): each signs and holds it on its own chain.
+AUTHORITY = {"model": ("model-gateway",), "allowance": ("model-gateway",),
+             "exception": ("model-gateway", "cmcp"), "tool": ("cmcp",), "agent": ("ca2a",)}
 
 
 def create(path: pathlib.Path) -> None:
@@ -112,10 +126,11 @@ HANDOVER = ("all", "none", "selected")
 
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
            explore: bool = False, handover: str | None = None,
-           keep: list[str] | None = None) -> bool:
+           keep: list[str] | None = None, restore: bool = False) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
     *explore*, on a denial: ask the model for other ways. *handover*, allowing a
-    hand-off: what of the approvals the child run gets; *keep* with "selected"."""
+    hand-off: what of the approvals the child run gets; *keep* with "selected".
+    *restore*, allowing a use of what was revoked: give it back for the run."""
     if remember is not None and remember not in REMEMBER:
         raise ValueError(f"remember is one of {', '.join(REMEMBER)}")
     if remember is not None and not allow:
@@ -127,8 +142,13 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
     if (keep is not None) != (handover == "selected") or (keep is not None and not (
             isinstance(keep, list) and all(isinstance(k, str) for k in keep))):
         raise ValueError("keep lists what a selected handover keeps, and goes with it only")
-    if ask not in {e["ask"] for e in waiting(path)}:
+    if restore and not allow:
+        raise ValueError("only an allowed use can restore what was revoked")
+    open_ = {e["ask"]: e for e in waiting(path)}
+    if ask not in open_:
         return False
+    if restore and "authority" not in open_[ask]:
+        raise ValueError("only a use of what was revoked can be restored")
     entry: dict[str, Any] = {"answer": ask, "allow": allow}
     if remember is not None:
         entry["remember"] = remember
@@ -138,9 +158,46 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["handover"] = handover
     if keep is not None:
         entry["keep"] = keep
+    if restore:
+        entry["restore"] = True
     append(path, entry)
     return True
 
+
+def change(path: pathlib.Path, how: str, kind: str, name: str | None = None,
+           approval: str | None = None) -> None:
+    """A person revokes (*how* ``revoke``) or restores what the agent may do: a
+    *kind* of ``AUTHORITY`` named *name*, or for an ``allowance`` the *approval*
+    (digest) that allowed it for the run."""
+    if how not in ("revoke", "restore"):
+        raise ValueError("revoke or restore")
+    if kind not in AUTHORITY:
+        raise ValueError(f"kind is one of {', '.join(AUTHORITY)}")
+    given = approval if kind == "allowance" else name
+    other = name if kind == "allowance" else approval
+    if not isinstance(given, str) or not given or other is not None:
+        raise ValueError("an allowance names its approval; any other kind, its name")
+    append(path, {"authority": how, "kind": kind,
+                  **({"approval": approval} if kind == "allowance" else {"name": name})})
+
+
+def revoked(path: pathlib.Path) -> dict[str, list[dict[str, str]]]:
+    """What each edge has revoked now, as signed: edge -> [{"kind", "name" or
+    "approval"}], in the order revoked."""
+    entries, _ = read(path)
+    now: dict[str, dict[tuple[str, str], dict[str, str]]] = {}
+    for entry in entries:
+        how, edge, kind = entry.get("signed"), entry.get("edge"), entry.get("kind")
+        key = entry.get("approval") if kind == "allowance" else entry.get("name")
+        if not (isinstance(edge, str) and isinstance(kind, str) and isinstance(key, str)):
+            continue
+        held = now.setdefault(edge, {})
+        if how == "revoke":
+            held[(kind, key)] = {"kind": kind,
+                                 ("approval" if kind == "allowance" else "name"): key}
+        elif how == "restore":
+            held.pop((kind, key), None)
+    return {edge: list(held.values()) for edge, held in now.items() if held}
 
 def ways(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]]:
     """The lists of ways still waiting for a choice."""
@@ -178,8 +235,24 @@ def _regular(fd: int) -> bool:
 def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     """Take a person's reply from a page or a relay, as (HTTP status, JSON body):
     ``{"id", "allow"}``, optionally ``"remember": "action"`` or ``"tool"``
-    (allowing) or ``"explore": true`` (denying), answers a held action;
-    ``{"ways", "path"}`` (a path's number, or null for none) chooses a way."""
+    (allowing) or ``"explore": true`` (denying), or ``"restore": true``
+    (allowing a held use of what was revoked), answers a held action;
+    ``{"ways", "path"}`` (a path's number, or null for none) chooses a way;
+    ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
+    revokes or restores what the agent may do."""
+    if isinstance(body, dict) and "authority" in body:
+        if not set(body) <= {"authority", "kind", "name", "approval"} or not all(
+                isinstance(body.get(k), str) for k in ("authority", "kind")):
+            return 400, {"error": 'send {"authority": "revoke" or "restore", "kind": text, '
+                                  '"name": text} (an allowance: "approval": its digest)'}
+        try:
+            change(path, body["authority"], body["kind"], body.get("name"),
+                   body.get("approval"))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        except OSError:
+            return 500, {"error": "the change could not be written"}
+        return 200, {body["authority"]: body.get("name") or body.get("approval")}
     if isinstance(body, dict) and set(body) == {"ways", "path"}:
         index = body["path"]
         if not isinstance(body["ways"], str) or not (index is None or (
@@ -195,7 +268,8 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
             409, {"error": "nothing is waiting for that choice"})
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
-                                                    "handover", "keep"}
+                                                    "handover", "keep", "restore"}
+            or body.get("restore") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
             or body.get("remember") not in (None, *REMEMBER)
             or (body.get("remember") is not None and not body["allow"])
@@ -206,7 +280,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     try:
         done = answer(path, body["id"], body["allow"], body.get("remember"),
                       explore=body.get("explore") is True, handover=body.get("handover"),
-                      keep=body.get("keep"))
+                      keep=body.get("keep"), restore=body.get("restore") is True)
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

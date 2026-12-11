@@ -12,11 +12,16 @@ it takes another way in the same turn; otherwise, with no action left, the turn
 ends. After ``deny_limit``
 denials the gateway asks the wrapper to stop the run and refuses every later
 model call.
+
+What a person revoked (authority.Authority) narrows this: an exception revoked
+is asked like any action, as of the model call that asked for it, and an
+allowance revoked no longer answers for the person.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import pathlib
@@ -25,11 +30,14 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import RequestedTool
+
+if TYPE_CHECKING:
+    from agentrust_runtime.model_gateway.authority import Authority
 
 logger = logging.getLogger(__name__)
 
@@ -114,26 +122,37 @@ class Gate:
         edge: ModelEdge,
         *,
         clock: Callable[[], float] = time.time,
+        authority: Authority | None = None,
     ) -> None:
         self.rules = rules
         self.asks_path = asks_path
         self.edge = edge
+        self.authority = authority
         self._clock = clock
         self._offset = 0
         self._answers: dict[str, dict[str, Any]] = {}
         self._choices: dict[str, int | None] = {}  # ways -> the path a person chose
         # What a person said to allow again: (tool, args commitment) or tool,
-        # mapped to the approval that said so.
-        self._actions: dict[tuple[str, str], str] = {}
-        self._tools: dict[str, str] = {}
+        # mapped to the approvals that said so, in order.
+        self._actions: dict[tuple[str, str], list[str]] = {}
+        self._tools: dict[str, list[str]] = {}
         self._denied = 0
         self.stopped: str | None = None
         # Answers are settled on worker threads, concurrent calls at once.
         self._lock = threading.Lock()
 
-    def needs(self, tools: list[RequestedTool]) -> bool:
-        """Whether any of these actions is held for an answer."""
-        return any(t.client and t.name not in self.rules.except_tools for t in tools)
+    def needs(self, call: Recorded, tools: list[RequestedTool]) -> bool:
+        """Whether any of these actions (asked for by *call*) is held for an answer."""
+        return any(t.client and not self._exempt(t.name, call) for t in tools)
+
+    def _exempt(self, tool: str, call: Recorded) -> bool:
+        """Whether *tool* runs without asking: an exception not revoked as of *call*."""
+        return tool in self.rules.except_tools and (
+            self.authority is None or tool not in self.authority.lifted("exception", call.seq))
+
+    def _signing(self) -> contextlib.AbstractContextManager[Any]:
+        """Held while an answer is decided and signed, so no revoke falls between."""
+        return self.authority.lock if self.authority is not None else contextlib.nullcontext()
 
     def hands_off(self, tool: str) -> bool:
         """Whether a call of *tool* (as the model names it) hands a task to another agent."""
@@ -149,8 +168,11 @@ class Gate:
         *keep* names (the wait always: keeping none of the asking is "none")."""
         if handover == "none":
             return None
+        lifted = self.authority.lifted("exception") if self.authority is not None else set()
+        taken = self.authority.lifted("allowance") if self.authority is not None else set()
         with self._lock:
-            free = sorted({*self.rules.except_tools, *self._tools})
+            free = sorted({*(self.rules.except_tools - lifted),
+                           *(t for t, by in self._tools.items() if set(by) - taken)})
         rules = self.rules
         whole: dict[str, Any] = {"timeout_seconds": rules.timeout_seconds}
         if rules.deny_limit is not None:
@@ -220,15 +242,11 @@ class Gate:
         denied = Denials()
         try:
             for i, tool in enumerate(tools):
-                if not tool.client or tool.name in self.rules.except_tools:
+                if not tool.client or self._exempt(tool.name, call):
                     continue
                 # A hand-off is always asked (it is never remembered: see _settle).
                 handoff = self.hands_off(tool.name)
-                source = self._remembered(tool.name, call.requested[i]["args"])
-                if source is not None:
-                    digest = await asyncio.to_thread(self.edge.approve, call, i, allow=True,
-                                                     approver=REMEMBERED, source=source)
-                    self._granted(call, i, digest)
+                if await asyncio.to_thread(self._repeat, call, i, tool.name):
                     continue
                 ask = secrets.token_hex(8)
                 until = self._clock() + self.rules.timeout_seconds
@@ -269,14 +287,34 @@ class Gate:
             raise
         return denied
 
-    def _remembered(self, tool: str, args: str) -> str | None:
-        with self._lock:
-            return self._actions.get((tool, args)) or self._tools.get(tool)
+    def _repeat(self, call: Recorded, index: int, tool: str) -> bool:
+        """Approve action *index* again when a person said to allow it for the run
+        and that allowance is not revoked; whether it was."""
+        with self._signing():
+            taken = self.authority.lifted("allowance") if self.authority is not None else set()
+            with self._lock:
+                said = [*self._actions.get((tool, call.requested[index]["args"]), []),
+                        *self._tools.get(tool, [])]
+            source = next((s for s in said if s not in taken), None)
+            if source is None:
+                return False
+            digest = self.edge.approve(call, index, allow=True, approver=REMEMBERED,
+                                       source=source)
+        self._granted(call, index, digest)
+        return True
 
     def _settle(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
         remember: Any, denied: Denials, explore: bool = False,
         handing: tuple[str, Any] | None = None,
+    ) -> None:
+        with self._signing():
+            self._settle_locked(call, ask, index, tool, allow, by, remember, denied, explore,
+                                handing)
+
+    def _settle_locked(
+        self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
+        remember: Any, denied: Denials, explore: bool, handing: tuple[str, Any] | None,
     ) -> None:
         guide = None if allow else self.rules.guide(tool.name)
         explore = explore and not allow and by == PERSON
@@ -301,9 +339,10 @@ class Gate:
         with self._lock:
             if allow:
                 if remember == "action":
-                    self._actions[(tool.name, call.requested[index]["args"])] = digest
+                    self._actions.setdefault((tool.name, call.requested[index]["args"]),
+                                             []).append(digest)
                 elif remember == "tool":
-                    self._tools[tool.name] = digest
+                    self._tools.setdefault(tool.name, []).append(digest)
                 return
             if by == SHUTDOWN:
                 return

@@ -252,6 +252,31 @@ or gives more than the run had (`handover_mismatch`, `handover_exceeds`), and
 the run group fails if the child's contract asks less than it was handed
 (`child_oversight_lower`); `oversight_dropped` notes a "Don't hand over".
 
+## Revoking what an agent may do
+
+In any run, with or without `--approvals`, you can take back part of what the
+agent may do while it runs, and give it back. Each kind is revoked by the edge
+that enforces it, signed on that edge's chain before its next use:
+
+| You revoke | Its next use |
+|---|---|
+| a model (model gateway) | the call is held before it reaches the model and asked: **Allow once**, **Restore** (back for the rest of the run) or **Keep revoked** (the agent gets an error). It waits up to the approvals timeout, at most 5 minutes (a client gives up after 10 with nothing sent). |
+| an "allow for the run" answer (model gateway) | the action is asked again like any other |
+| a tool the contract lets run without asking (model gateway) | its actions are asked, judged as of the model call that asked for them |
+
+A revoke of a model waits until the calls to it already under way are
+recorded, so the record never shows a call that started before the revoke as
+coming after it; calls made meanwhile wait for the revoke. The gateway's own
+calls (going on after a denial, exploring) are not asked: with the model
+revoked, the agent's turn ends with its denials. A hand-off allowed after a
+revoke hands over only what the run still has.
+
+The record holds each change as an `authority` block (`revoke`, `restore`,
+`allow_once`, `keep`, and who); trace-spec flags a use after a revoke with no
+allow-once or restore since (`revoked_used`) and a change no person made, or on
+an edge that does not enforce it (`authority_invalid`). `approvals.jsonl`
+carries the requests and what each edge signed (`agentrust_runtime.asks`).
+
 ## Dashboard
 
 ```

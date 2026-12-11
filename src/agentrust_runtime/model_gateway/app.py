@@ -40,6 +40,7 @@ from starlette.routing import Route
 from agentrust_runtime.model_gateway import explore
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
 from agentrust_runtime.model_gateway.approvals import Denials, Gate
+from agentrust_runtime.model_gateway.authority import Authority, Ticket
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
 from agentrust_runtime.model_gateway.observe import event_fields as _fields
@@ -123,10 +124,12 @@ def create_app(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     gate: Gate | None = None,
+    authority: Authority | None = None,
 ) -> Starlette:
     """The gateway for one run. *upstreams* maps a provider (or ``*``, the bare
     upstream) to its base URL; a string is the bare upstream alone. With a
-    *gate*, each action a model call asks for waits for a person's answer."""
+    *gate*, each action a model call asks for waits for a person's answer. With
+    *authority*, what a person revoked is held (authority.py)."""
     routes = parse_upstreams(
         [upstreams] if isinstance(upstreams, str)
         else [f"{name}={url}" if name != DEFAULT else url for name, url in upstreams.items()]
@@ -138,7 +141,14 @@ def create_app(
         timeout = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
         async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
             state["client"] = client
-            yield
+            watching = asyncio.ensure_future(authority.watch()) if authority else None
+            try:
+                yield
+            finally:
+                if watching is not None:
+                    watching.cancel()
+                    with contextlib.suppress(BaseException):
+                        await watching
         # Uvicorn has finished the requests in flight: the last heartbeat follows them.
         try:
             await asyncio.to_thread(edge.close)
@@ -160,6 +170,13 @@ def create_app(
                 return _error(400, "every action in this run needs a person's approval, and "
                               f"{', '.join(provider)} would run at the provider before anyone "
                               "could approve it", retry=False)
+        ticket: Ticket | None = None
+        if authority is not None and adapter is not None:
+            model = adapter.request_model(body) or ""
+            ticket = await authority.begin(model, left=request.is_disconnected)
+            if ticket is None:
+                return _error(403, f"the model {model} was revoked for this run, and the person "
+                              "did not allow it back", retry=False)
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         forwarded = _keep(request.headers, _DROP_REQUEST)
@@ -174,6 +191,8 @@ def create_app(
             upstream_response = await client.send(outgoing, stream=True)
         except httpx.HTTPError as exc:
             logger.warning("model gateway: upstream unavailable: %s", exc)
+            if ticket is not None:
+                ticket.done()
             return _error(502, "upstream unavailable")
         headers = _keep(upstream_response.headers, _DROP_RESPONSE)
         status = upstream_response.status_code
@@ -183,7 +202,7 @@ def create_app(
             )
         if upstream_response.headers.get("content-type", "").startswith("text/event-stream"):
             return StreamingResponse(
-                _stream(edge, adapter, body, upstream_response, started, gate, send),
+                _stream(edge, adapter, body, upstream_response, started, gate, send, ticket),
                 status_code=status,
                 headers=headers,
             )
@@ -191,6 +210,8 @@ def create_app(
             data = await upstream_response.aread()
         except httpx.HTTPError as exc:
             logger.warning("model gateway: upstream response failed: %s", exc)
+            if ticket is not None:
+                ticket.done()
             return _error(502, "upstream response failed")
         finally:
             await upstream_response.aclose()
@@ -203,7 +224,10 @@ def create_app(
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             return _error(502, _UNRECORDED, retry=False)
-        if gate is None or not gate.needs(seen.tools):
+        finally:
+            if ticket is not None:
+                ticket.done(seen.model)
+        if gate is None or not gate.needs(recorded, seen.tools):
             return Response(data, status_code=status, headers=headers)
         return StreamingResponse(
             _answered(gate, adapter, edge, send, body, recorded, seen.tools, data),
@@ -270,6 +294,9 @@ async def _go_on(
         following = adapter.continuation(request, reply, denials.texts, note)
         if following is None:
             break
+        ahead, ticket = _own_call(gate, adapter, following)
+        if not ahead:
+            break  # the model was revoked: the agent gets the denial, and its turn ends
         started = time.monotonic()
         try:
             async for item in _keeping(send(following), keepalive):
@@ -279,6 +306,8 @@ async def _go_on(
                     yield item
         except httpx.HTTPError as exc:
             logger.warning("model gateway: could not ask the model to go on: %s", exc)
+            if ticket is not None:
+                ticket.done()
             break
         seen = adapter.response(data)
         seen.status, seen.error = status, status >= 400 or seen.error
@@ -291,10 +320,13 @@ async def _go_on(
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             break
+        finally:
+            if ticket is not None:
+                ticket.done(seen.model)
         if seen.error:
             break  # the agent gets the denial, and its turn ends
         answered = Denials()
-        if gate.needs(seen.tools):
+        if gate.needs(again, seen.tools):
             async for waited in _keeping(gate.answer(again, seen.tools), keepalive):
                 if isinstance(waited, Done):
                     answered = waited.value
@@ -314,6 +346,15 @@ async def _go_on(
 _DECLINED = "declined"
 
 
+def _own_call(gate: Gate, adapter: Adapter, request: bytes) -> tuple[bool, Ticket | None]:
+    """For a call the gateway makes itself: whether it goes ahead (not when its
+    model is revoked), and its Ticket (none when nothing can be revoked)."""
+    if gate.authority is None:
+        return True, None
+    ticket = gate.authority.try_begin(adapter.request_model(request) or "")
+    return ticket is not None, ticket
+
+
 async def _explore(
     gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
     reply: dict[str, Any], recorded: Recorded, denials: Denials, keepalive: bytes,
@@ -326,6 +367,10 @@ async def _explore(
     if asking is None:
         yield Done(None)
         return
+    ahead, ticket = _own_call(gate, adapter, asking)
+    if not ahead:
+        yield Done(None)  # the model was revoked: going on is refused in turn
+        return
     started = time.monotonic()
     try:
         async for item in _keeping(send(asking), keepalive):
@@ -335,6 +380,8 @@ async def _explore(
                 yield item
     except httpx.HTTPError as exc:
         logger.warning("model gateway: could not ask the model for other ways: %s", exc)
+        if ticket is not None:
+            ticket.done()
         yield Done(None)
         return
     seen = adapter.response(data)
@@ -349,6 +396,9 @@ async def _explore(
         logger.exception("model gateway: %s", _UNRECORDED)
         yield Done(None)
         return
+    finally:
+        if ticket is not None:
+            ticket.done(seen.model)
     ways = None if seen.error else adapter.proposed(data)
     if not ways:
         yield Done(None)
@@ -407,16 +457,17 @@ def _since(started: float) -> int:
 
 async def _stream(
     edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float,
-    gate: Gate | None = None, send: Send | None = None,
+    gate: Gate | None = None, send: Send | None = None, ticket: Ticket | None = None,
 ) -> AsyncIterator[bytes]:
     """Pass a stream on event by event, holding back what the adapter says to,
-    and release it only once the call is recorded."""
+    and release it only once the call is recorded (and its *ticket* done)."""
     observer = adapter.stream()
     received = bytearray()
     pending = b""
     held: list[bytes] = []
     attempted = False
     broke = False
+    landed: str | None = None  # the model the call was recorded as
 
     def record() -> tuple[Recorded, Observation]:
         seen = observer.finish()
@@ -448,11 +499,15 @@ async def _stream(
         attempted = True
         try:
             recorded, seen = await asyncio.to_thread(record)
+            landed = seen.model
         except Exception:
             logger.exception("model gateway: %s", _UNRECORDED)
             yield _error_event(_UNRECORDED)
             return
-        if gate is not None and gate.needs(seen.tools):
+        finally:
+            if ticket is not None:
+                ticket.done(landed)
+        if gate is not None and gate.needs(recorded, seen.tools):
             keepalive = b": waiting for approval\n\n"
             denials = Denials()
             async for item in _keeping(gate.answer(recorded, seen.tools), keepalive):
@@ -478,9 +533,11 @@ async def _stream(
         if not attempted:
             # The client went away mid-stream: record what the model had sent.
             try:
-                record()
+                landed = record()[1].model
             except Exception:
                 logger.exception("model gateway: %s", _UNRECORDED)
+        if ticket is not None:
+            ticket.done(landed)
         await response.aclose()
 
 

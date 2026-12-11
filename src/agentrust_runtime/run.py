@@ -339,9 +339,10 @@ class RecordedRun:
             _write(directory / TASK_FILE, json.dumps(kept) + "\n", 0o600)
         commitment_key = new_commitment_key()
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
+        # Every run: a person may revoke what the agent may do, with or without approvals.
+        asks.create(directory / asks.ASKS)
         if self._approval_rules is not None:
             _write(directory / APPROVALS_RULES, json.dumps(self._approval_rules) + "\n", 0o600)
-            asks.create(directory / asks.ASKS)
 
         beat = self.contract.get("heartbeat", {})
         every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
@@ -775,8 +776,8 @@ def _start_model_gateway(
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-m", "agentrust_runtime.model_gateway",
         "--run-file", str(edge.run_file), *flags, "--port", str(port),
-        *(("--approvals", str(directory / APPROVALS_RULES), "--asks", str(directory / asks.ASKS))
-          if approvals else ()),
+        "--asks", str(directory / asks.ASKS),
+        *(("--approvals", str(directory / APPROVALS_RULES)) if approvals else ()),
     ])
     _wait_until(edge, lambda: _accepts(port))
 
