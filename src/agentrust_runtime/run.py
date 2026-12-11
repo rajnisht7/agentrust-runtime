@@ -810,7 +810,9 @@ def _start_cmcp(
     edge.url = f"http://127.0.0.1:{port}"
     assert edge.run_file is not None
     settings["listen_addr"] = f"127.0.0.1:{port}"
-    settings["behavior_trace"] = {"run_file": str(edge.run_file)}
+    # Every run: where a person revokes and restores cMCP's tools and exceptions.
+    settings["behavior_trace"] = {"run_file": str(edge.run_file),
+                                  "asks": str(directory / asks.ASKS)}
     if approvals:
         # cMCP refuses, before it runs, a call no approval covers.
         settings["behavior_trace"]["approvals"] = {"rules": str(directory / APPROVALS_RULES),

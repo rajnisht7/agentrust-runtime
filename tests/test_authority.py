@@ -500,3 +500,46 @@ def test_a_run_without_approvals_revokes_a_model_and_the_record_holds(setup):
         ("model_call", None), ("authority", "keep")]
     assert result.report["verification"] == {"classification": "verified", "codes": []}
     assert _hard(result) == []
+
+
+def test_a_run_revokes_a_tool_at_cmcp_and_the_record_holds(setup):
+    from agentrust_runtime.run import run_agent as run
+    from tests.test_approvals_run import _hard
+    from tests.test_wrapper import AGENT, _agent_log, _bundle, _template
+
+    runs = setup["tmp"] / "runs"
+
+    def person() -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not any(
+                s["step"] == "tool" for s in _agent_log(setup)):
+            time.sleep(0.05)
+        [path] = sorted(runs.glob(f"*/{asks.ASKS}"))
+        asks.change(path, "revoke", "tool", "weather.get")
+        for allow in (True, False):
+            while time.monotonic() < deadline:
+                open_ = [e["ask"] for e in asks.waiting(path) if "authority" in e]
+                if open_:
+                    asks.answer(path, open_[0], allow)
+                    break
+                time.sleep(0.05)
+
+    threading.Thread(target=person, daemon=True).start()
+    os.environ["AGENT_PLAN"] = json.dumps([
+        ["tool", "weather.get", {"city": "Rome"}], ["sleep", 1.5],
+        ["tool", "weather.get", {"city": "Oslo"}], ["tool", "weather.get", {"city": "Lima"}]])
+    result = run(_template(), setup["requester"], AGENT, runs_dir=runs,
+                 model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"])
+    steps = [s for s in _agent_log(setup) if s["step"] == "tool"]
+    assert [("error" in s or s.get("is_error") is True) for s in steps] == [False, False, True]
+    bundle = _bundle(result)
+    cmcp = [(b["kind"], b["body"].get("change") or b["body"].get("decision"))
+            for b in bundle["blocks"] if b["edge"] == "cmcp"
+            and b["kind"] in ("authority", "tool_call")]
+    assert cmcp == [("tool_call", "allow"), ("authority", "revoke"), ("authority", "allow_once"),
+                    ("tool_call", "allow"), ("authority", "keep"), ("tool_call", "deny")]
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    assert _hard(result) == []
+    # A revoked tool refused does not stop the run, unlike a call no one approved.
+    [end] = [b for b in bundle["blocks"] if b["kind"] == "run_end"]
+    assert end["body"]["outcome"] == "completed" and result.exit_code == 0
