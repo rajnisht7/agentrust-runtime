@@ -9,7 +9,7 @@ import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import { AgentsPanel, type Related } from "./AgentsPanel";
-import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, secondsLeft, type Ask,
+import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -104,8 +104,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     }
   };
   const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false, handover?: Handover,
-                  keep?: string[]) =>
-    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep));
+                  keep?: string[], restore = false) =>
+    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep, restore));
   const choose = (listed: Ways, path: number | null) => answering(listed.id, chooseWay(run.name, listed.id, path));
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
@@ -394,7 +394,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 follow={Boolean(analysis.open)} attention={attention}
                 render={(r) => "ask" in r ? (
                   <AskRow ask={r.ask} left={left(r.ask)} busy={busy.has(r.ask.id)} selected={selected === rowKey(r)}
-                    onSelect={setSelected} onAnswer={(allow, explore) => void answer(r.ask, allow, undefined, explore)} />
+                    onSelect={setSelected} onAnswer={(allow, explore, restore) =>
+                      void answer(r.ask, allow, undefined, explore, undefined, undefined, restore)} />
                 ) : "ways" in r ? (
                   <WaysRow ways={r.ways} left={left(r.ways)} busy={busy.has(r.ways.id)} selected={selected === rowKey(r)}
                     onSelect={setSelected} onDecline={() => void choose(r.ways, null)} />
@@ -427,6 +428,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
           {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
                                       onChoose={(path) => void choose(selectedWays, path)} />
+            : selectedAsk?.authority ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow, restore) => void answer(selectedAsk, allow, undefined, false, undefined, undefined, restore)} />
             : selectedAsk?.handover ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
@@ -436,7 +439,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         </section>
       </div>
       {agentsOpen && verified && (
-        <AgentsPanel onClose={() => setAgentsOpen(false)} related={related}
+        <AgentsPanel onClose={() => setAgentsOpen(false)} related={related} served={served}
           current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,
                      manifest, guidance, command: commandOf(verified, context) }} />
       )}
@@ -1128,8 +1131,29 @@ export function stepRows(nodes: readonly Node[], asks: readonly Ask[], ways: rea
  * or choose it to see all of its input and the other answers. */
 function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
   ask: Ask; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void;
-  onAnswer: (allow: boolean, explore?: boolean) => void;
+  onAnswer: (allow: boolean, explore?: boolean, restore?: boolean) => void;
 }) {
+  if (ask.authority) {
+    const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
+    return (
+      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
+           className={`flex h-full w-full items-center gap-2 border-l-4 border-rose-500 bg-rose-50 px-2 text-xs dark:bg-rose-950 ${
+             selected ? "ring-1 ring-inset ring-rose-500" : ""}`}>
+        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                title="The agent needs what you revoked: choose for more">
+          <span className="shrink-0 font-semibold text-rose-800 dark:text-rose-300">Revoked:</span>
+          <span className="min-w-0 truncate" data-testid="ask-revoked">needs {revokedWords(ask.authority)}</span>
+        </button>
+        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
+        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow-once"
+                title="Let this one use through; it stays revoked" className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow once</button>
+        <button disabled={busy} onClick={() => onAnswer(true, false, true)} data-testid="ask-restore"
+                title="Give it back for the rest of the run" className={`${button} bg-emerald-800 hover:bg-emerald-900`}>Restore</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-keep"
+                title="Refuse this use; it stays revoked" className={`${button} bg-red-600 hover:bg-red-700`}>Keep revoked</button>
+      </div>
+    );
+  }
   return (
     <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
          className={`flex h-full w-full items-center gap-2 border-l-4 border-amber-500 bg-amber-50 px-2 text-xs dark:bg-amber-950 ${
@@ -1289,6 +1313,34 @@ function WaysDetail({ ways, left, busy, onChoose }: {
 }
 
 /** A held action in full, with every answer. */
+/** A use of what a person revoked, held: what it is, and the three answers. */
+function UseDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, restore?: boolean) => void;
+}) {
+  const what = ask.authority ? revokedWords(ask.authority) : "";
+  const button = "rounded px-2 py-1 text-white disabled:opacity-50";
+  return (
+    <div data-testid="use-detail">
+      <h3 className="mb-1 text-sm font-semibold">The agent needs {what}, which you revoked</h3>
+      <p className="mb-3 text-neutral-600 dark:text-neutral-400">
+        Held by {ask.edge ?? "the edge that enforces it"} until you answer. Not answered in {left} s, it stays revoked
+        and this use is refused.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="detail-allow-once"
+                className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow once</button>
+        <button disabled={busy} onClick={() => onAnswer(true, true)} data-testid="detail-restore"
+                className={`${button} bg-emerald-800 hover:bg-emerald-900`}>Restore for the run</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="detail-keep"
+                className={`${button} bg-red-600 hover:bg-red-700`}>Keep revoked</button>
+      </div>
+      <p className="mt-3 text-neutral-500">
+        Each answer is signed into the run's record by that edge: allowed once, restored, or kept revoked.
+      </p>
+    </div>
+  );
+}
+
 function AskDetail({ ask, left, busy, onAnswer }: {
   ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, remember?: Remember, explore?: boolean) => void;
 }) {

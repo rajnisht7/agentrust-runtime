@@ -28,6 +28,10 @@ export interface ToolInfo {
   status: "asks first" | "runs without asking" | "allowed for the run" | "no approvals";
   /** Who allowed it for the run, and when (an approval's time), when they did. */
   allowedBy: string | null;
+  /** The contract's `except` entry that lets it run without asking, if any. */
+  exception: string | null;
+  /** Each person's approval allowing it for the run (digests), in order. */
+  allowances: string[];
   calls: number;
   decisions: Record<string, number>;
 }
@@ -156,11 +160,14 @@ export function agentInfo(input: AgentInput): AgentInfo {
 
   // Tools: the scope, the approved catalog, and every tool used or asked for.
   const answers = of("approval", "model-gateway");
+  const digestOf = new Map(input.verified.blocks.map((b, i) => [b, input.verified.digests[i] ?? ""]));
   const allowedForRun = new Map<string, Block>();
+  const allowing: [string, string][] = []; // [tool asked for, the approval's digest]
   for (const a of answers) {
     if (a.body?.decision === "approved" && a.body?.remember === "tool" && !NO_ONE.has(str(a.body?.approver))
-        && typeof a.body?.tool === "string" && !allowedForRun.has(a.body.tool)) {
-      allowedForRun.set(a.body.tool, a);
+        && typeof a.body?.tool === "string") {
+      allowing.push([a.body.tool, digestOf.get(a) ?? ""]);
+      if (!allowedForRun.has(a.body.tool)) allowedForRun.set(a.body.tool, a);
     }
   }
   const names = new Set<string>([...(toolScope ?? [])]);
@@ -186,12 +193,14 @@ export function agentInfo(input: AgentInput): AgentInfo {
       { label: "does", value: str(entry.approved_definition?.description ?? ""), source: "kept" },
     ] : [];
     const allowed = [...allowedForRun.entries()].find(([asked]) => sameTool(asked, name, aliases));
-    const free = except.some((e) => sameTool(e, name, aliases));
+    const exception = except.find((e) => sameTool(e, name, aliases)) ?? null;
+    const free = exception !== null;
     const status: ToolInfo["status"] = !approvals ? "no approvals" : free ? "runs without asking"
       : allowed ? "allowed for the run" : "asks first";
     return {
       name, inScope: toolScope ? toolScope.includes(name) : null, catalog, status,
       allowedBy: allowed ? `${str(allowed[1].body?.approver)}, at ${new Date(allowed[1].t.observed_at).toISOString()}` : null,
+      exception, allowances: allowing.filter(([asked]) => sameTool(asked, name, aliases)).map(([, d]) => d),
       calls: calls.length, decisions,
     };
   });

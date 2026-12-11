@@ -43,6 +43,10 @@ group("an agent, from its record", () => {
     expect(tool("notes")?.status).toBe("runs without asking");
     expect(tool("book")?.status).toBe("allowed for the run");
     expect(tool("book")?.allowedBy).toBe("local-user, at 2027-01-15T08:00:00.005Z");
+    expect(tool("book")?.allowances).toEqual(["d2"]);  // the person's, not the remembered one
+    expect(tool("notes")?.exception).toBe("notes");
+    expect(tool("weather.get")?.exception).toBeNull();
+    expect(tool("weather.get")?.allowances).toEqual([]);
   });
 
   it("a tool the model names otherwise is cMCP's tool, not another", () => {

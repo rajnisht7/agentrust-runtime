@@ -574,3 +574,40 @@ def test_the_agents_panel_describes_the_runs_agent(page, setup):
     finally:
         stop()
     assert page.problems == []
+
+
+def test_a_model_revoked_from_the_agents_panel_is_asked_for_in_the_steps(page, setup):
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        page.get_by_test_id("agents-open").click()
+        revoke = page.locator('[data-testid="authority-control"][data-kind="model"]'
+                              '[data-key="fake-agent"]')
+        sync_api.expect(revoke).to_have_text("Revoke")
+        revoke.click()
+        # Signed by the model gateway: the button becomes Restore.
+        sync_api.expect(revoke).to_have_text("Restore", timeout=10000)
+        badge = page.get_by_test_id("agent-model").filter(has_text="fake-agent") \
+            .get_by_test_id("revoked-badge")
+        sync_api.expect(badge).to_be_visible()
+        revoke.click()  # restored from the panel
+        sync_api.expect(revoke).to_have_text("Revoke", timeout=10000)
+        sync_api.expect(badge).to_have_count(0)
+        revoke.click()  # and revoked again
+        sync_api.expect(revoke).to_have_text("Restore", timeout=10000)
+        page.keyboard.press("Escape")
+        page.get_by_test_id("ask-allow").click()  # the held action; the next call needs the model
+        sync_api.expect(page.get_by_test_id("ask-revoked")).to_have_text(
+            "needs the model fake-agent", timeout=20000)
+        page.get_by_test_id("ask-restore").click()
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    assert page.problems == []
+    bundle = json.loads((directory / "bundle.json").read_text())
+    changes = [(b["body"]["change"], b["body"]["by"]) for b in bundle["blocks"]
+               if b["kind"] == "authority"]
+    assert changes == [("revoke", "local-user"), ("restore", "local-user"),
+                       ("revoke", "local-user"), ("restore", "local-user")]
+    assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []

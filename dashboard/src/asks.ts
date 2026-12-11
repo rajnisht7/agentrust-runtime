@@ -22,6 +22,51 @@ export interface Ask {
   /** Asked by another agent's run this run handed a task to (relayed here). */
   agent?: string;
   child_run?: string;
+  /** A use of what a person revoked, held by the edge that enforces it. */
+  authority?: { kind: string; name: string };
+  edge?: string;
+}
+
+/** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */
+export type AuthorityKind = "model" | "allowance" | "exception" | "tool" | "agent";
+
+/** What is revoked in a run now, by the edge that signed it, and the agents it
+ * may hand tasks to. */
+export interface AuthorityState {
+  revoked: Record<string, { kind: AuthorityKind; name?: string; approval?: string }[]>;
+  agents: string[];
+  live: boolean;
+}
+
+/** Whether *kind* *key* is revoked by any edge (an exception may be revoked by two). */
+export function isRevoked(state: AuthorityState | null, kind: AuthorityKind, key: string): boolean {
+  return Object.values(state?.revoked ?? {}).some((held) =>
+    held.some((r) => r.kind === kind && (r.name ?? r.approval) === key));
+}
+
+export async function authorityState(run: string): Promise<AuthorityState | null> {
+  try {
+    const r = await fetch(`api/runs/${encodeURIComponent(run)}/authority`);
+    return r.ok ? ((await r.json()) as AuthorityState) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Revoke or restore what the agent may do: *key* names it (for an allowance,
+ * the approval digest that allowed it for the run). Null, or what went wrong. */
+export async function changeAuthority(run: string, how: "revoke" | "restore", kind: AuthorityKind,
+                                      key: string): Promise<string | null> {
+  return post(run, { authority: how, kind, ...(kind === "allowance" ? { approval: key } : { name: key }) });
+}
+
+/** The words for a held use of what was revoked. */
+export function revokedWords(authority: { kind: string; name: string }): string {
+  const what: Record<string, string> = {
+    model: "the model", tool: "the tool", agent: "handing a task to", exception: "running without asking",
+    allowance: "an allowance",
+  };
+  return `${what[authority.kind] ?? authority.kind} ${authority.name}`;
 }
 
 /** Approvals a hand-off gives the child run (a task contract's approvals). */
@@ -60,9 +105,11 @@ export interface Ways {
  * of the run; with *explore*, deny it and have the model propose other ways;
  * allowing a hand-off, *handover* (with *keep*, the items a selection keeps). */
 export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
-                                explore = false, handover?: Handover, keep?: string[]): Promise<string | null> {
+                                explore = false, handover?: Handover, keep?: string[],
+                                restore = false): Promise<string | null> {
   return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}),
-                     ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}) });
+                     ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}),
+                     ...(restore ? { restore } : {}) });
 }
 
 /** The items of a hand-off's approvals a person may keep or leave out, in two

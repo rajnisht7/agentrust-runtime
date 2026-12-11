@@ -2,9 +2,10 @@
 // linked to by hand-offs (the run that handed it its task, the runs it handed
 // tasks to), each described from its own verified record (agents.ts).
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { agentInfo, type AgentInfo, type AgentInput, type Fact } from "./agents";
-import { checkedGuidance } from "./asks";
+import { authorityState, changeAuthority, checkedGuidance, isRevoked, type AuthorityKind,
+         type AuthorityState } from "./asks";
 import { catalogView } from "./catalog";
 import { verify, type RunData } from "./model";
 import { policyView } from "./policy";
@@ -62,7 +63,42 @@ const STATUS_STYLE: Record<string, string> = {
   "no approvals": "bg-neutral-200 text-neutral-800 dark:bg-neutral-700 dark:text-neutral-100",
 };
 
-function Agent({ info }: { info: AgentInfo }) {
+/** Revoking and restoring in a live run: what is revoked now, and a change to ask for. */
+interface Controls {
+  state: AuthorityState | null;
+  pending: ReadonlySet<string>;
+  change: (how: "revoke" | "restore", kind: AuthorityKind, key: string) => void;
+}
+
+const KIND_WORD: Record<AuthorityKind, string> = {
+  model: "this model", tool: "this tool", agent: "handing tasks to this agent",
+  exception: "running without asking", allowance: "this allowance for the run",
+};
+
+/** Revoke, or Restore once an edge has signed the revoke. */
+function Control({ controls, kind, keyName, label }: {
+  controls: Controls | null; kind: AuthorityKind; keyName: string; label?: string;
+}) {
+  if (!controls) return null;
+  const revoked = isRevoked(controls.state, kind, keyName);
+  const waiting = controls.pending.has(`${kind}:${keyName}`);
+  return (
+    <span className="inline-flex items-center gap-1">
+      {revoked && <span className="rounded bg-red-600 px-1 text-[10px] text-white" data-testid="revoked-badge">revoked</span>}
+      <button disabled={waiting} data-testid="authority-control" data-kind={kind} data-key={keyName}
+              onClick={() => controls.change(revoked ? "restore" : "revoke", kind, keyName)}
+              title={revoked ? `Give back ${KIND_WORD[kind]} for the rest of the run`
+                : `Take back ${KIND_WORD[kind]}: its next use waits for you (Allow once, Restore, Keep revoked)`}
+              className={`rounded px-1 text-[11px] text-white disabled:opacity-50 ${revoked
+                ? "bg-emerald-700 hover:bg-emerald-800" : "bg-rose-600 hover:bg-rose-700"}`}>
+        {waiting ? "…" : revoked ? "Restore" : "Revoke"}{label ? ` ${label}` : ""}
+      </button>
+    </span>
+  );
+}
+
+function Agent({ info, controls }: { info: AgentInfo; controls: Controls | null }) {
+  const agents = controls?.state?.agents ?? [];
   return (
     <div data-testid="agent-detail" data-agent={info.run}>
       <Section title="Who" testId="agent-identity"><Facts facts={info.identity} /></Section>
@@ -70,11 +106,13 @@ function Agent({ info }: { info: AgentInfo }) {
       <Section title="Models it may use" testId="agent-models">
         {info.modelScope === null && <p className="mb-1 text-neutral-500">its contract names no model list: any model</p>}
         <table className="w-full text-left">
-          <thead className="text-neutral-500"><tr><th>model</th><th>in scope</th><th>calls</th><th>tokens in / out</th></tr></thead>
+          <thead className="text-neutral-500"><tr><th>model</th><th>in scope</th><th>calls</th><th>tokens in / out</th>
+            {controls && <th />}</tr></thead>
           <tbody>{info.models.map((m) => (
-            <tr key={m.name}><td className="font-mono">{m.name}</td>
+            <tr key={m.name} data-testid="agent-model"><td className="font-mono">{m.name}</td>
               <td>{m.inScope === null ? "any allowed" : m.inScope ? "yes" : "no"}</td>
-              <td>{m.calls}</td><td>{m.inputTokens} / {m.outputTokens}</td></tr>))}</tbody>
+              <td>{m.calls}</td><td>{m.inputTokens} / {m.outputTokens}</td>
+              {controls && <td><Control controls={controls} kind="model" keyName={m.name} /></td>}</tr>))}</tbody>
         </table>
       </Section>
       <Section title="Tools it may use" testId="agent-tools">
@@ -89,6 +127,12 @@ function Agent({ info }: { info: AgentInfo }) {
                   {t.inScope === null ? "" : t.inScope ? "in scope" : "not in its scope"}
                   {t.calls ? ` · ${t.calls} call${t.calls === 1 ? "" : "s"}: ${Object.entries(t.decisions).map(([d, n]) => `${n} ${d}`).join(", ")}` : " · not used"}
                 </span>
+                <Control controls={controls} kind="tool" keyName={t.name} />
+                {t.exception !== null && t.status !== "no approvals" && (
+                  <Control controls={controls} kind="exception" keyName={t.exception} label="without asking" />)}
+                {t.allowances.map((a, i) => (
+                  <Control key={a} controls={controls} kind="allowance" keyName={a}
+                           label={`allowed for the run${t.allowances.length > 1 ? ` (${i + 1})` : ""}`} />))}
               </div>
               {t.allowedBy && <p className="text-violet-800 dark:text-violet-300">allowed for the run by {t.allowedBy}</p>}
               {t.catalog.length > 0 && <div className="mt-1"><Facts facts={t.catalog} /></div>}
@@ -97,6 +141,13 @@ function Agent({ info }: { info: AgentInfo }) {
         </ul>
       </Section>
       <Section title="What it must ask" testId="agent-oversight"><Facts facts={info.oversight} /></Section>
+      {controls && agents.length > 0 && (
+        <Section title="Agents it may hand tasks to" testId="agent-peers">
+          <ul className="space-y-1">{agents.map((a) => (
+            <li key={a} className="flex items-center gap-2"><span className="font-mono">{a}</span>
+              <Control controls={controls} kind="agent" keyName={a} /></li>))}</ul>
+        </Section>
+      )}
       <Section title="Tasks it handed to other agents" testId="agent-handoffs">
         {info.handOffs.length ? (
           <ul className="space-y-1">{info.handOffs.map((h, i) => (
@@ -151,10 +202,12 @@ export function handedBy(agents: AgentInfo[]): AgentInfo[] {
   });
 }
 
-export function AgentsPanel({ current, related, onClose }: {
+export function AgentsPanel({ current, related, onClose, served = false }: {
   current: AgentInput;
   related: readonly Related[];
   onClose: () => void;
+  /** Served by `agentrust dashboard`: a live run's authority can be changed. */
+  served?: boolean;
 }) {
   const mine = agentInfo(current);
   const [others, setOthers] = useState<(AgentInfo | null)[]>([]);
@@ -170,6 +223,43 @@ export function AgentsPanel({ current, related, onClose }: {
   }, [names]); // eslint-disable-line react-hooks/exhaustive-deps -- keyed by the runs' names
   const agents = handedBy([mine, ...others.filter((a): a is AgentInfo => a !== null)]);
   const chosen = agents.find((a) => a.run === shown) ?? mine;
+  // What is revoked in this run now, while the panel is open (a live run only).
+  const [state, setState] = useState<AuthorityState | null>(null);
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const [problem, setProblem] = useState<string | null>(null);
+  // For each change asked for: whether it was revoked before (still so while pending).
+  const wanted = useRef(new Map<string, boolean>());
+  useEffect(() => {
+    if (!served) return;
+    let live = true;
+    const load = () => void authorityState(current.run).then((s) => live && setState(s));
+    load();
+    const every = setInterval(load, 1500);
+    return () => {
+      live = false;
+      clearInterval(every);
+    };
+  }, [current.run, served]);
+  // A change waits until an edge has signed it, or the run is over.
+  useEffect(() => {
+    if (!pending.size || !state) return;
+    setPending((p) => new Set([...p].filter((k) => {
+      const [kind, ...rest] = k.split(":");
+      return state.live && isRevoked(state, kind as AuthorityKind, rest.join(":")) === wanted.current.get(k);
+    })));
+  }, [state]); // eslint-disable-line react-hooks/exhaustive-deps -- settles on each new state
+  const change = (how: "revoke" | "restore", kind: AuthorityKind, key: string) => {
+    const k = `${kind}:${key}`;
+    wanted.current.set(k, how === "restore");
+    setPending((p) => new Set([...p, k]));
+    void changeAuthority(current.run, how, kind, key).then((why) => {
+      setProblem(why);
+      if (why) setPending((p) => new Set([...p].filter((x) => x !== k)));
+      void authorityState(current.run).then(setState);
+    });
+  };
+  const controls: Controls | null = served && state?.live && chosen.run === current.run
+    ? { state, pending, change } : null;
   useEffect(() => {
     const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", key);
@@ -207,7 +297,14 @@ export function AgentsPanel({ current, related, onClose }: {
           <div className="min-w-0 flex-1 overflow-y-auto p-4">
             <h3 className="mb-3 text-sm font-semibold">{chosen.name}
               <span className="ml-2 font-normal text-neutral-500">{chosen.role} · {chosen.status}</span></h3>
-            <Agent info={chosen} />
+            {problem && <p className="mb-2 text-red-700 dark:text-red-400" data-testid="authority-problem">{problem}</p>}
+            {controls && (
+              <p className="mb-3 text-neutral-600 dark:text-neutral-400">
+                Revoke takes back what the agent may do while it runs: its next use waits for you (Allow once,
+                Restore, or Keep revoked), and each change is signed into the record by the edge that enforces it.
+              </p>
+            )}
+            <Agent info={chosen} controls={controls} />
             <p className="mt-4 text-neutral-500">
               <b>signed</b>: the run's record or its signed contract says so. <b>kept</b>: content the run kept, checked
               against what was signed. <b>derived</b>: counted here from signed blocks.

@@ -209,6 +209,24 @@ def test_the_relay_carries_questions_and_replies_both_ways(child, tmp_path):
     assert asks.waiting(parent) == [] and asks.ways(parent) == []
 
 
+def test_the_relay_carries_a_held_use_of_what_was_revoked(child, tmp_path):
+    """A use the child's edge holds for what a person revoked reaches the parent
+    as that, and a Restore answered there reaches the child as a Restore."""
+    asks.append(child["path"], {"ask": "u1", "edge": "cmcp",
+                                "authority": {"kind": "tool", "name": "search"},
+                                "until": time.time() + 60})
+    parent = tmp_path / "parent" / asks.ASKS
+    parent.parent.mkdir()
+    asks.create(parent)
+    relay = delegation._Relay(parent, child["url"], child["run"], "secret", "worker")
+    relay.step()
+    [held] = [e for e in asks.waiting(parent) if "authority" in e]
+    assert held["authority"] == {"kind": "tool", "name": "search"} and held["agent"] == "worker"
+    asks.answer(parent, held["ask"], True, restore=True)
+    relay.step()
+    assert {"answer": "u1", "allow": True, "restore": True} in asks.read(child["path"])[0]
+
+
 def test_a_question_the_child_settled_closes_in_the_parent(child, tmp_path):
     parent = tmp_path / "parent" / asks.ASKS
     parent.parent.mkdir()

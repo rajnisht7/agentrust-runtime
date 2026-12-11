@@ -314,6 +314,7 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       break;
     case "delegation": {
       const child = typeof body.child_run === "string" ? body.child_run : null;
+      if (typeof body.agent === "string") signed("agent", body.agent);
       signed("hands to", child ? `run ${child.slice(0, 19)}…` : "no run: the hand-off was refused or never started one");
       signed("credential", String(body.credential));
       const scope = body.scope as { tools?: unknown[]; models?: unknown[] } | undefined;
@@ -457,6 +458,17 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         kept(`way ${i}, plan`, way.plan, text);
         signed(`way ${i}, tools`, Array.isArray(way.tools) && way.tools.length ? way.tools.join(", ") : "none");
       });
+      break;
+    }
+    case "authority": {
+      const said: Record<string, string> = {
+        revoke: "revoked: its next use waits for a person", restore: "restored for the rest of the run",
+        allow_once: "allowed for one use", keep: "kept revoked: the use was refused",
+      };
+      signed("change", said[String(body.change)] ?? String(body.change));
+      signed("of", body.kind === "allowance" ? `the allowance given by ${String(body.approval)}`
+        : `${String(body.kind)} ${String(body.name)}`);
+      signed("by", body.by === "shutdown" ? "no one: the use that waited ended first" : approverWords(body.by));
       break;
     }
     case "path_choice": {

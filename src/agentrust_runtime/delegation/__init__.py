@@ -504,7 +504,7 @@ class _Relay:
                     if ours not in self.listed:
                         self.listed[ours] = (key, entry[key])
                         shown = {k: entry[k] for k in (
-                            "index", "tool", "input", "paths", "until") if k in entry}
+                            "index", "tool", "input", "paths", "until", "authority") if k in entry}
                         asks.append(self.asks_path, {
                             key: ours, "edge": "ca2a", "agent": self.agent,
                             "child_run": self.child_run, "call": None, **shown})
@@ -521,8 +521,8 @@ class _Relay:
                 child_id = self.listed[ours][1]
                 body: dict[str, Any]
                 if key == "answer":
-                    body = {"id": child_id, **{k: entry[k] for k in ("allow", "remember", "explore")
-                                               if k in entry}}
+                    body = {"id": child_id, **{k: entry[k] for k in (
+                        "allow", "remember", "explore", "restore") if k in entry}}
                 else:
                     body = {"ways": child_id, "path": entry.get("path")}
                 self._post(body)

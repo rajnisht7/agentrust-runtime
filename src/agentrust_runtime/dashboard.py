@@ -317,8 +317,30 @@ class Runs:
         return [{"id": e["ask"], "call": e.get("call"), "index": e.get("index"),
                  "tool": e.get("tool"), "input": e.get("input"),
                  "seconds_left": max(0, round(float(e["until"]) - now)),
-                 **{k: e[k] for k in ("handover", "agent", "child_run") if k in e}}
+                 **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge")
+                    if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
+
+    def authority(self, name: str) -> dict[str, Any] | None:
+        """What a person has revoked in the run now, as each edge signed it
+        (``{edge: [{"kind", "name" or "approval"}]}``), and the agents it may hand
+        tasks to (by name only). None for no such run."""
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        revoked = asks.revoked(directory / asks.ASKS) if (directory / asks.ASKS).exists() else {}
+        from agentrust_runtime.run import DELEGATE_FILE
+
+        agents: list[str] = []
+        try:
+            # The edge's settings hold a key and a token: only the agents' names leave.
+            peers = json.loads((directory / "edges" / DELEGATE_FILE).read_text()).get("peers")
+            agents = sorted(n for n in peers if isinstance(n, str)) if isinstance(peers, dict) \
+                else []
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {"revoked": revoked, "agents": agents,
+                "live": not (directory / "bundle.json").exists()}
 
     def ways(self, name: str) -> list[dict[str, Any]] | None:
         """The lists of other ways waiting for a person's choice, each with
@@ -701,9 +723,11 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
     async def run_asks(request: Request) -> Response:
         """GET: the actions the run holds for a person, and the lists of ways
         waiting for a choice. POST ``{"id", "allow"}``, optionally ``"remember":
-        "action"`` or ``"tool"`` (allowing) or ``"explore": true`` (denying):
-        answer one; or ``{"ways", "path"}`` (a path's number, or null for none):
-        choose. From the dashboard page only."""
+        "action"`` or ``"tool"`` (allowing) or ``"explore": true`` (denying), or
+        ``"restore": true`` (allowing a held use of what was revoked): answer
+        one; ``{"ways", "path"}`` (a path's number, or null for none): choose;
+        ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``:
+        revoke or restore. From the dashboard page only."""
         name = request.path_params["name"]
         if request.method == "GET":
             waiting = await asyncio.to_thread(runs.waiting, name)
@@ -724,6 +748,13 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         status, payload = await asyncio.to_thread(asks.reply, directory / asks.ASKS, body)
         return JSONResponse(payload, status)
 
+    async def run_authority(request: Request) -> Response:
+        """What a person has revoked in the run now, and the agents it may hand
+        tasks to. Revoking and restoring go through POST .../asks."""
+        found = await asyncio.to_thread(runs.authority, request.path_params["name"])
+        return (JSONResponse(found) if found is not None
+                else JSONResponse({"error": "no such run"}, 404))
+
     async def page(_request: Request) -> Response:
         data = _read(static / "index.html")
         if data is None:
@@ -741,6 +772,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/log/{edge}", run_log),
         Route("/api/runs/{name}/label", run_label, methods=["POST"]),
         Route("/api/runs/{name}/asks", run_asks, methods=["GET", "POST"]),
+        Route("/api/runs/{name}/authority", run_authority),
         Route("/api/events", list_events),
     ]
     hosts = ["127.0.0.1", "localhost"]

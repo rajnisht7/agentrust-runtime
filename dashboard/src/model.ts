@@ -836,8 +836,11 @@ export function describe(block: Block, run?: readonly Block[]): string {
       const handed = body.handover === "all" ? ", with all of the approvals"
         : body.handover === "selected" ? ", with a selection of the approvals"
         : body.handover === "none" ? ", with none of the approvals" : "";
-      return body.child_run ? `handed a task to another run${handed}` : "hand-off refused: no run started";
+      const to = typeof body.agent === "string" ? body.agent : "another run";
+      return body.child_run ? `handed a task to ${to}${handed}` : "hand-off refused: no run started";
     }
+    case "authority":
+      return authorityLabel(body);
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":
@@ -922,4 +925,21 @@ export function span(seconds: number): string {
   if (seconds < 120) return `${Math.floor(seconds)} s`;
   if (seconds < 7200) return `${Math.floor(seconds / 60)} min`;
   return `${Math.floor(seconds / 3600)} h`;
+}
+
+
+/** A change to what the agent may do, as its step reads. */
+export function authorityLabel(body: Record<string, unknown>): string {
+  const what: Record<string, string> = {
+    model: "model", tool: "tool", agent: "hand-offs to", exception: "running without asking:",
+    allowance: "an allowance for the run",
+  };
+  const kind = String(body.kind);
+  const named = kind === "allowance" ? (what[kind] ?? kind) : `${what[kind] ?? kind} ${String(body.name)}`;
+  const said: Record<string, string> = {
+    revoke: "revoked", restore: "restored", allow_once: "allowed once", keep: "kept revoked",
+  };
+  const who = body.by === "timeout" ? "no answer in time" : body.by === "shutdown" ? "the use was gone"
+    : "person";
+  return `${said[String(body.change)] ?? String(body.change)}: ${named} (${who})`;
 }

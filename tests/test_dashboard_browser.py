@@ -1242,7 +1242,7 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         _status(page, parent.directory.name)
         linked = page.get_by_test_id("run-view").get_by_test_id("linked-runs")
         sync_api.expect(linked).to_contain_text("Delegated to", timeout=10000)
-        page.get_by_test_id("steps").get_by_text("handed a task to another run").click()
+        page.get_by_test_id("steps").get_by_text("handed a task to worker").click()
         assert "child_run" in page.get_by_test_id("detail").inner_text()
     finally:
         stop()

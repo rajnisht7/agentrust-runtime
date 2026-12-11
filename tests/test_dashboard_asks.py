@@ -253,3 +253,42 @@ def test_a_run_lists_the_runs_its_relayed_questions_come_from(dashboard):
     got = httpx.get(url + f"/api/runs/{NAME}/asks").json()
     relayed = [a for a in got["asks"] if a["id"] == "c-a1"][0]
     assert (relayed["agent"], relayed["child_run"]) == ("worker", child)
+
+
+def test_what_is_revoked_is_served_with_the_agents_names_only(dashboard):
+    url, root = dashboard
+    directory = _holding(root)
+    (directory / "edges").mkdir(exist_ok=True)
+    (directory / "edges" / "ca2a-delegate.json").write_text(json.dumps({
+        "peers": {"writer": "http://127.0.0.1:9", "search": "http://127.0.0.1:8"},
+        "holder_key": "SECRET-KEY", "token": "SECRET-TOKEN", "chain": []}))
+    asks.append(directory / asks.ASKS, {"signed": "revoke", "edge": "cmcp", "kind": "tool",
+                                        "name": "search", "by": "local-user", "block": "x"})
+    got = httpx.get(url + f"/api/runs/{NAME}/authority")
+    assert got.json() == {"revoked": {"cmcp": [{"kind": "tool", "name": "search"}]},
+                          "agents": ["search", "writer"], "live": True}
+    assert "SECRET" not in got.text
+    assert httpx.get(url + "/api/runs/nope/authority").status_code == 404
+    (directory / "bundle.json").write_text("{}")  # the run is over: nothing to change
+    assert httpx.get(url + f"/api/runs/{NAME}/authority").json()["live"] is False
+
+
+def test_a_held_use_is_listed_as_what_it_is(dashboard):
+    url, root = dashboard
+    directory = _holding(root)
+    asks.append(directory / asks.ASKS, {"ask": "u1", "edge": "cmcp", "until": time.time() + 60,
+                                        "authority": {"kind": "tool", "name": "search"}})
+    [held] = httpx.get(url + f"/api/runs/{NAME}/asks").json()["asks"]
+    assert (held["id"], held["authority"], held["edge"]) == (
+        "u1", {"kind": "tool", "name": "search"}, "cmcp")
+
+
+def test_the_page_revokes_and_restores(dashboard):
+    url, root = dashboard
+    directory = _holding(root)
+    assert _answer(url, {"authority": "revoke", "kind": "model", "name": "m"}).status_code == 200
+    assert _answer(url, {"authority": "revoke", "kind": "model"}).status_code == 400
+    assert _answer(url, {"authority": "revoke", "kind": "model", "name": "m"},
+                   origin="http://evil.example").status_code == 403
+    assert asks.read(directory / asks.ASKS)[0] == [
+        {"authority": "revoke", "kind": "model", "name": "m"}]
