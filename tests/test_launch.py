@@ -215,3 +215,79 @@ def test_unknown_first_words_go_to_the_launcher(monkeypatch):
     with pytest.raises(SystemExit):
         main(["verify", "--help"])  # a command is still a command
     assert len(seen) == 2
+
+
+# ── Profiles of your own ─────────────────────────────────────────────────────
+
+
+def _profiles(tmp_path: pathlib.Path, text: str) -> dict[str, launch.Profile]:
+    path = tmp_path / "agents.toml"
+    path.write_text(text, encoding="utf-8")
+    return launch.profiles(path)
+
+
+def test_your_profiles_join_the_built_in_ones(tmp_path):
+    known = _profiles(tmp_path, """
+[agents.myagent]
+title = "My agent"
+providers = ["openai"]
+upstream.openai = "https://api.groq.com/openai/v1"
+
+[agents.claude]
+providers = ["anthropic"]
+upstream.anthropic = "https://proxy.example"
+""")
+    mine = known["myagent"]
+    assert (mine.title, mine.providers) == ("My agent", ("openai",))
+    assert launch.upstreams(mine, {"OPENAI_BASE_URL": "https://elsewhere.example"}) == {
+        "openai": "https://api.groq.com/openai/v1"}  # the profile's address wins
+    assert known["claude"].title == "claude"  # yours replaces the built-in one
+    assert launch.upstreams(known["claude"], {}) == {"anthropic": "https://proxy.example"}
+
+
+def test_no_file_is_the_built_in_profiles(tmp_path):
+    assert launch.profiles(tmp_path / "absent.toml") == launch.PROFILES
+
+
+@pytest.mark.parametrize("text", [
+    "not toml = = =",
+    "[other]\nx = 1",
+    "agents = 3",
+    "[agents.a]\nproviders = ['openai']\ncommand = 'x'",
+    "[agents.a]\nproviders = []",
+    "[agents.a]\nproviders = ['gemini']",
+    "[agents.a]\nproviders = ['openai', 'openai']",
+    "[agents.a]\ntitle = ''\nproviders = ['openai']",
+    "[agents.a]\nproviders = ['openai']\nupstream.anthropic = 'https://x.example'",
+    "[agents.a]\nproviders = ['openai']\nupstream.openai = 'file:///etc/passwd'",
+    "[agents.a]\nproviders = ['openai']\nupstream = 'https://x.example'",
+])
+def test_a_bad_profiles_file_is_refused_whole(tmp_path, text):
+    with pytest.raises(ValueError, match="agents.toml"):
+        _profiles(tmp_path, text)
+
+
+def test_a_bad_profiles_file_stops_the_run_before_anything_starts(home):
+    path = launch.config_dir(home) / "agents.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text("[agents.python]\nproviders = 'openai'\n")
+    code, said = _run(home, "--no-open", *AGENT)
+    assert code == EXIT_SETUP and "providers must list" in said
+    assert not (launch.data_dir(home) / "runs").exists()
+
+
+def test_your_profile_routes_the_agents_calls(home, openai_upstream):
+    path = launch.config_dir(home) / "agents.toml"
+    path.parent.mkdir(parents=True)
+    program = pathlib.Path(AGENT[0]).name
+    path.write_text(f'[agents."{program}"]\ntitle = "Test agent"\nproviders = ["openai"]\n'
+                    f'upstream.openai = "{openai_upstream}/v1"\n')
+    code, said = _run(home, "--no-open", *AGENT, plan=[["openai", "fake-text"]])
+    assert code == 0, said
+    assert "recording Test agent as run" in said
+    assert f"to {openai_upstream}/v1 (openai)" in said and "(anthropic)" not in said
+    [run] = list((launch.data_dir(home) / "runs").iterdir())
+    bundle = json.loads((run / "bundle.json").read_text())
+    assert [b["body"]["model"] for b in bundle["blocks"] if b["kind"] == "model_call"] == [
+        "fake-text"]
+    assert bundle["contract"]["name"] == "Test agent"

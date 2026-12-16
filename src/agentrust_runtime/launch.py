@@ -13,9 +13,17 @@ Everything ``agentrust run`` needs is set up on the way:
 - one dashboard for all runs, started if it is not running, opened in the
   browser on this run.
 
-A profile says how a known agent reaches its model. Any other program runs with
-both providers' base URLs pointed at the gateway; if it never uses them, the
-run records no model calls, and the end of the run says so.
+A profile says how a known agent reaches its model. Yours go in ``agents.toml``
+in the config directory, one table per program name (they replace a built-in
+profile of the same name)::
+
+    [agents.myagent]
+    title = "My agent"                # how runs are named; the program name by default
+    providers = ["openai"]            # whose SDK it uses: "anthropic", "openai"
+    upstream.openai = "https://api.groq.com/openai/v1"   # where its calls go
+
+Any other program runs with both providers' base URLs pointed at the gateway; if
+it never uses them, the run records no model calls, and the end of the run says so.
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -55,6 +64,8 @@ class Profile:
     providers: tuple[str, ...]
     #: What this kind of run does not record, said at its start.
     unseen: tuple[str, ...] = ()
+    #: Where a provider's calls go, when the profile says (else as the agent would).
+    upstream: tuple[tuple[str, str], ...] = ()
 
 
 #: Agents AgenTrust knows by the command that starts them.
@@ -70,6 +81,43 @@ def generic(command: str) -> Profile:
     """Any other program: both providers' SDKs are pointed at the gateway."""
     return Profile(command, command, ("anthropic", "openai"),
                    ("a program that reaches its model another way leaves no model calls",))
+
+
+def profiles(path: pathlib.Path) -> dict[str, Profile]:
+    """The built-in profiles, with the user's from *path* (``agents.toml``) over
+    them. A file that is not exactly right is refused, never half used."""
+    known = dict(PROFILES)
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return known
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if set(data) - {"agents"} or not isinstance(data.get("agents", {}), dict):
+        raise ValueError(f"{path}: only [agents.<program>] tables belong here")
+    for name, table in data.get("agents", {}).items():
+        where = f"{path}: [agents.{name}]"
+        if not isinstance(table, dict) or set(table) - {"title", "providers", "upstream"}:
+            raise ValueError(f"{where}: give only title, providers and upstream")
+        title = table.get("title", name)
+        providers = table.get("providers")
+        upstream = table.get("upstream", {})
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError(f"{where}: title must be text")
+        if (not isinstance(providers, list) or not providers
+                or not all(p in PROVIDER_URLS for p in providers)
+                or len(set(providers)) != len(providers)):
+            raise ValueError(f"{where}: providers must list some of "
+                             f"{', '.join(sorted(PROVIDER_URLS))}")
+        if not isinstance(upstream, dict) or not all(
+                p in providers and isinstance(u, str) and u.startswith(("https://", "http://"))
+                for p, u in upstream.items()):
+            raise ValueError(f"{where}: upstream maps a listed provider to an http(s) URL")
+        known[name] = Profile(name, title, tuple(providers),
+                              ("its own settings decide how it reaches its model: if they "
+                               "bypass these base URLs, its model calls are not recorded",),
+                              tuple(sorted(upstream.items())))
+    return known
 
 
 def config_dir(environ: Mapping[str, str]) -> pathlib.Path:
@@ -120,12 +168,14 @@ def contract(user: str) -> dict[str, Any]:
 
 
 def upstreams(profile: Profile, environ: Mapping[str, str]) -> dict[str, str]:
-    """Where the gateway forwards each provider's calls: the base URL the agent
-    would have used (already set in the environment), else the provider's own."""
+    """Where the gateway forwards each provider's calls: the profile's address,
+    else the base URL the agent would have used (already set in the
+    environment), else the provider's own."""
+    named = dict(profile.upstream)
     out = {}
     for provider in profile.providers:
         given = environ.get(PROVIDER_VARIABLES[provider], "").strip()
-        out[provider] = given or PROVIDER_URLS[provider]
+        out[provider] = named.get(provider) or given or PROVIDER_URLS[provider]
     return out
 
 
@@ -312,7 +362,11 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     if shutil.which(command[0], path=environ.get("PATH")) is None:
         say(f"no program named {command[0]}")
         return EXIT_SETUP
-    profile = PROFILES.get(program) or generic(program)
+    try:
+        profile = profiles(config_dir(environ) / "agents.toml").get(program) or generic(program)
+    except ValueError as exc:
+        say(str(exc))
+        return EXIT_SETUP
     routes = upstreams(profile, environ)
     try:
         key, made = requester_key(config_dir(environ) / "requester.pem")

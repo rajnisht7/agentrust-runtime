@@ -31,6 +31,20 @@ this mode the programs an agent runs, its files and the network are not
 recorded. `agentrust -- <program>` runs a program whose name is also an
 `agentrust` command.
 
+Your own agents go in `~/.config/agentrust/agents.toml`, one table per program
+name (a table named `claude` replaces the built-in profile):
+
+```toml
+[agents.myagent]
+title = "My agent"                # how its runs are named
+providers = ["openai"]            # whose SDK it uses: "anthropic", "openai"
+upstream.openai = "https://api.groq.com/openai/v1"   # where its calls go
+```
+
+A profile's `upstream` wins over a base URL already set, which wins over the
+provider's own address. A file that is not exactly right stops the run before
+anything starts.
+
 ## Running an agent
 
 ```
