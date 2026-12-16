@@ -89,6 +89,11 @@ def test_what_the_agent_does_is_recorded_and_classed(place, tmp_path):
         open(".env").read()
         subprocess.run(["/bin/echo", "hi"], check=True)
         socket.create_connection(("127.0.0.1", {port})).close()
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("192.0.2.7", 0))  # a route probed, nothing sent: not recorded
+        except OSError:
+            pass
         try:
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("192.0.2.1", 9))
         except OSError:
@@ -132,6 +137,7 @@ def test_what_the_agent_does_is_recorded_and_classed(place, tmp_path):
     assert ("outside_change", at(work / "out.txt")) in signals  # moved out of the work folder
     assert ("network_out", at("192.0.2.1:9")) in signals
     assert not any(s == "network_out" and t == at(f"127.0.0.1:{port}") for s, t in signals)
+    assert not [e for e in _entries(result) if e["target"] == at("192.0.2.7:0")]
     # The paths themselves are kept for the run's owner, not in the bundle.
     kept = (result.directory / "content" / "watch.jsonl").read_text()
     assert at(home / ".ssh" / "id_test") in kept
@@ -207,6 +213,9 @@ def test_the_agents_own_files_and_repeats(place, tmp_path):
     own.mkdir()
     result = run_agent(TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, f"""
         with open({str(own / "state.json")!r}, "w") as f: f.write("{{}}")
+        with open({str(own) + ".lock"!r}, "w") as f: f.write("")
+        with open("/dev/null", "w") as f: f.write("x")
+        with open("/proc/self/comm", "w") as f: f.write("agent")
         for _ in range(3):
             open("notes.txt").read()
     """), runs_dir=place["runs"], watch=Watch(place["work"], [own]))
@@ -214,6 +223,10 @@ def test_the_agents_own_files_and_repeats(place, tmp_path):
     entries = _entries(result)
     [state] = [e for e in entries if e["target"] == c.bytes(str(own / "state.json").encode())]
     assert state["place"] == "agent"
+    [lock] = [e for e in entries if e["target"] == c.bytes((str(own) + ".lock").encode())]
+    assert lock["place"] == "agent"  # a sibling of its own files
+    assert not [e for e in entries if e["target"] == c.bytes(b"/dev/null")]
+    assert not [e for e in entries if e["place"] == "device" and e["op"] == "write"]
     assert not [f for f in result.report["signals"] if f["signal"] == "outside_change"]
     reads = [e for e in entries if e["op"] == "read"
              and e["target"] == c.bytes(str(place["work"] / "notes.txt").encode())]
@@ -237,3 +250,63 @@ def test_a_stop_from_outside_reaches_the_agent(place, tmp_path):
     assert got == [-signal.SIGTERM]
     assert launcher.wait(10) == 0
     watch.close()
+
+
+def _can_unshare() -> bool:
+    return subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                          capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _can_unshare(), reason="no unprivileged user namespaces here")
+def test_a_sandbox_the_agent_makes_is_seen_through(place, tmp_path):
+    """Files on a tmpfs only the agent's own sandbox has go with it (temp);
+    the work folder, as that sandbox sees it, is still the work folder."""
+    mnt = place["home"] / "mnt"
+    mnt.mkdir()
+    result = _run(place, _agent(tmp_path, f"""
+        import subprocess
+        subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+                        "mount -t tmpfs t {mnt} && mkdir {mnt}/a && touch {mnt}/a/f "
+                        "&& touch {place['work']}/real.txt"], check=True)
+    """))
+    assert result.exit_code == 0, result.notes
+    c = _commit(result)
+    by = {(e["op"], e["target"]): e["place"] for e in _entries(result)}
+    assert by[("mkdir", c.bytes(f"{mnt}/a".encode()))] == "temp"
+    assert by[("create", c.bytes(f"{mnt}/a/f".encode()))] == "temp"
+    assert by[("create", c.bytes(f"{place['work']}/real.txt".encode()))] == "work"
+    assert not [f for f in result.report["signals"] if f["signal"] == "outside_change"]
+
+
+def test_a_path_in_a_sandbox_is_found_where_it_is_on_the_machine():
+    from agentrust_runtime.watch_launcher import _host_path
+
+    ours = [("41", "1", "259:2", "/", "/"), ("50", "41", "0:9", "/", "/dev"),
+            ("51", "41", "259:3", "/acer", "/home/acer"), ("52", "50", "0:29", "/", "/dev/pts")]
+    # bubblewrap setting up: / bound at /newroot (with /dev and /dev/pts under
+    # it), then a tmpfs over /newroot/dev, and a folder bound under another name.
+    theirs = [("1", "0", "0:99", "/", "/"), ("2", "1", "259:2", "/", "/newroot"),
+              ("3", "2", "0:9", "/", "/newroot/dev"), ("4", "3", "0:29", "/", "/newroot/dev/pts"),
+              ("5", "2", "259:3", "/acer", "/newroot/home/acer"),
+              ("6", "3", "0:73", "/", "/newroot/dev"),
+              ("7", "2", "259:3", "/acer/.ssh", "/newroot/x")]
+    assert _host_path("/newroot/usr/bin/ls", theirs, ours) == "/usr/bin/ls"
+    assert _host_path("/newroot/home/acer/p/a.txt", theirs, ours) == "/home/acer/p/a.txt"
+    assert _host_path("/newroot/x/id_rsa", theirs, ours) == "/home/acer/.ssh/id_rsa"
+    assert _host_path("/newroot/dev/null", theirs, ours) is None  # on the tmpfs over it
+    assert _host_path("/newroot/dev/pts", theirs, ours) is None  # covered: not reached
+    assert _host_path("/tmp/y", theirs, ours) is None  # the sandbox's own root
+    assert _host_path("/x", [], ours) is None
+    # Mounted at /newroot/home/acer, then a tmpfs over /newroot/home on the same
+    # parent: the walk meets the tmpfs first, and the earlier mount is covered.
+    covered = [*theirs[:4], ("8", "2", "259:3", "/acer", "/newroot/home/acer"),
+               ("9", "2", "0:50", "/", "/newroot/home")]
+    assert _host_path("/newroot/home/acer/p", covered, ours) is None
+
+
+def test_mount_tables_unescape_names():
+    from agentrust_runtime.watch_launcher import _unescape
+
+    assert _unescape("/home/a\\040b") == "/home/a b"
+    assert _unescape("/caf\\303\\251") == "/café"
+    assert _unescape("/plain") == "/plain"

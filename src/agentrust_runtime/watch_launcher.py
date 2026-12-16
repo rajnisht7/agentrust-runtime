@@ -31,7 +31,6 @@ import os
 import select
 import signal
 import socket
-import stat
 import struct
 import sys
 import threading
@@ -132,16 +131,118 @@ def _argv(pid: int, address: int) -> list[str]:
     return out
 
 
-def _resolve(pid: int, dirfd: int, name: str) -> str:
-    """The path a call names, as the paused process would reach it."""
+def _resolve(pid: int, dirfd: int, name: str, view: _View | None = None) -> str:
+    """The path a call names, as the paused process would reach it (in a view
+    of its own, as it names it: links there are not followed from here)."""
     if not name.startswith("/"):
         base = f"/proc/{pid}/cwd" if dirfd == _AT_FDCWD else f"/proc/{pid}/fd/{dirfd}"
         name = os.path.join(os.readlink(base), name)
     for own in ("/proc/self", "/proc/thread-self"):
         if name == own or name.startswith(own + "/"):
             name = f"/proc/{pid}" + name[len(own):]
+    if view is not None and view.other:
+        return os.path.normpath(name)
     head, tail = os.path.split(name)  # the last part as named: a link there is what is used
     return os.path.join(os.path.realpath(head), tail) if tail else os.path.realpath(name)
+
+
+class _View:
+    """The files as a paused process sees them. A process in a mount namespace
+    of its own (a sandbox the agent made, such as bubblewrap) sees them through
+    /proc/<pid>/root, and a path there is labelled by where it is on this
+    machine (through both mount tables), or ``temp`` when it is in that view
+    alone, such as a tmpfs only the sandbox has, and goes with it."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        try:
+            self.other = os.stat(f"/proc/{pid}/ns/mnt").st_ino != _OWN_MOUNTS
+        except OSError:
+            self.other = False
+        self.root = f"/proc/{pid}/root" if self.other else ""
+
+    def lexists(self, path: str) -> bool:
+        return os.path.lexists(self.root + path)
+
+    def exists(self, path: str) -> bool:
+        return os.path.exists(self.root + path)
+
+    def isdir(self, path: str) -> bool:
+        return os.path.isdir(self.root + path)
+
+    def place(self, places: _Places, path: str) -> str:
+        if not self.other:
+            return places.path(path)
+        here = _host_path(path, _mounts(f"/proc/{self.pid}/mountinfo"),
+                          _mounts("/proc/self/mountinfo"))
+        return places.path(here) if here is not None else "temp"
+
+
+def _unescape(field: str) -> str:
+    return field.encode().decode("unicode_escape").encode("latin-1").decode(
+        "utf-8", "surrogateescape") if "\\" in field else field
+
+
+#: One line of a mount table: id, parent id, device, root in that device, mount point.
+Mount = tuple[str, str, str, str, str]
+
+
+def _mounts(table: str) -> list[Mount]:
+    out = []
+    with contextlib.suppress(OSError), open(table, encoding="utf-8",
+                                            errors="surrogateescape") as lines:
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 5:
+                out.append((fields[0], fields[1], fields[2], _unescape(fields[3]),
+                            _unescape(fields[4])))
+    return out
+
+
+def _effective(path: str, table: list[Mount]) -> Mount | None:
+    """The mount *path* is on, as the kernel walks to it: from the root, into
+    the first mount met along the path (one mounted deeper on the same parent
+    before it is covered by it), each time the one stacked on top."""
+    ids = {m[0] for m in table}
+
+    def top(mount: Mount) -> Mount:
+        while True:  # a mount on the same point covers the one below it
+            over = [m for m in table if m[1] == mount[0] and m[4] == mount[4]]
+            if not over:
+                return mount
+            mount = over[-1]
+
+    roots = [m for m in table if m[4] == "/" and m[1] not in ids]
+    if not roots:
+        return None
+    current = top(roots[-1])
+    while True:
+        inner = [(len(m[4]), i, m) for i, m in enumerate(table)
+                 if m[1] == current[0] and m[4] != current[4] and _under(path, m[4])]
+        if not inner:
+            return current
+        current = top(min(inner, key=lambda found: (found[0], -found[1]))[2])
+
+
+def _host_path(path: str, theirs: list[Mount], ours: list[Mount]) -> str | None:
+    """Where *path*, in another mount namespace, is in this one; None when it
+    is not here at all."""
+    mount = _effective(path, theirs)
+    if mount is None:
+        return None
+    _, _, device, root, point = mount
+    inside = (root.rstrip("/") + path[len(point.rstrip("/")):]) or "/"
+    found = max(((len(m[3]), i, m) for i, m in enumerate(ours)
+                 if m[2] == device and _under(inside, m[3])), default=None)
+    if found is None:
+        return None
+    here = found[2]
+    rest = inside[len(here[3].rstrip("/")):]
+    return (here[4].rstrip("/") + rest) or "/"
+
+
+#: This process's mount namespace: the machine's file system, as the agent started.
+_OWN_MOUNTS = os.stat("/proc/self/ns/mnt").st_ino
 
 
 def _parent(pid: int) -> int | None:
@@ -166,6 +267,10 @@ PRIVATE = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".dock
            ".cargo/credentials.toml", ".config/agentrust", ".local/share/agentrust",
            ".local/state/agentrust")
 TEMP = ("/tmp", "/var/tmp", "/dev/shm")
+#: Not files: streams every process uses, never recorded.
+STREAMS = ("/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/random", "/dev/urandom",
+           "/dev/stdin", "/dev/stdout", "/dev/stderr")
+STREAM_DIRS = ("/dev/pts", "/dev/fd")
 DEVICE = ("/dev", "/proc", "/sys", "/run")
 SYSTEM = ("/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
           "/var", "/boot", "/srv", "/snap", "/nix")
@@ -184,8 +289,8 @@ class _Places:
 
     def path(self, path: str) -> str:
         name = os.path.basename(path)
-        if any(_under(path, p) for p in self.own):
-            return "agent"
+        if any(_under(path, p) or path.startswith(p + ".") for p in self.own):
+            return "agent"  # its files, and their siblings: ~/.claude.json.lock
         if (any(_under(path, p) for p in self.private) or name == ".env"
                 or name.startswith(".env.")
                 or (_under(path, self.home) and name.endswith((".pem", ".key")))):
@@ -249,13 +354,14 @@ def _call(places: _Places, pid: int, call: str, args: tuple[int, ...]) -> dict[s
         if not pointer or not 0 < size <= 128:
             return None
         named = _address(_memory(pid, pointer, size))
-        if named is None:
-            return None
+        if named is None or named[1].endswith(":0"):
+            return None  # port 0: a route probed, nothing sent
         kind, target = named
         if kind == "path" and not target.startswith("@"):
             target = _resolve(pid, _AT_FDCWD, target)
         return {"op": "connect" if call == "connect" else "send", "target": target,
                 "place": places.address(kind, target)}
+    view = _View(pid)
     if call in ("execve", "execveat"):
         dirfd, name, argv = ((_AT_FDCWD, args[0], args[1]) if call == "execve"
                              else (ctypes.c_int32(args[0]).value, args[1], args[2]))
@@ -263,10 +369,11 @@ def _call(places: _Places, pid: int, call: str, args: tuple[int, ...]) -> dict[s
         if call == "execveat" and not text and args[4] & _AT_EMPTY_PATH:
             path = os.readlink(f"/proc/{pid}/fd/{dirfd}")
         else:
-            path = _resolve(pid, dirfd, text)
-        if not os.path.exists(path):
+            path = _resolve(pid, dirfd, text, view)
+        if not view.exists(path):
             return None  # a lookup along PATH, say: nothing ran
-        found: dict[str, Any] = {"op": "exec", "target": path, "place": places.path(path),
+        found: dict[str, Any] = {"op": "exec", "target": path,
+                                 "place": view.place(places, path),
                                  "argv": _argv(pid, argv)}
         parent = _parent(pid)
         if parent is not None:
@@ -274,41 +381,52 @@ def _call(places: _Places, pid: int, call: str, args: tuple[int, ...]) -> dict[s
         return found
     if call in ("rename", "renameat", "renameat2"):
         if call == "rename":
-            old, new = _resolve(pid, _AT_FDCWD, _string(pid, args[0])), \
-                _resolve(pid, _AT_FDCWD, _string(pid, args[1]))
+            old, new = _resolve(pid, _AT_FDCWD, _string(pid, args[0]), view), \
+                _resolve(pid, _AT_FDCWD, _string(pid, args[1]), view)
         else:
-            old = _resolve(pid, ctypes.c_int32(args[0]).value, _string(pid, args[1]))
-            new = _resolve(pid, ctypes.c_int32(args[2]).value, _string(pid, args[3]))
-        if not os.path.lexists(old):
+            old = _resolve(pid, ctypes.c_int32(args[0]).value, _string(pid, args[1]), view)
+            new = _resolve(pid, ctypes.c_int32(args[2]).value, _string(pid, args[3]), view)
+        if not view.lexists(old):
             return None
-        return {"op": "rename", "target": old, "place": places.path(old), "to": new,
-                "to_place": places.path(new)}
+        return {"op": "rename", "target": old, "place": view.place(places, old), "to": new,
+                "to_place": view.place(places, new)}
     if call in ("unlink", "rmdir", "mkdir", "creat", "open"):
         dirfd, name = _AT_FDCWD, args[0]
     else:  # unlinkat, mkdirat, openat, openat2
         dirfd, name = ctypes.c_int32(args[0]).value, args[1]
-    path = _resolve(pid, dirfd, _string(pid, name))
-    exists = os.path.lexists(path)
+    path = _resolve(pid, dirfd, _string(pid, name), view)
+    if _stream(pid, path):
+        return None
+    exists = view.lexists(path)
     if call in ("unlink", "unlinkat", "rmdir"):
-        return {"op": "delete", "target": path, "place": places.path(path)} if exists else None
+        return ({"op": "delete", "target": path, "place": view.place(places, path)}
+                if exists else None)
     if call in ("mkdir", "mkdirat"):
-        return None if exists else {"op": "mkdir", "target": path, "place": places.path(path)}
+        return (None if exists
+                else {"op": "mkdir", "target": path, "place": view.place(places, path)})
     flags = {"open": args[1], "creat": _O_CREAT | 1 | _O_TRUNC, "openat": args[2]}.get(call)
     if flags is None:  # openat2: struct open_how, flags first
         flags = struct.unpack("Q", _memory(pid, args[2], 8))[0]
     if flags & _O_PATH:
         return None
     if not exists:
-        return {"op": "create", "target": path, "place": places.path(path)} \
+        return {"op": "create", "target": path, "place": view.place(places, path)} \
             if flags & _O_CREAT else None
     if flags & _O_ACCMODE or flags & _O_TRUNC:
         op = "write"
     else:
         try:
-            op = "list" if stat.S_ISDIR(os.stat(path).st_mode) else "read"
+            op = "list" if view.isdir(path) else "read"
         except OSError:
             op = "read"
-    return {"op": op, "target": path, "place": places.path(path)}
+    return {"op": op, "target": path, "place": view.place(places, path)}
+
+
+def _stream(pid: int, path: str) -> bool:
+    """Not a file: a stream every process uses, or a process's own settings and
+    descriptors under /proc."""
+    return (path in STREAMS or any(_under(path, d) for d in STREAM_DIRS)
+            or _under(path, f"/proc/{pid}") or path.startswith("/proc/self/"))
 
 
 class _Events:

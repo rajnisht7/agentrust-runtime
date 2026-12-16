@@ -98,7 +98,9 @@ the agent started in).
   waits, so another thread of a hostile agent could change it in between: the
   record is evidence of what a normal agent did, not proof against a hostile
   one. In the quick tier the agent runs as you and could reach the run's files.
-  Links, permission changes and truncation are not watched. A process the agent
+  Links, permission changes and truncation are not watched; nor streams that
+  are not files (`/dev/null`, terminals, a process's own `/proc` entries), nor a
+  connect to port 0 (a route probed, nothing sent). A process the agent
   leaves running keeps working after the run; what it does then is not recorded.
 
 ## Running an agent
