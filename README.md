@@ -498,8 +498,23 @@ Recorded, streamed or not:
   `custom_tool_call`, `local_shell_call`, `computer_call`) are its actions;
   items the provider ran (web search, code interpreter, MCP, ...) are recorded as
   the provider's. A stream holds everything from the first item the client runs,
-  and its end. Approvals do not cover this format yet: a run with `--approvals`
-  refuses Responses calls, rather than letting their actions through unasked.
+  and its end. Under approvals, a denied function or custom tool call (Codex's
+  `exec` is one) becomes a message with its denial, and the model goes on or
+  explores as with the other formats. The gateway's own calls are streamed when
+  the agent's was (ChatGPT's Codex backend answers nothing else). A denied
+  shell or computer action ends the turn with its denial.
+  - Requests with `store: false` (Codex): the agent sends back what it saw, and
+    nothing more is needed.
+  - Conversations kept by the provider (`previous_response_id`): the stored
+    reply still has the denied call, with no result. The reply the agent gets
+    keeps its first `id`, because SDKs refuse a stream whose `id` changes. When
+    the agent goes on from that `id`, the gateway points the request at the
+    reply the conversation now ends with, and adds the denials that never
+    reached the provider. The record commits to the request the model received.
+  - `agentrust --approvals codex` also raises Codex's stream idle limit
+    (`stream_idle_timeout_ms`, 5 minutes by default) for the run, so Codex waits
+    while a person decides instead of sending its request again. A model that
+    stalls is still cut off by the gateway after 600 seconds.
 
 The format comes from the path, so a server under a path prefix works. Other
 requests pass through unrecorded. Other wire formats are adapters on the same

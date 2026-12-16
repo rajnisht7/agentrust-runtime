@@ -462,3 +462,15 @@ def test_arguments_go_after_the_programs_name_and_not_into_the_record(home, upst
 def test_your_codex_profile_replaces_the_built_in_one(tmp_path):
     known = _profiles(tmp_path, '[agents.codex]\nproviders = ["openai"]\n')
     assert known["codex"].arguments is None and known["codex"].routes is None
+
+
+def test_codex_waits_as_long_as_a_person_takes_only_when_one_may():
+    codex = launch.PROFILES["codex"]
+    env = {"OPENAI_BASE_URL": "http://127.0.0.1:5/openai"}
+    plain = launch.arguments(codex, False)
+    held = launch.arguments(codex, True)
+    assert plain is not None and held is not None
+    assert held(env) == [*plain(env), "-c",
+                         "model_providers.agentrust.stream_idle_timeout_ms=86400000"]
+    assert not any("stream_idle_timeout_ms" in word for word in plain(env))
+    assert launch.arguments(launch.PROFILES["claude"], True) is None

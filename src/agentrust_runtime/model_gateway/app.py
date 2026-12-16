@@ -139,6 +139,16 @@ def create_app(
         else [f"{name}={url}" if name != DEFAULT else url for name, url in upstreams.items()]
     )
     state: dict[str, httpx.AsyncClient] = {}
+    # A reply's id the agent saw -> where the provider keeps that conversation now,
+    # and the results it still lacks (approvals changed what the agent saw).
+    threads: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+
+    def keep(adapter: Adapter, request: bytes, shown: dict[str, Any],
+             last: tuple[dict[str, Any], Mapping[int, str]] | None) -> None:
+        kept = adapter.kept(request, *last) if last is not None else None
+        ident = shown.get("id")
+        if kept is not None and isinstance(ident, str) and kept != (ident, []):
+            threads[ident] = kept
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -170,12 +180,12 @@ def create_app(
         # what the agent sent, compressed or not.
         encoding = request.headers.get("content-encoding", "")
         body = _decoded(sent, encoding) if adapter is not None else sent
+        resumed = adapter.resumed(body, threads) if adapter is not None and threads else None
+        if resumed is not None:  # goes on from a reply approvals changed: set straight
+            body = sent = resumed
         if gate is not None and adapter is not None:
             if gate.stopped is not None:
                 return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
-            if isinstance(adapter, ResponsesAdapter):
-                return _error(400, "this run holds each action for a person, and approvals "
-                              "do not cover the OpenAI Responses API yet", retry=False)
             provider = adapter.provider_tools(body)
             if provider:
                 return _error(400, "every action in this run needs a person's approval, and "
@@ -191,6 +201,8 @@ def create_app(
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         forwarded = _keep(request.headers, _DROP_REQUEST)
+        if resumed is not None:
+            forwarded = {k: v for k, v in forwarded.items() if k.lower() != "content-encoding"}
         outgoing = client.build_request(request.method, url, headers=forwarded, content=sent)
         # The gateway's own calls send JSON as it is.
         own = {k: v for k, v in forwarded.items() if k.lower() != "content-encoding"}
@@ -218,7 +230,8 @@ def create_app(
         if kind.startswith("text/event-stream") or (
                 not kind and "text/event-stream" in request.headers.get("accept", "")):
             return StreamingResponse(
-                _stream(edge, adapter, body, upstream_response, started, gate, send, ticket),
+                _stream(edge, adapter, body, upstream_response, started, gate, send, ticket,
+                        keep),
                 status_code=status,
                 headers=headers,
             )
@@ -246,7 +259,7 @@ def create_app(
         if gate is None or not gate.needs(recorded, seen.tools):
             return Response(data, status_code=status, headers=headers)
         return StreamingResponse(
-            _answered(gate, adapter, edge, send, body, recorded, seen.tools, data),
+            _answered(gate, adapter, edge, send, body, recorded, seen.tools, data, keep),
             status_code=status, headers=headers)
 
     methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
@@ -278,19 +291,21 @@ class Done(Generic[T]):
 async def _go_on(
     gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
     reply: dict[str, Any], recorded: Recorded, denials: Denials, keepalive: bytes,
-) -> AsyncIterator[bytes | Done[list[bytes]]]:
+) -> AsyncIterator[bytes | Done[tuple[list[bytes], Last]]]:
     """After a person denied every action of *reply* (the response to *request*,
     recorded as *recorded*), ask the model to go on: the same request, then the
     reply and a tool result for each action saying it was not approved. The
     agent gets what the model answers. Its actions are held in turn, and while a
     person keeps denying all of them, the model is asked again. Yields
     *keepalive* meanwhile; the last item is the replies after *reply*, each with
-    its own denials in place, or none when the model could not be asked.
+    its own denials in place, or none when the model could not be asked; and
+    the last reply the provider made with the denials it never got (Last).
 
     When the contract explores every denial, or the person denying asked to,
     the model first proposes other ways and the person chooses one (_explore);
     it then goes on with that way, and a declined list ends the turn."""
     later: list[bytes] = []
+    last: Last = (reply, denials.texts)
     while True:
         note: str | None = None
         after = tuple(denials.by_person[i] for i in sorted(denials.by_person))
@@ -349,17 +364,22 @@ async def _go_on(
                 else:
                     yield waited
         later.append(adapter.rewrite(data, answered.texts) if answered.texts else data)
-        if not gate.goes_on(seen.tools, answered):
-            break
-        parsed = _json_object(data)
-        if parsed is None:
+        parsed = adapter.reply(data)
+        last = (parsed, answered.texts) if parsed is not None else None
+        if not gate.goes_on(seen.tools, answered) or parsed is None:
             break
         request, reply, recorded, denials = following, parsed, again, answered
-    yield Done(later)
+    yield Done((later, last))
 
 
 #: The person declined every way proposed (or no one chose in time).
 _DECLINED = "declined"
+
+#: The last reply the provider made, with the denials of its actions it never got
+#: (none once a call to go on carried them); None when it cannot be read.
+Last = tuple[dict[str, Any], Mapping[int, str]] | None
+#: Notes where a conversation the provider keeps stands (create_app's keep).
+Keep = Callable[[Adapter, bytes, dict[str, Any], Last], None]
 
 
 def _own_call(gate: Gate, adapter: Adapter, request: bytes) -> tuple[bool, Ticket | None]:
@@ -435,7 +455,7 @@ async def _explore(
 
 async def _answered(
     gate: Gate, adapter: Adapter, edge: ModelEdge, send: Send, request: bytes,
-    recorded: Recorded, tools: list[RequestedTool], data: bytes,
+    recorded: Recorded, tools: list[RequestedTool], data: bytes, keep: Keep | None = None,
 ) -> AsyncIterator[bytes]:
     """A buffered response whose actions wait for a person."""
     denials = Denials()
@@ -444,18 +464,21 @@ async def _answered(
             denials = item.value
         else:
             yield item
-    first = adapter.rewrite(data, denials.texts) if denials.texts else data
-    reply = _json_object(data) if gate.goes_on(tools, denials) else None
-    if reply is not None:
+    out = adapter.rewrite(data, denials.texts) if denials.texts else data
+    reply = adapter.reply(data)
+    last: Last = (reply, denials.texts) if reply is not None else None
+    if reply is not None and gate.goes_on(tools, denials):
         async for went in _go_on(gate, adapter, edge, send, request, reply, recorded, denials,
                                  b" "):
             if isinstance(went, Done):
-                if went.value:
-                    yield adapter.merged(first, went.value)
-                    return
+                later, last = went.value
+                if later:
+                    out = adapter.merged(out, later)
             else:
                 yield went
-    yield first
+    if keep is not None and reply is not None:
+        keep(adapter, request, reply, last)  # before the agent can go on from it
+    yield out
 
 
 async def _relay(response: httpx.Response) -> AsyncIterator[bytes]:
@@ -474,6 +497,7 @@ def _since(started: float) -> int:
 async def _stream(
     edge: ModelEdge, adapter: Adapter, request: bytes, response: httpx.Response, started: float,
     gate: Gate | None = None, send: Send | None = None, ticket: Ticket | None = None,
+    keep: Keep | None = None,
 ) -> AsyncIterator[bytes]:
     """Pass a stream on event by event, holding back what the adapter says to,
     and release it only once the call is recorded (and its *ticket* done)."""
@@ -534,15 +558,19 @@ async def _stream(
             if denials.texts:
                 first = observer.rewrite(held, denials.texts)
                 held = first
-                reply = observer.message() if gate.goes_on(seen.tools, denials) else None
-                if reply is not None and send is not None:
+                reply = observer.message()
+                last: Last = (reply, denials.texts) if reply is not None else None
+                if reply is not None and send is not None and gate.goes_on(seen.tools, denials):
                     async for went in _go_on(gate, adapter, edge, send, request, reply,
                                              recorded, denials, keepalive):
                         if isinstance(went, Done):
-                            if went.value:
-                                held = observer.continued(first, went.value)
+                            later, last = went.value
+                            if later:
+                                held = observer.continued(first, later)
                         else:
                             yield went
+                if keep is not None and reply is not None:
+                    keep(adapter, request, reply, last)  # before the agent can go on
         for raw in held:
             yield raw
     finally:
@@ -555,14 +583,6 @@ async def _stream(
         if ticket is not None:
             ticket.done(landed)
         await response.aclose()
-
-
-def _json_object(data: bytes) -> dict[str, Any] | None:
-    try:
-        value = json.loads(data)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
 
 
 def _split(buffer: bytes) -> tuple[list[bytes], bytes]:

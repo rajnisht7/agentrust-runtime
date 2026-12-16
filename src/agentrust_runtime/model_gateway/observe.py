@@ -114,6 +114,24 @@ class Adapter(Protocol):
         """Read a complete, non-streamed response body (success or error)."""
         ...
 
+    def reply(self, body: bytes) -> dict[str, Any] | None:
+        """A complete response as the object continuation() takes; None if it is
+        not one (an error, or not this format)."""
+        ...
+
+    def kept(self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+             ) -> tuple[str, list[dict[str, Any]]] | None:
+        """Where the provider keeps the conversation after *reply* (made for
+        *request*), and the results for *denied* it never got; None when the
+        provider keeps none."""
+        ...
+
+    def resumed(self, body: bytes, threads: Mapping[str, tuple[str, list[dict[str, Any]]]]
+                ) -> bytes | None:
+        """*body* set straight when it goes on from a reply in *threads* (what
+        kept() said, by the id the agent saw); None to send it as it is."""
+        ...
+
     def stream(self) -> StreamObserver:
         """A fresh reader for one streamed response."""
         ...

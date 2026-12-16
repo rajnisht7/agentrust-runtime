@@ -72,6 +72,9 @@ class Profile:
     #: Arguments after its name, from the run's environment: what points it at
     #: the gateway when no base URL variable does.
     arguments: Callable[[Mapping[str, str]], list[str]] | None = None
+    #: More arguments when a person may hold its calls (--approvals): what keeps
+    #: it waiting as long as that takes.
+    waiting: tuple[str, ...] = ()
 
 
 CHATGPT_CODEX = "https://chatgpt.com/backend-api/codex"
@@ -112,7 +115,11 @@ PROFILES = {
         ("its tools run on this machine: the run records what the model asks to run and "
          "the results it is given, not the running itself",
          "a model provider set in its own config is replaced for this run"),
-        routes=_codex_routes, arguments=_codex_arguments),
+        routes=_codex_routes, arguments=_codex_arguments,
+        # Codex gives up on a stream with no event for 5 minutes (a keepalive
+        # comment is not one), and re-sends the request. While a person decides,
+        # nothing comes; a model that stalls is cut off by the gateway (600 s).
+        waiting=("-c", "model_providers.agentrust.stream_idle_timeout_ms=86400000")),
 }
 
 
@@ -204,6 +211,15 @@ def contract(user: str) -> dict[str, Any]:
     """A contract that records everything and limits nothing, from this machine's user."""
     who = re.sub(r"[^A-Za-z0-9._@+~-]", "-", user)[:50] or "user"
     return {"requester": {"id": f"local:{who}"}}
+
+
+def arguments(profile: Profile, approvals: bool
+              ) -> Callable[[Mapping[str, str]], list[str]] | None:
+    """The arguments a run puts after the program's name (see Profile)."""
+    given = profile.arguments
+    if given is None or not approvals or not profile.waiting:
+        return given
+    return lambda env: [*given(env), *profile.waiting]
 
 
 def upstreams(profile: Profile, environ: Mapping[str, str]) -> dict[str, str]:
@@ -455,7 +471,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             keep_content=options.keep_content,
             task=options.task or f"{profile.title} session", name=options.name or profile.title,
             approvals=Approvals() if options.approvals else None, on_start=started,
-            arguments=profile.arguments)
+            arguments=arguments(profile, options.approvals))
     except (OSError, ValueError, RunError) as exc:
         say(str(exc))
         return EXIT_SETUP

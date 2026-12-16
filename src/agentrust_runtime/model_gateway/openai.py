@@ -69,6 +69,17 @@ class ChatCompletionsAdapter:
         _usage(seen, completion.get("usage"))
         return seen
 
+    def reply(self, body: bytes) -> dict[str, Any] | None:
+        return _object(body)
+
+    def kept(self, request: bytes, reply: dict[str, Any], denied: Mapping[int, str]
+             ) -> tuple[str, list[dict[str, Any]]] | None:
+        return None  # the agent sends the whole conversation each time
+
+    def resumed(self, body: bytes, threads: Mapping[str, tuple[str, list[dict[str, Any]]]]
+                ) -> bytes | None:
+        return None
+
     def stream(self) -> StreamObserver:
         return _ChatStream()
 

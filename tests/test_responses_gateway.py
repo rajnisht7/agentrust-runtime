@@ -123,15 +123,17 @@ def test_tool_results_handed_back_are_recorded(gateway):
     assert len(call["body"]["returned"]) == 1
 
 
-def test_a_run_that_holds_actions_refuses_responses_calls(gateway, upstream, tmp_path):
+@pytest.mark.parametrize("tool", ["web_search", "code_interpreter", "mcp"])
+def test_a_run_that_holds_actions_refuses_a_tool_the_provider_runs(gateway, upstream, tmp_path,
+                                                                  tool):
     path = tmp_path / asks.ASKS
     asks.create(path)
     run_for_gate = Run(tmp_path / "g")
     gate = Gate(Rules(timeout_seconds=30), path, run_for_gate.edge)
     url, run = gateway(gate)
-    response = _post(url)
+    response = _post(url, tools=[*TOOLS, {"type": tool}])
     assert response.status_code == 400
-    assert "approvals do not cover the OpenAI Responses API" in response.text
+    assert f"{tool} would run at the provider before anyone could approve it" in response.text
     assert upstream["seen"] == [] and run.calls() == []  # nothing went out unasked
 
 
@@ -299,3 +301,15 @@ def test_decoding(encoding, value):
         body = gzip.compress(plain)
     assert _decoded(body, encoding) == plain
     assert _decoded(b"not compressed", "gzip") == b"not compressed"
+
+
+@pytest.mark.parametrize(("tail", "count"), [
+    ([], 1), ([{"role": "user", "content": "and Rome?"}], 1),
+    ([{"role": "assistant", "content": "Sunny."}, {"role": "user", "content": "Rome?"}], 0),
+])
+def test_results_are_those_after_the_models_last_item(tail, count):
+    body = {"input": [{"role": "user", "content": "Paris?"},
+                      {"type": "function_call", "call_id": "c1", "name": "w", "arguments": "{}"},
+                      {"type": "function_call_output", "call_id": "c1", "output": "Sunny"},
+                      *tail]}
+    assert len(ResponsesAdapter().request_returned(json.dumps(body).encode())) == count
