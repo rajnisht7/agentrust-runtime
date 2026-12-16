@@ -65,6 +65,9 @@ class Profile:
     providers: tuple[str, ...]
     #: What this kind of run does not record, said at its start.
     unseen: tuple[str, ...] = ()
+    #: Its own files, under the home (settings, login, cache): what the watch
+    #: classes as the agent's own.
+    own: tuple[str, ...] = ()
     #: Where a provider's calls go, when the profile says (else as the agent would).
     upstream: tuple[tuple[str, str], ...] = ()
     #: Where its calls go, worked out from its own settings (wins over upstream).
@@ -104,22 +107,27 @@ def _codex_arguments(env: Mapping[str, str]) -> list[str]:
     return [word for setting in settings for word in ("-c", setting)]
 
 
+#: Said of an agent whose tools run here, when the run does not watch it.
+TOOLS_UNWATCHED = ("its tools run on this machine: the run records what the model asks to run "
+                   "and the results it is given, not the running itself")
+
 #: Agents AgenTrust knows by the command that starts them.
 PROFILES = {
     "claude": Profile(
         "claude", "Claude Code", ("anthropic",),
-        ("its tools run on this machine: the run records what the model asks to run and "
-         "the results it is given, not the running itself",)),
+        (TOOLS_UNWATCHED,),
+        own=(".claude", ".claude.json", ".claude.json.backup", ".cache/claude",
+             ".cache/claude-cli-nodejs", ".local/share/claude", ".local/state/claude")),
     "codex": Profile(
         "codex", "Codex CLI", ("openai",),
-        ("its tools run on this machine: the run records what the model asks to run and "
-         "the results it is given, not the running itself",
+        (TOOLS_UNWATCHED,
          "a model provider set in its own config is replaced for this run"),
         routes=_codex_routes, arguments=_codex_arguments,
         # Codex gives up on a stream with no event for 5 minutes (a keepalive
         # comment is not one), and re-sends the request. While a person decides,
         # nothing comes; a model that stalls is cut off by the gateway (600 s).
-        waiting=("-c", "model_providers.agentrust.stream_idle_timeout_ms=86400000")),
+        waiting=("-c", "model_providers.agentrust.stream_idle_timeout_ms=86400000"),
+        own=(".codex",)),
 }
 
 
@@ -162,7 +170,7 @@ def profiles(path: pathlib.Path) -> dict[str, Profile]:
         known[name] = Profile(name, title, tuple(providers),
                               ("its own settings decide how it reaches its model: if they "
                                "bypass these base URLs, its model calls are not recorded",),
-                              tuple(sorted(upstream.items())))
+                              upstream=tuple(sorted(upstream.items())))
     return known
 
 
@@ -331,6 +339,8 @@ def open_browser(url: str) -> bool:
 @dataclasses.dataclass
 class Options:
     approvals: bool = False
+    #: Watch what the agent does on this machine (where the watch can run).
+    watch: bool = True
     open_browser: bool = True
     keep_content: bool = True
     name: str | None = None
@@ -342,6 +352,7 @@ class Options:
     def words(self) -> list[str]:
         """These options as they are typed."""
         out = [flag for flag, on in (("--approvals", self.approvals),
+                                     ("--no-watch", not self.watch),
                                      ("--no-open", not self.open_browser),
                                      ("--no-content", not self.keep_content)) if on]
         for flag, value in (("--name", self.name), ("--task", self.task)):
@@ -350,10 +361,11 @@ class Options:
         return out
 
 
-USAGE = """usage: agentrust [--approvals] [--no-open] [--no-content] [--name NAME] [--task TEXT]
-                 <agent> [the agent's own arguments]
+USAGE = """usage: agentrust [--approvals] [--no-watch] [--no-open] [--no-content] [--name NAME]
+                 [--task TEXT] <agent> [the agent's own arguments]
 
-Record an agent as one run, with the dashboard open on it. Known agents: {known}.
+Record an agent as one run, with the dashboard open on it, watching what it does
+on this machine (Linux; --no-watch to leave that out). Known agents: {known}.
 Any other program runs with its model SDKs pointed at AgenTrust's gateway.
 `agentrust -- <program> ...` runs a program whose name is also an agentrust command."""
 
@@ -372,6 +384,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
         rest.pop(0)
         if word == "--approvals":
             options.approvals = True
+        elif word == "--no-watch":
+            options.watch = False
         elif word == "--no-open":
             options.open_browser = False
         elif word == "--no-content":
@@ -389,12 +403,19 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
     return options, rest
 
 
-def coverage(profile: Profile, routes: Mapping[str, str]) -> list[str]:
-    """What this run records and what it does not, in words."""
+def coverage(profile: Profile, routes: Mapping[str, str], unwatched: str | None = None
+             ) -> list[str]:
+    """What this run records and what it does not, in words; *unwatched*, why
+    the run does not watch the agent (None: it does)."""
     lines = [f"model calls: through AgenTrust's gateway, to {url} ({provider})"
              for provider, url in routes.items()]
-    lines += list(profile.unseen)
-    lines.append("programs it runs, files and the network: not recorded in this mode")
+    if unwatched is None:
+        lines += [u for u in profile.unseen if u != TOOLS_UNWATCHED]
+        lines.append("programs it and its tools run, the files they use and where they "
+                     "connect: watched on this machine (sudo cannot raise its privileges)")
+    else:
+        lines += list(profile.unseen)
+        lines.append(f"programs it runs, files and the network: not recorded ({unwatched})")
     return lines
 
 
@@ -413,6 +434,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     """Run `agentrust <agent> ...`. Returns the agent's exit code, or EXIT_SETUP
     when the run could not be set up."""
     from agentrust_runtime.run import EXIT_SETUP, Approvals, RunError, run_agent
+    from agentrust_runtime.watch import Watch, unavailable
 
     environ = os.environ if environ is None else environ
     out = sys.stderr if out is None else out
@@ -444,6 +466,10 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         return EXIT_SETUP
     routes = upstreams(profile, environ)
+    unwatched = "--no-watch" if not options.watch else unavailable()
+    home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
+    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own]) \
+        if unwatched is None else None
     try:
         key, made = requester_key(config_dir(environ) / "requester.pem")
         runs = _private_dir(data_dir(environ) / "runs")
@@ -458,7 +484,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     def started(directory: pathlib.Path) -> None:
         link = f"{url}/#run={directory.name}"
         say(f"recording {profile.title} as run {directory.name}")
-        for line in coverage(profile, routes):
+        for line in coverage(profile, routes, unwatched):
             say(f"  {line}")
         say(f"dashboard: {link}")
         if options.open_browser:
@@ -471,7 +497,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             keep_content=options.keep_content,
             task=options.task or f"{profile.title} session", name=options.name or profile.title,
             approvals=Approvals() if options.approvals else None, on_start=started,
-            arguments=arguments(profile, options.approvals))
+            arguments=arguments(profile, options.approvals), watch=watch)
     except (OSError, ValueError, RunError) as exc:
         say(str(exc))
         return EXIT_SETUP

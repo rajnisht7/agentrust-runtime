@@ -70,7 +70,8 @@ def test_an_agent_is_recorded_with_no_setup(home, upstream):
     assert bundle["report"]["verification"]["classification"] == "verified"
     assert f"recording {pathlib.Path(sys.executable).name} as run {run.name}" in said
     assert f"model calls: through AgenTrust's gateway, to {upstream} (anthropic)" in said
-    assert "programs it runs, files and the network: not recorded in this mode" in said
+    assert ("programs it and its tools run, the files they use and where they connect: "
+            "watched on this machine") in said
     assert f"/#run={run.name}" in said
     assert "made this machine's requester key" in said
     assert "no model calls came through" not in said
@@ -453,10 +454,10 @@ def test_arguments_go_after_the_programs_name_and_not_into_the_record(home, upst
     [run] = list((launch.data_dir(home) / "runs").iterdir())
     import base64
 
-    [entry] = [json.loads(line) for line in (run / "content" / "wrapper.jsonl").read_text()
-               .splitlines()]
-    command = json.loads(base64.urlsafe_b64decode(entry["data"] + "=" * (-len(entry["data"]) % 4)))
-    assert command == [str(script), "first", "second"]  # the record has the command as given
+    kept = [json.loads(base64.urlsafe_b64decode(e["data"] + "=" * (-len(e["data"]) % 4)))
+            for e in map(json.loads, (run / "content" / "wrapper.jsonl").read_text().splitlines())
+            if e["data"].startswith("W")]  # a JSON array, as base64
+    assert kept == [[str(script), "first", "second"]]  # the record has the command as given
 
 
 def test_your_codex_profile_replaces_the_built_in_one(tmp_path):
@@ -474,3 +475,47 @@ def test_codex_waits_as_long_as_a_person_takes_only_when_one_may():
                          "model_providers.agentrust.stream_idle_timeout_ms=86400000"]
     assert not any("stream_idle_timeout_ms" in word for word in plain(env))
     assert launch.arguments(launch.PROFILES["claude"], True) is None
+
+
+# ── Watching ─────────────────────────────────────────────────────────────────
+
+
+def test_a_run_is_watched_unless_told_not_to(home, upstream):
+    from agentrust_runtime.watch import unavailable
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    home["ANTHROPIC_BASE_URL"] = upstream
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, said
+    code, unwatched = _run(home, "--no-open", "--no-watch", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, unwatched
+    assert "programs it runs, files and the network: not recorded (--no-watch)" in unwatched
+    watched, plain = sorted((launch.data_dir(home) / "runs").iterdir())
+    for run, edges in ((watched, {"wrapper", "model-gateway", "watch"}),
+                       (plain, {"wrapper", "model-gateway"})):
+        bundle = json.loads((run / "bundle.json").read_text())
+        assert {b["edge"] for b in bundle["blocks"]} == edges
+        [start] = [b for b in bundle["blocks"] if b["kind"] == "run_start"]
+        assert ("watch" in start["body"]) is (run == watched)
+        assert bundle["report"]["verification"]["classification"] == "verified"
+
+
+def test_where_the_watch_cannot_run_the_run_says_so(monkeypatch):
+    claude = launch.PROFILES["claude"]
+    said = launch.coverage(claude, {"anthropic": "https://x"}, "the watch runs on Linux only")
+    assert launch.TOOLS_UNWATCHED in said
+    assert ("programs it runs, files and the network: not recorded (the watch runs on Linux "
+            "only)") in said
+    assert launch.TOOLS_UNWATCHED not in launch.coverage(claude, {"anthropic": "https://x"})
+
+
+def test_the_no_watch_option_is_typed_back():
+    options, command = launch.parse(["--no-watch", "--approvals", "claude", "-p", "x"])
+    assert not options.watch and command == ["claude", "-p", "x"]
+    assert "--no-watch" in options.words() and "--no-watch" not in launch.Options().words()
+
+
+def test_known_agents_name_their_own_files():
+    assert ".claude" in launch.PROFILES["claude"].own
+    assert launch.PROFILES["codex"].own == (".codex",)

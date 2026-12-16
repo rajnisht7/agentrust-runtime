@@ -15,6 +15,7 @@ from agentrust_trace.sign import load_key
 from agentrust_trace.signals import run_report
 
 from agentrust_runtime import asks
+from agentrust_runtime.watch import Watch
 from agentrust_runtime.run import BUNDLE, EXIT_SETUP, Approvals, RunError, run_agent
 
 
@@ -66,6 +67,9 @@ def main(argv: list[str] | None = None) -> int:
     start.add_argument("--explore-all", action="store_true",
                        help="explore every action a person denies: the model proposes other "
                             "ways and the person chooses one")
+    start.add_argument("--watch", action="store_true",
+                       help="record what the agent does on this machine: the programs it "
+                            "runs, the files it uses and where it connects (Linux)")
     start.add_argument("agent", nargs=argparse.REMAINDER, help="-- then the agent's command")
 
     host = sub.add_parser("host", help="run an agent for other runs: each task handed over "
@@ -176,7 +180,8 @@ def _run(args: argparse.Namespace) -> int:
                            model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
                            keep_content=not args.no_content,
                            task=args.task, name=args.name,
-                           delegate=_peers(args.delegate), approvals=_approvals(args))
+                           delegate=_peers(args.delegate), approvals=_approvals(args),
+                           watch=Watch(pathlib.Path.cwd()) if args.watch else None)
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
