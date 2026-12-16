@@ -398,3 +398,67 @@ def test_track_commands_are_commands(monkeypatch):
     main(["untrack", "claude"])
     main(["tracked"])
     assert seen == [("track", ["--approvals", "claude"]), ("untrack", ["claude"]), ("tracked",)]
+
+
+# ── Codex ────────────────────────────────────────────────────────────────────
+
+
+def _codex_home(tmp_path: pathlib.Path, auth: Any) -> dict[str, str]:
+    home = tmp_path / "codex"
+    home.mkdir(parents=True)
+    if auth is not None:
+        (home / "auth.json").write_text(json.dumps(auth))
+    return {"CODEX_HOME": str(home)}
+
+
+def test_codex_goes_where_its_login_does(tmp_path):
+    codex = launch.PROFILES["codex"]
+    chatgpt = _codex_home(tmp_path / "a", {"auth_mode": "chatgpt", "tokens": {"x": "secret"}})
+    assert launch.upstreams(codex, chatgpt) == {"openai": launch.CHATGPT_CODEX}
+    key = _codex_home(tmp_path / "b", {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-x"})
+    assert launch.upstreams(codex, key) == {"openai": "https://api.openai.com/v1"}
+    assert launch.upstreams(codex, {**key, "OPENAI_BASE_URL": "https://azure.example/v1"}) == {
+        "openai": "https://azure.example/v1"}
+    assert launch.upstreams(codex, _codex_home(tmp_path / "c", None)) == {
+        "openai": "https://api.openai.com/v1"}  # not logged in yet: OpenAI's API
+
+
+def test_codex_is_pointed_at_the_gateway_by_a_provider_of_its_own():
+    words = launch.PROFILES["codex"].arguments({"OPENAI_BASE_URL": "http://127.0.0.1:5/openai"})
+    assert words[0::2] == ["-c"] * 6
+    assert words[1::2] == [
+        "model_provider=agentrust", 'model_providers.agentrust.name="AgenTrust"',
+        'model_providers.agentrust.base_url="http://127.0.0.1:5/openai"',
+        'model_providers.agentrust.wire_api="responses"',
+        "model_providers.agentrust.requires_openai_auth=true",
+        "model_providers.agentrust.supports_websockets=false"]
+
+
+def test_arguments_go_after_the_programs_name_and_not_into_the_record(home, upstream,
+                                                                     tmp_path):
+    import unittest.mock
+
+    script = tmp_path / "show-args"
+    script.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_OUT"\n')
+    script.chmod(0o755)
+    home["ANTHROPIC_BASE_URL"] = upstream
+    home["ARGV_OUT"] = str(tmp_path / "argv")
+    profile = launch.Profile("x", "X", ("anthropic",), arguments=lambda env: [
+        "--base", env["ANTHROPIC_BASE_URL"]])
+    with unittest.mock.patch.object(launch, "generic", lambda program: profile):
+        code, said = _run(home, "--no-open", str(script), "first", "second")
+    assert code == 0, said
+    got = (tmp_path / "argv").read_text().splitlines()
+    assert got[0] == "--base" and got[1].endswith("/anthropic") and got[2:] == ["first", "second"]
+    [run] = list((launch.data_dir(home) / "runs").iterdir())
+    import base64
+
+    [entry] = [json.loads(line) for line in (run / "content" / "wrapper.jsonl").read_text()
+               .splitlines()]
+    command = json.loads(base64.urlsafe_b64decode(entry["data"] + "=" * (-len(entry["data"]) % 4)))
+    assert command == [str(script), "first", "second"]  # the record has the command as given
+
+
+def test_your_codex_profile_replaces_the_built_in_one(tmp_path):
+    known = _profiles(tmp_path, '[agents.codex]\nproviders = ["openai"]\n')
+    assert known["codex"].arguments is None and known["codex"].routes is None

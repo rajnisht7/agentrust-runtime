@@ -24,6 +24,9 @@ dependencies = [
     "uvicorn>=0.30",
     # The wrapper adds the run's settings to a cMCP config (YAML).
     "PyYAML>=6.0",
+    # Some agents compress their requests with zstd (Codex); the standard library
+    # reads it from Python 3.14.
+    "zstandard>=0.23; python_version < '3.14'",
 ]
 
 [project.optional-dependencies]

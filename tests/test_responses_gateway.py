@@ -17,6 +17,8 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from agentrust_trace.edge import Committer
+
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.app import create_app
 from agentrust_runtime.model_gateway.approvals import Gate, Rules
@@ -37,9 +39,15 @@ def upstream() -> Iterator[dict[str, Any]]:
     seen: list[dict[str, Any]] = []
 
     async def responses(request: Request) -> Response:
-        body = json.loads(await request.body())
-        seen.append(body)
-        if body.get("stream"):
+        raw = await request.body()
+        seen.append({"raw": raw, "encoding": request.headers.get("content-encoding")})
+        streamed = "text/event-stream" in request.headers.get("accept", "")
+        if request.headers.get("x-test-no-type"):  # as ChatGPT's Codex backend answers
+            response = Response(STREAMED if streamed else BUFFERED)
+            del response.headers["content-type"]
+            return response
+        if streamed or (not request.headers.get("content-encoding")
+                        and json.loads(raw).get("stream")):
             return Response(STREAMED, media_type="text/event-stream")
         return Response(BUFFERED, media_type="application/json")
 
@@ -187,3 +195,107 @@ def test_provider_tools_are_named():
     body = json.dumps({"tools": [{"type": "function", "name": "f"}, {"type": "web_search"},
                                  {"type": "custom", "name": "c"}, {"type": "mcp"}]}).encode()
     assert ResponsesAdapter().provider_tools(body) == ["web_search", "mcp"]
+
+
+# ── Compressed requests, untyped streams ─────────────────────────────────────
+
+REQUEST = {"model": "openai/gpt-oss-120b", "tools": TOOLS, "input": [
+    {"role": "user", "content": "Weather in Paris?"},
+    {"type": "function_call", "call_id": "c1", "name": "get_weather",
+     "arguments": '{"city":"Paris"}'},
+    {"type": "function_call_output", "call_id": "c1", "output": "Sunny, 21 C"},
+]}
+
+
+def _compressed(encoding: str) -> bytes:
+    plain = json.dumps(REQUEST).encode()
+    if encoding == "zstd":
+        import zstandard
+
+        return bytes(zstandard.ZstdCompressor().compress(plain))
+    import gzip
+
+    return gzip.compress(plain)
+
+
+@pytest.mark.parametrize("encoding", ["zstd", "gzip"])
+def test_a_compressed_request_goes_on_as_sent_and_is_read(gateway, upstream, encoding):
+    url, run = gateway()
+    sent = _compressed(encoding)
+    response = httpx.post(url + "/openai/responses", content=sent, timeout=60, headers={
+        "content-type": "application/json", "content-encoding": encoding})
+    assert response.status_code == 200
+    assert upstream["seen"][-1] == {"raw": sent, "encoding": encoding}  # untouched
+    [call] = run.calls()
+    assert call["body"]["model"] == "openai/gpt-oss-120b"
+    assert len(call["body"]["returned"]) == 1  # read from inside the compressed request
+
+
+def test_a_request_that_expands_too_far_is_recorded_as_sent(gateway, upstream, monkeypatch):
+    from agentrust_runtime.model_gateway import app
+
+    monkeypatch.setattr(app, "_DECODED_MAX", 100)
+    url, run = gateway()
+    sent = _compressed("zstd")
+    assert httpx.post(url + "/openai/responses", content=sent, timeout=60, headers={
+        "content-type": "application/json", "content-encoding": "zstd"}).status_code == 200
+    assert upstream["seen"][-1]["raw"] == sent
+    [call] = run.calls()
+    assert "returned" not in call["body"]  # not read, but recorded, and passed on
+    # Recorded as it was sent, not as far as it was expanded.
+    assert call["body"]["request"] == Committer(run.commitment_key).bytes(sent)
+
+
+def test_a_request_under_an_unknown_encoding_is_recorded_as_sent(gateway, upstream):
+    """gzip over br: the gzip comes off, the br cannot: the request as it was sent."""
+    import gzip
+
+    url, run = gateway()
+    sent = gzip.compress(b"bytes br made")
+    httpx.post(url + "/openai/responses", content=sent, timeout=60, headers={
+        "content-type": "application/json", "content-encoding": "br, gzip",
+        "x-test-no-type": "1"})
+    [call] = run.calls()
+    assert call["body"]["request"] == Committer(run.commitment_key).bytes(sent)
+
+
+def test_an_encoding_not_known_is_recorded_as_sent(gateway, upstream):
+    url, run = gateway()
+    response = httpx.post(url + "/openai/responses", content=b"\x00\x01opaque", timeout=60,
+                          headers={"content-type": "application/json",
+                                   "content-encoding": "br", "x-test-no-type": "1"})
+    assert response.status_code == 200 and len(run.calls()) == 1
+
+
+@pytest.mark.parametrize("accept", ["text/event-stream", "*/*"])
+def test_a_stream_with_no_type_is_read_as_one_when_asked_for(gateway, accept):
+    url, run = gateway()
+    response = httpx.post(url + "/openai/responses", timeout=60, json=REQUEST, headers={
+        "accept": accept, "x-test-no-type": "1"})
+    streamed = accept == "text/event-stream"
+    assert response.content == (STREAMED if streamed else BUFFERED)
+    [call] = run.calls()
+    assert call["body"]["model"] == "openai/gpt-oss-120b"
+    assert call["body"]["usage"]["input_tokens"] == 129
+    assert [t["tool"] for t in call["body"]["requested_tools"]] == ["get_weather"]
+
+
+@pytest.mark.parametrize(("encoding", "value"), [
+    ("", b"x"), ("identity", b"x"), ("gzip, zstd", None), ("x-gzip", None)])
+def test_decoding(encoding, value):
+    from agentrust_runtime.model_gateway.app import _decoded
+
+    import gzip
+
+    import zstandard
+
+    plain = b'{"a": 1}'
+    if value is not None:
+        assert _decoded(value, encoding) == value
+        return
+    if encoding == "gzip, zstd":  # gzip first, then zstd: zstd comes off first
+        body = zstandard.ZstdCompressor().compress(gzip.compress(plain))
+    else:
+        body = gzip.compress(plain)
+    assert _decoded(body, encoding) == plain
+    assert _decoded(b"not compressed", "gzip") == b"not compressed"

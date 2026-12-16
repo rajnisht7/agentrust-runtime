@@ -23,9 +23,17 @@ Records the agent as one run, with no setup, and opens the dashboard on it:
   all, started in the background if it is not running (`--no-open` to keep the
   browser closed).
 
-Each run starts by saying what it records and what it does not. Claude Code is
-known by name; any other program runs with both providers' SDKs pointed at the
-gateway. A program that reaches its model another way leaves no model calls,
+Each run starts by saying what it records and what it does not. Known by name:
+
+- `claude` (Claude Code): its `ANTHROPIC_BASE_URL` is pointed at the gateway,
+  with your API key or Claude login;
+- `codex` (Codex CLI): a model provider of the run's own is added to the command
+  (`-c model_provider=agentrust ...`: the gateway, Responses over HTTPS, Codex's
+  own OpenAI login), and the gateway forwards to where that login goes, ChatGPT's
+  Codex backend for a ChatGPT login or OpenAI's API for a key. A provider set in
+  Codex's own config is replaced for the run; your config is not changed.
+
+Any other program runs with both providers' SDKs pointed at the gateway. A program that reaches its model another way leaves no model calls,
 and the end of the run says so rather than showing an empty, verified run. In
 this mode the programs an agent runs, its files and the network are not
 recorded. `agentrust -- <program>` runs a program whose name is also an

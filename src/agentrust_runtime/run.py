@@ -48,7 +48,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import FrameType
 from typing import Any
 
@@ -584,11 +584,15 @@ def run_agent(
     delegate: Mapping[str, str] | None = None,
     approvals: Approvals | None = None,
     on_start: Callable[[pathlib.Path], None] | None = None,
+    arguments: Callable[[Mapping[str, str]], Sequence[str]] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
     run an edge stopped (approvals: too many denials) ends blocked. *on_start* is
-    called with the run directory once the edges are up, before the agent starts."""
+    called with the run directory once the edges are up, before the agent starts.
+    *arguments*, given the run's environment (the edges' URLs), returns arguments
+    to put after the program's name, such as a setting that points the agent at
+    the model gateway; run_start's command is the command as given, without them."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
@@ -612,8 +616,10 @@ def run_agent(
         try:
             if on_start is not None:
                 on_start(recorded.directory)
+            argv = ([command[0], *arguments(recorded.env), *command[1:]]
+                    if arguments is not None else command)
             exit_code, outcome, returned = _run_agent(
-                command, {**os.environ, **recorded.env}, started)
+                argv, {**os.environ, **recorded.env}, started)
             # An edge asks to stop before it answers the agent, so by now every
             # request is written; the watcher may not have read it yet.
             recorded._check_stop()

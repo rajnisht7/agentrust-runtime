@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import re
 import time
+import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
@@ -163,7 +165,11 @@ def create_app(
         if route is None:
             return _error(404, "no upstream is configured for this path")
         base, path, adapter = route
-        body = await request.body()
+        sent = await request.body()
+        # What is recorded and read is the request as JSON; what goes upstream is
+        # what the agent sent, compressed or not.
+        encoding = request.headers.get("content-encoding", "")
+        body = _decoded(sent, encoding) if adapter is not None else sent
         if gate is not None and adapter is not None:
             if gate.stopped is not None:
                 return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
@@ -185,11 +191,13 @@ def create_app(
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         forwarded = _keep(request.headers, _DROP_REQUEST)
-        outgoing = client.build_request(request.method, url, headers=forwarded, content=body)
+        outgoing = client.build_request(request.method, url, headers=forwarded, content=sent)
+        # The gateway's own calls send JSON as it is.
+        own = {k: v for k, v in forwarded.items() if k.lower() != "content-encoding"}
 
         async def send(following: bytes) -> tuple[int, bytes]:
             """The gateway's own call to the same upstream, as the agent's was sent."""
-            answer = await client.post(url, headers=forwarded, content=following)
+            answer = await client.post(url, headers=own, content=following)
             return answer.status_code, answer.content
 
         try:
@@ -205,7 +213,10 @@ def create_app(
             return StreamingResponse(
                 _relay(upstream_response), status_code=status, headers=headers
             )
-        if upstream_response.headers.get("content-type", "").startswith("text/event-stream"):
+        kind = upstream_response.headers.get("content-type", "")
+        # A stream says so; some servers name no type, and then the request decides.
+        if kind.startswith("text/event-stream") or (
+                not kind and "text/event-stream" in request.headers.get("accept", "")):
             return StreamingResponse(
                 _stream(edge, adapter, body, upstream_response, started, gate, send, ticket),
                 status_code=status,
@@ -562,6 +573,50 @@ def _split(buffer: bytes) -> tuple[list[bytes], bytes]:
         events.append(buffer[start : end.end()])
         start = end.end()
     return events, buffer[start:]
+
+
+#: The most a compressed request is expanded to for reading; past it, the request
+#: is recorded as it was sent.
+_DECODED_MAX = 64 << 20
+
+
+def _decoded(body: bytes, encoding: str) -> bytes:
+    """*body* without its content encoding (zstd, gzip, deflate), for reading and
+    recording; as it is when it has none, another, or does not decode within
+    _DECODED_MAX."""
+    codings = [c.strip().lower() for c in encoding.split(",") if c.strip()]
+    if not codings or codings == ["identity"]:
+        return body
+    data = body
+    try:
+        for coding in reversed(codings):  # the last applied comes off first
+            if coding == "zstd":
+                data = _unzstd(data)
+            elif coding in ("gzip", "x-gzip", "deflate"):
+                inflate = zlib.decompressobj(zlib.MAX_WBITS | 32 if coding != "deflate" else 0)
+                data = inflate.decompress(data, _DECODED_MAX + 1)
+                if inflate.unconsumed_tail:
+                    return body
+            elif coding != "identity":
+                return body
+            if len(data) > _DECODED_MAX:
+                return body
+    except (zlib.error, ValueError, OSError):
+        return body
+    return data
+
+
+def _unzstd(data: bytes) -> bytes:
+    try:
+        from compression import zstd  # type: ignore[import-not-found]  # Python 3.14
+    except ImportError:
+        import zstandard
+
+        reader = zstandard.ZstdDecompressor().stream_reader(data)
+        out = reader.read(_DECODED_MAX + 1)
+        return bytes(out)
+    with zstd.ZstdFile(io.BytesIO(data)) as handle:
+        return bytes(handle.read(_DECODED_MAX + 1))
 
 
 def _keep(headers: Mapping[str, str], drop: frozenset[str]) -> dict[str, str]:

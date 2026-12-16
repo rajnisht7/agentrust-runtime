@@ -67,6 +67,38 @@ class Profile:
     unseen: tuple[str, ...] = ()
     #: Where a provider's calls go, when the profile says (else as the agent would).
     upstream: tuple[tuple[str, str], ...] = ()
+    #: Where its calls go, worked out from its own settings (wins over upstream).
+    routes: Callable[[Mapping[str, str]], dict[str, str]] | None = None
+    #: Arguments after its name, from the run's environment: what points it at
+    #: the gateway when no base URL variable does.
+    arguments: Callable[[Mapping[str, str]], list[str]] | None = None
+
+
+CHATGPT_CODEX = "https://chatgpt.com/backend-api/codex"
+
+
+def _codex_routes(environ: Mapping[str, str]) -> dict[str, str]:
+    """Codex's upstream by how it is logged in (only ``auth_mode`` is read): a
+    ChatGPT login talks to ChatGPT's Codex backend, an API key to OpenAI's API."""
+    home = pathlib.Path(environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
+    try:
+        mode = json.loads((home / "auth.json").read_text(encoding="utf-8")).get("auth_mode")
+    except (OSError, ValueError, AttributeError):
+        mode = None
+    if mode == "chatgpt":
+        return {"openai": CHATGPT_CODEX}
+    return {"openai": environ.get("OPENAI_BASE_URL", "").strip() or PROVIDER_URLS["openai"]}
+
+
+def _codex_arguments(env: Mapping[str, str]) -> list[str]:
+    """A model provider for this run: the gateway, Responses over HTTPS (the
+    gateway records no WebSocket), with Codex's own OpenAI login."""
+    settings = ["model_provider=agentrust", 'model_providers.agentrust.name="AgenTrust"',
+                f"model_providers.agentrust.base_url={json.dumps(env['OPENAI_BASE_URL'])}",
+                'model_providers.agentrust.wire_api="responses"',
+                "model_providers.agentrust.requires_openai_auth=true",
+                "model_providers.agentrust.supports_websockets=false"]
+    return [word for setting in settings for word in ("-c", setting)]
 
 
 #: Agents AgenTrust knows by the command that starts them.
@@ -75,6 +107,12 @@ PROFILES = {
         "claude", "Claude Code", ("anthropic",),
         ("its tools run on this machine: the run records what the model asks to run and "
          "the results it is given, not the running itself",)),
+    "codex": Profile(
+        "codex", "Codex CLI", ("openai",),
+        ("its tools run on this machine: the run records what the model asks to run and "
+         "the results it is given, not the running itself",
+         "a model provider set in its own config is replaced for this run"),
+        routes=_codex_routes, arguments=_codex_arguments),
 }
 
 
@@ -172,6 +210,8 @@ def upstreams(profile: Profile, environ: Mapping[str, str]) -> dict[str, str]:
     """Where the gateway forwards each provider's calls: the profile's address,
     else the base URL the agent would have used (already set in the
     environment), else the provider's own."""
+    if profile.routes is not None:
+        return profile.routes(environ)
     named = dict(profile.upstream)
     out = {}
     for provider in profile.providers:
@@ -414,7 +454,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             contract(getpass.getuser()), key, command, runs_dir=runs, model_upstream=routes,
             keep_content=options.keep_content,
             task=options.task or f"{profile.title} session", name=options.name or profile.title,
-            approvals=Approvals() if options.approvals else None, on_start=started)
+            approvals=Approvals() if options.approvals else None, on_start=started,
+            arguments=profile.arguments)
     except (OSError, ValueError, RunError) as exc:
         say(str(exc))
         return EXIT_SETUP
