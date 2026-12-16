@@ -35,6 +35,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -278,6 +279,19 @@ class Options:
     keep_content: bool = True
     name: str | None = None
     task: str | None = None
+    #: Started by a shim (`agentrust track`): inside a recorded run, the real
+    #: program runs as it is, unrecorded twice.
+    from_shim: bool = False
+
+    def words(self) -> list[str]:
+        """These options as they are typed."""
+        out = [flag for flag, on in (("--approvals", self.approvals),
+                                     ("--no-open", not self.open_browser),
+                                     ("--no-content", not self.keep_content)) if on]
+        for flag, value in (("--name", self.name), ("--task", self.task)):
+            if value is not None:
+                out += [flag, value]
+        return out
 
 
 USAGE = """usage: agentrust [--approvals] [--no-open] [--no-content] [--name NAME] [--task TEXT]
@@ -306,6 +320,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
             options.open_browser = False
         elif word == "--no-content":
             options.keep_content = False
+        elif word == "--from-shim":
+            options.from_shim = True
         elif word in ("--name", "--task"):
             if not rest:
                 raise ValueError(f"{word} needs a value")
@@ -354,14 +370,18 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         print(USAGE.format(known=", ".join(sorted(PROFILES))), file=out)
         return EXIT_SETUP
+    real = find(command[0], environ)
+    if real is None:
+        say(f"no program named {command[0]}")
+        return EXIT_SETUP
     if environ.get("AGENTRUST_RUN_ID"):
+        if options.from_shim:  # the agent started this program: it is recorded already
+            os.execve(real, [real, *command[1:]], dict(environ))
         say("this shell is already inside a recorded run; hand the task to another agent "
             "instead (agentrust run --delegate)")
         return EXIT_SETUP
     program = pathlib.PurePath(command[0]).name
-    if shutil.which(command[0], path=environ.get("PATH")) is None:
-        say(f"no program named {command[0]}")
-        return EXIT_SETUP
+    command = [real, *command[1:]]
     try:
         profile = profiles(config_dir(environ) / "agents.toml").get(program) or generic(program)
     except ValueError as exc:
@@ -407,3 +427,109 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say("no model calls came through AgenTrust: this agent made none, or reached its "
             "model another way, which the record cannot show")
     return result.exit_code
+
+
+# ── Shims: `agentrust track <agent>` ─────────────────────────────────────────
+
+#: The line that marks a shim as AgenTrust's, so untrack removes only those.
+SHIM_MARK = "# agentrust shim:"
+
+
+def shim_dir(environ: Mapping[str, str]) -> pathlib.Path:
+    return data_dir(environ) / "shims"
+
+
+def find(program: str, environ: Mapping[str, str]) -> str | None:
+    """The real *program*: on PATH with the shims left out, so a shim never runs itself."""
+    if "/" in program:
+        return shutil.which(program)
+    shims = shim_dir(environ).resolve()
+    path = os.pathsep.join(
+        d for d in environ.get("PATH", "").split(os.pathsep)
+        if d and pathlib.Path(d).resolve() != shims)
+    return shutil.which(program, path=path)
+
+
+def track(argv: Sequence[str], environ: Mapping[str, str] | None = None,
+          out: Any = None) -> int:
+    """`agentrust track [options] <agent>`: plain `<agent>` is recorded from now on,
+    with these options, once the shims directory comes first on PATH."""
+    environ = os.environ if environ is None else environ
+    out = sys.stderr if out is None else out
+    try:
+        options, rest = parse(argv)
+        if len(rest) != 1 or "/" in rest[0] or not re.fullmatch(r"[A-Za-z0-9._+-]+", rest[0]):
+            raise ValueError("name one program to track, as you type it")
+    except ValueError as exc:
+        print(f"agentrust: {exc}", file=out)
+        return 2
+    program = rest[0]
+    if find(program, environ) is None:
+        print(f"agentrust: no program named {program}", file=out)
+        return 2
+    shims = _private_dir(shim_dir(environ))
+    path = shims / program
+    if path.exists() and SHIM_MARK not in path.read_text(encoding="utf-8", errors="replace"):
+        print(f"agentrust: {path} is not an agentrust shim; leaving it", file=out)
+        return 2
+    run = " ".join(shlex.quote(w) for w in [sys.executable, "-m", "agentrust_runtime.cli",
+                                             "--from-shim", *options.words(), "--", program])
+    temp = path.with_name(f".{program}.tmp")
+    temp.write_text(f'#!/bin/sh\n{SHIM_MARK} {program}; `agentrust untrack {program}` '
+                    f'removes it\nexec {run} "$@"\n', encoding="utf-8")
+    os.chmod(temp, 0o755)
+    temp.replace(path)
+    print(f"agentrust: `{program}` is now recorded, with the dashboard open on each run", file=out)
+    _say_path(shims, program, environ, out)
+    return 0
+
+
+def untrack(argv: Sequence[str], environ: Mapping[str, str] | None = None,
+            out: Any = None) -> int:
+    """`agentrust untrack <agent>`: remove its shim (only one agentrust made)."""
+    environ = os.environ if environ is None else environ
+    out = sys.stderr if out is None else out
+    if len(argv) != 1:
+        print("agentrust: name one tracked program", file=out)
+        return 2
+    path = shim_dir(environ) / argv[0]
+    if "/" in argv[0] or not path.is_file() or SHIM_MARK not in path.read_text(
+            encoding="utf-8", errors="replace"):
+        print(f"agentrust: {argv[0]} is not tracked", file=out)
+        return 2
+    path.unlink()
+    print(f"agentrust: `{argv[0]}` runs unrecorded again", file=out)
+    return 0
+
+
+def tracked(environ: Mapping[str, str] | None = None, out: Any = None) -> int:
+    """`agentrust tracked`: the programs with a shim, and whether each is in effect."""
+    environ = os.environ if environ is None else environ
+    out = sys.stdout if out is None else out
+    shims = shim_dir(environ)
+    names = sorted(p.name for p in shims.iterdir() if p.is_file() and not p.name.startswith(".")
+                   and SHIM_MARK in p.read_text(encoding="utf-8", errors="replace")) \
+        if shims.is_dir() else []
+    if not names:
+        print("no programs are tracked", file=out)
+    for name in names:
+        state = ("in effect" if _first(name, shims, environ)
+                 else "not in effect: the shims directory is not first on PATH")
+        print(f"{name}  {state}", file=out)
+    return 0
+
+
+def _first(program: str, shims: pathlib.Path, environ: Mapping[str, str]) -> bool:
+    found = shutil.which(program, path=environ.get("PATH", ""))
+    return found is not None and pathlib.Path(found).resolve().parent == shims.resolve()
+
+
+def _say_path(shims: pathlib.Path, program: str, environ: Mapping[str, str], out: Any) -> None:
+    if _first(program, shims, environ):
+        return
+    shell = pathlib.PurePath(environ.get("SHELL", "")).name
+    line = {"fish": f"fish_add_path --move {shlex.quote(str(shims))}"}.get(
+        shell, f'export PATH={shlex.quote(str(shims))}:"$PATH"')
+    where = {"fish": "~/.config/fish/config.fish", "zsh": "~/.zshrc"}.get(shell, "~/.bashrc")
+    print(f"agentrust: not in effect yet: the shims directory must come first on PATH. "
+          f"Add this line to {where} and open a new terminal:\n    {line}", file=out)

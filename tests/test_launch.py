@@ -9,6 +9,7 @@ import os
 import pathlib
 import signal
 import stat
+import subprocess
 import sys
 from collections.abc import Iterator
 from typing import Any
@@ -291,3 +292,109 @@ def test_your_profile_routes_the_agents_calls(home, openai_upstream):
     assert [b["body"]["model"] for b in bundle["blocks"] if b["kind"] == "model_call"] == [
         "fake-text"]
     assert bundle["contract"]["name"] == "Test agent"
+
+
+# ── Shims: `agentrust track` ─────────────────────────────────────────────────
+
+PYTHON = pathlib.Path(AGENT[0]).name  # the test agent's interpreter, as a program to track
+
+
+def _shim_env(home: dict[str, str], upstream: str) -> dict[str, str]:
+    """Shims first on PATH, then the real interpreter's directory."""
+    shims = str(launch.shim_dir(home))
+    return {**home, "PATH": os.pathsep.join([shims, str(pathlib.Path(AGENT[0]).parent),
+                                             "/usr/bin", "/bin"]),
+            "ANTHROPIC_BASE_URL": upstream}
+
+
+def test_tracking_makes_a_marked_shim_with_its_options(home, upstream):
+    environ = _shim_env(home, upstream)
+    out = io.StringIO()
+    assert launch.track(["--no-open", "--name", "My run", PYTHON], environ, out) == 0
+    shim = launch.shim_dir(home) / PYTHON
+    text = shim.read_text()
+    assert stat.S_IMODE(shim.stat().st_mode) == 0o755
+    assert launch.SHIM_MARK in text and "--from-shim --no-open --name 'My run' --" in text
+    assert "is now recorded" in out.getvalue()
+    assert "not in effect yet" not in out.getvalue()  # the shims come first here
+    listed = io.StringIO()
+    launch.tracked(environ, listed)
+    assert listed.getvalue() == f"{PYTHON}  in effect\n"
+
+
+def test_a_tracked_program_runs_recorded_through_its_shim(home, upstream):
+    environ = {**_shim_env(home, upstream), "AGENT_PLAN": json.dumps([["model", "fake-text"]])}
+    launch.track(["--no-open", PYTHON], environ, io.StringIO())
+    done = subprocess.run([PYTHON, AGENT[1]], env=environ, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "agentrust: recording" in done.stderr
+    [run] = list((launch.data_dir(home) / "runs").iterdir())
+    bundle = json.loads((run / "bundle.json").read_text())
+    assert [b["kind"] for b in bundle["blocks"]].count("model_call") == 1
+
+
+def test_inside_a_run_the_shim_runs_the_program_as_it_is(home, upstream):
+    environ = {**_shim_env(home, upstream), "AGENTRUST_RUN_ID": "sha256:" + "1" * 64}
+    launch.track(["--no-open", PYTHON], environ, io.StringIO())
+    done = subprocess.run([PYTHON, "-c", "print('plain')"], env=environ, capture_output=True,
+                          text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout == "plain\n", done.stderr
+    assert not (launch.data_dir(home) / "runs").exists()
+
+
+def test_the_launcher_never_runs_a_shim_for_the_real_program(home, upstream):
+    environ = _shim_env(home, upstream)
+    launch.track(["--no-open", PYTHON], environ, io.StringIO())
+    assert launch.find(PYTHON, environ) == str(pathlib.Path(AGENT[0]).parent / PYTHON)
+    code, said = _run({**environ}, "--no-open", PYTHON, AGENT[1], plan=[["model", "fake-text"]])
+    assert code == 0, said
+    assert len(list((launch.data_dir(home) / "runs").iterdir())) == 1  # one run, no loop
+
+
+def test_tracking_says_how_to_put_the_shims_first(home, upstream):
+    environ = {**home, "PATH": str(pathlib.Path(AGENT[0]).parent), "SHELL": "/usr/bin/fish"}
+    out = io.StringIO()
+    assert launch.track([PYTHON], environ, out) == 0
+    assert "not in effect yet" in out.getvalue()
+    assert f"fish_add_path --move {launch.shim_dir(home)}" in out.getvalue()
+    listed = io.StringIO()
+    launch.tracked(environ, listed)
+    assert "not in effect" in listed.getvalue()
+
+
+@pytest.mark.parametrize("argv", [[], ["a", "b"], ["../x"], ["a b"], ["no-such-program-xyz"]])
+def test_tracking_needs_one_real_program(home, argv):
+    assert launch.track(argv, home, io.StringIO()) == 2
+    assert not launch.shim_dir(home).exists() or not any(launch.shim_dir(home).iterdir())
+
+
+def test_a_file_agentrust_did_not_make_is_left_alone(home, upstream):
+    environ = _shim_env(home, upstream)
+    shims = launch.shim_dir(home)
+    shims.mkdir(parents=True)
+    (shims / PYTHON).write_text("#!/bin/sh\necho mine\n")
+    out = io.StringIO()
+    assert launch.track([PYTHON], environ, out) == 2 and "not an agentrust shim" in out.getvalue()
+    assert launch.untrack([PYTHON], environ, io.StringIO()) == 2
+    assert (shims / PYTHON).read_text() == "#!/bin/sh\necho mine\n"
+
+
+def test_untracking_removes_the_shim(home, upstream):
+    environ = _shim_env(home, upstream)
+    launch.track([PYTHON], environ, io.StringIO())
+    out = io.StringIO()
+    assert launch.untrack([PYTHON], environ, out) == 0 and "unrecorded again" in out.getvalue()
+    assert not (launch.shim_dir(home) / PYTHON).exists()
+    assert launch.untrack([PYTHON], environ, io.StringIO()) == 2
+
+
+def test_track_commands_are_commands(monkeypatch):
+    seen: list[Any] = []
+    monkeypatch.setattr(launch, "track", lambda words: seen.append(("track", words)) or 0)
+    monkeypatch.setattr(launch, "untrack", lambda words: seen.append(("untrack", words)) or 0)
+    monkeypatch.setattr(launch, "tracked", lambda: seen.append(("tracked",)) or 0)
+    main(["track", "--approvals", "claude"])
+    main(["untrack", "claude"])
+    main(["tracked"])
+    assert seen == [("track", ["--approvals", "claude"]), ("untrack", ["claude"]), ("tracked",)]

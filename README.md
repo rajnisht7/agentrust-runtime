@@ -45,6 +45,21 @@ A profile's `upstream` wins over a base URL already set, which wins over the
 provider's own address. A file that is not exactly right stops the run before
 anything starts.
 
+To record an agent every time you type its own name:
+
+```
+agentrust track [--approvals] [--no-open] ... claude   # plain `claude` is recorded from now on
+agentrust tracked                                       # what is tracked, and whether it is in effect
+agentrust untrack claude
+```
+
+`track` writes a small shim to `~/.local/share/agentrust/shims`, with the
+options given, and prints the one line that puts that directory first on PATH
+for your shell (it does not edit your shell's files). The real program is always
+found with the shims left out, so a shim never runs itself; an agent that starts
+a tracked program inside its own run gets the program as it is, recorded once.
+`untrack` removes only shims AgenTrust made.
+
 ## Running an agent
 
 ```

@@ -111,12 +111,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="with --handover selected: an item to hand over (deny_limit, "
                              "explore_all, aliases, except:TOOL); repeatable")
 
+    follow = sub.add_parser("track", help="record plain `<agent>` from now on, through a shim "
+                            "(agentrust track [options] <agent>)")
+    follow.add_argument("words", nargs=argparse.REMAINDER)
+    unfollow = sub.add_parser("untrack", help="remove an agent's shim")
+    unfollow.add_argument("words", nargs=argparse.REMAINDER)
+    sub.add_parser("tracked", help="the agents with a shim, and whether each is in effect")
+
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
                        help="a requester public key (JWK file) to require; repeatable")
 
     given = sys.argv[1:] if argv is None else list(argv)
+    if given[:1] in (["track"], ["untrack"]) and given[1:2] not in (["-h"], ["--help"]):
+        # Their words are the launcher's options and an agent: argparse would take
+        # the options for its own.
+        from agentrust_runtime import launch as launcher
+
+        return (launcher.track if given[0] == "track" else launcher.untrack)(given[1:])
     if given and given[0] not in sub.choices and given[0] not in ("-h", "--help"):
         from agentrust_runtime.launch import launch
 
@@ -134,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             return _host(args)
         if args.command == "approve":
             return _approve(args)
+        if args.command == "tracked":
+            from agentrust_runtime import launch as launcher
+
+            return launcher.tracked()
         return _verify(args)
     except KeyboardInterrupt:  # Ctrl-C before or after the agent ran
         return 130
