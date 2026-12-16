@@ -61,8 +61,11 @@ from agentrust_trace.edge import (
     ContentLog,
     JsonlSink,
     LiveEdge,
+    RunContext,
     TipBoard,
+    committer_for,
     new_commitment_key,
+    open_edge,
     read_jsonl,
     start_run,
 )
@@ -72,6 +75,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
+from agentrust_runtime.watch import MECHANISM, Watch, unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +269,7 @@ class RecordedRun:
         parent: Mapping[str, str] | None = None,
         delegate: Mapping[str, str] | None = None,
         approvals: Approvals | None = None,
+        watch: Watch | None = None,
     ) -> None:
         """*task*, the text of what the run is for: its salted commitment goes
         into the signed contract, and the text with its salt is kept in the run
@@ -276,7 +281,8 @@ class RecordedRun:
         to the cA2A host that runs it: the run gets a ``ca2a`` edge, reached
         through cMCP's ``agent.delegate`` tool (README, "Handing tasks to other
         agents"). *approvals*: hold each action the model asks for until a person
-        answers it (Approvals); it needs a model upstream."""
+        answers it (Approvals); it needs a model upstream. *watch*: record what
+        the agent does on this machine (watch.py), signed by a ``watch`` edge."""
         template, salt = _with_task_and_name(template, task, name)
         template, self._approval_rules = _with_approvals(template, approvals)
         self.upstreams = _upstreams(model_upstream)
@@ -305,6 +311,13 @@ class RecordedRun:
             names.append("cmcp")
         if self.delegate:
             names.append("ca2a")
+        if watch is not None:
+            reason = unavailable()
+            if reason is not None:
+                raise RunError(f"cannot watch the agent: {reason}")
+            names.append("watch")
+        self.watch = watch
+        self._watch_edge: LiveEdge | None = None
         self.edges = {name: Edge(name, Ed25519PrivateKey.generate()) for name in names}
         self.contract = prepare_contract(
             template, requester, {n: e.key for n, e in self.edges.items()}
@@ -337,7 +350,8 @@ class RecordedRun:
         if task is not None and salt is not None:
             kept = {"statement": task, "salt": _b64(salt)}
             _write(directory / TASK_FILE, json.dumps(kept) + "\n", 0o600)
-        commitment_key = new_commitment_key()
+        commitment_key = self._commitment_key = new_commitment_key()
+        self._keep_content = keep_content
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
         # Every run: a person may revoke what the agent may do, with or without approvals.
         asks.create(directory / asks.ASKS)
@@ -347,6 +361,7 @@ class RecordedRun:
         beat = self.contract.get("heartbeat", {})
         every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
         every_blocks = beat.get("every_blocks", HEARTBEAT_EVERY_BLOCKS)
+        self._beat = (every_seconds, every_blocks)
         self._tips = TipBoard(directory / "tips")
         committer = Committer(commitment_key, keep=ContentLog(
             directory / "content" / "wrapper.jsonl").keep if keep_content else None)
@@ -356,6 +371,8 @@ class RecordedRun:
             manifest=self.contract.get("manifest"),
             command=committer.json(command) if command is not None else None,
             parent=parent,
+            watch={"mechanism": MECHANISM, "area": watch.area_commitment(committer)}
+            if watch is not None else None,
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
             # The quick tier attests nothing: its keys are made here, for this run.
             ext={ATTESTATION: "none"},
@@ -366,7 +383,7 @@ class RecordedRun:
         assert chain.run_id is not None
         self.run_id: str = chain.run_id
         for edge in self.edges.values():
-            if edge.name != "wrapper":
+            if edge.name not in ("wrapper", "watch"):  # the watch's chain is in this process
                 edge.run_file = directory / "edges" / f"{edge.name}.json"
                 _write(edge.run_file, json.dumps({
                     "run_id": self.run_id,
@@ -413,8 +430,23 @@ class RecordedRun:
             self._record_stops()  # an edge that died while starting, signed
             self.finish("failed")
             raise
+        if self.watch is not None:
+            self._open_watch_edge(self.watch)
         self._watcher = threading.Thread(target=self._watch, name="edge-watcher", daemon=True)
         self._watcher.start()
+
+    def _open_watch_edge(self, watch: Watch) -> None:
+        """The watch edge's chain, in this process."""
+        context = RunContext(
+            run_id=self.run_id, edge_key=self.edges["watch"].key,
+            commitment_key=self._commitment_key,
+            blocks=self.directory / "blocks" / "watch.jsonl",
+            every_seconds=self._beat[0], every_blocks=self._beat[1],
+            tips=self.directory / "tips",
+            content=self.directory / "content" / "watch.jsonl" if self._keep_content else None,
+        )
+        self._watch_edge = open_edge(context, "watch", ext={ATTESTATION: "none"})
+        watch.open(self._watch_edge, committer_for(context))
 
     #: How often the wrapper checks that its edges are still running.
     WATCH_SECONDS = 0.5
@@ -459,7 +491,13 @@ class RecordedRun:
         with contextlib.suppress(ProcessLookupError):
             agent.terminate()
 
+        watch = self.watch
+
         def kill() -> None:
+            if watch is not None:  # the launcher passes the signal on, and outlives the agent
+                if not watch.ended.wait(_AGENT_GRACE):
+                    watch.kill()
+                return
             try:
                 agent.wait(_AGENT_GRACE)
             except subprocess.TimeoutExpired:
@@ -554,6 +592,10 @@ class RecordedRun:
                 note = _stop(edge)
                 if note:
                     self.notes.append(note)
+        if self.watch is not None:
+            self.watch.close()  # what the agent did, up to its end
+        if self._watch_edge is not None:
+            self._watch_edge.close()
         # The edges have written their last blocks; run_end follows all of them.
         self._wrapper.close()
         last = {name: tip for name, tip in self._tips.read().items() if name != "wrapper"}
@@ -585,6 +627,7 @@ def run_agent(
     approvals: Approvals | None = None,
     on_start: Callable[[pathlib.Path], None] | None = None,
     arguments: Callable[[Mapping[str, str]], Sequence[str]] | None = None,
+    watch: Watch | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -592,14 +635,15 @@ def run_agent(
     called with the run directory once the edges are up, before the agent starts.
     *arguments*, given the run's environment (the edges' URLs), returns arguments
     to put after the program's name, such as a setting that points the agent at
-    the model gateway; run_start's command is the command as given, without them."""
+    the model gateway; run_start's command is the command as given, without them.
+    *watch*: record what the agent does on this machine (RecordedRun)."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
                            task=task, name=name, command=command, delegate=delegate,
-                           approvals=approvals)
+                           approvals=approvals, watch=watch)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -609,6 +653,8 @@ def run_agent(
         returned: int | None = None
 
         def started(agent: subprocess.Popen[bytes]) -> None:
+            if recorded.watch is not None:
+                recorded.watch.started()
             recorded.agent = agent
             if recorded.stopped is not None:  # asked for while the agent was starting
                 recorded.stop_agent()
@@ -618,8 +664,13 @@ def run_agent(
                 on_start(recorded.directory)
             argv = ([command[0], *arguments(recorded.env), *command[1:]]
                     if arguments is not None else command)
+            env = {**os.environ, **recorded.env}
+            fds: tuple[int, ...] = ()
+            if recorded.watch is not None:
+                argv, fds = recorded.watch.command(argv, env)
             exit_code, outcome, returned = _run_agent(
-                argv, {**os.environ, **recorded.env}, started)
+                argv, env, started, pass_fds=fds,
+                wait=recorded.watch.wait if recorded.watch is not None else None)
             # An edge asks to stop before it answers the agent, so by now every
             # request is written; the watcher may not have read it yet.
             recorded._check_stop()
@@ -733,6 +784,8 @@ def _how_text(code: int) -> str:
 def _run_agent(
     command: list[str], env: dict[str, str],
     started: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    pass_fds: Sequence[int] = (),
+    wait: Callable[[], int] | None = None,
 ) -> tuple[int, str, int | None]:
     """Run the agent, passing SIGTERM, and SIGINT not sent through the terminal,
     on to it. Returns its exit code (128 + signal when a signal ended it), the
@@ -743,9 +796,11 @@ def _run_agent(
     A Ctrl-C at the terminal reaches the agent directly. Passing it on as well
     would deliver it twice, which an interactive agent reads as "quit" rather
     than "interrupt this turn"; and an agent that handles it and carries on has
-    not been killed."""
+    not been killed. *pass_fds* stay open in the process started; *wait*, when
+    given, says when the agent has ended in place of that process's own end (the
+    watch launcher outlives it)."""
     try:
-        agent = subprocess.Popen(command, env=env)
+        agent = subprocess.Popen(command, env=env, pass_fds=pass_fds)
     except OSError as exc:
         logger.error("could not start the agent: %s", exc)
         return 127, "failed", None
@@ -762,7 +817,7 @@ def _run_agent(
 
     previous = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
-        code = agent.wait()
+        code = wait() if wait is not None else agent.wait()
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)

@@ -1,0 +1,472 @@
+"""The watched agent's launcher: ``python -I <this file> <config> -- <command>``.
+
+Standard library only, and the agent's parent, which the kernel requires of a
+process reading another's memory (Yama ``ptrace_scope`` 1). It
+
+1. starts the agent with the watch installed: every call in ``_ARCHES`` of the
+   agent, and of every process it starts, pauses for this process (seccomp user
+   notification, after ``no_new_privs``, which the kernel requires for it);
+2. writes each such call to the events pipe as one JSON line, its target classed
+   by where it is (``_Places``), and lets the call go on. Nothing is refused,
+   but io_uring and a second ABI, through which calls would pass unwatched;
+3. passes stop signals sent from outside on to the agent (one the terminal sent
+   already reached it), and never stops for them itself: a process the agent
+   started could open no file without it;
+4. writes the agent's process id to the status pipe when it starts, and when
+   the agent ends, how (its return code, negative for a signal); then answers
+   for any process the agent left running until none is left, and exits.
+
+The path or address a call names is read from the paused process's memory, so
+another thread of that process can change it in between: an entry is evidence of
+what the agent asked for, not a guarantee of what it reached.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import ctypes
+import json
+import os
+import select
+import signal
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+from typing import Any
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.syscall.restype = ctypes.c_long
+
+_PR_SET_NO_NEW_PRIVS = 38
+_SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_NEW_LISTENER = 1, 1 << 3
+_RET_ALLOW, _RET_USER_NOTIF, _RET_ERRNO = 0x7FFF0000, 0x7FC00000, 0x00050000
+_ENOSYS = 38
+_NOTIF_RECV, _NOTIF_SEND, _NOTIF_ID_VALID = 0xC0502100, 0xC0182101, 0x40082102
+_FLAG_CONTINUE = 1
+_AT_FDCWD = -100
+_AT_EMPTY_PATH = 0x1000
+_O_ACCMODE, _O_CREAT, _O_TRUNC, _O_PATH = 0o3, 0o100, 0o1000, 0o10000000
+#: si_code of a signal the kernel sent, such as a Ctrl-C at the terminal.
+_SI_KERNEL = 0x80
+#: Per architecture: its audit number, the seccomp system call, the calls
+#: watched, io_uring_setup (refused: its requests would pass unwatched), and
+#: the first number of another ABI on the same kernel (x32), refused too.
+_ARCHES: dict[str, tuple[int, int, dict[int, str], int, int | None]] = {
+    "x86_64": (0xC000003E, 317, {
+        2: "open", 85: "creat", 257: "openat", 437: "openat2", 59: "execve", 322: "execveat",
+        42: "connect", 44: "sendto", 46: "sendmsg", 307: "sendmmsg",
+        87: "unlink", 263: "unlinkat", 84: "rmdir", 82: "rename", 264: "renameat",
+        316: "renameat2", 83: "mkdir", 258: "mkdirat"}, 425, 0x40000000),
+    "aarch64": (0xC00000B7, 277, {
+        56: "openat", 437: "openat2", 221: "execve", 281: "execveat", 203: "connect",
+        206: "sendto", 211: "sendmsg", 269: "sendmmsg", 35: "unlinkat", 38: "renameat",
+        276: "renameat2", 34: "mkdirat"}, 425, None),
+}
+#: pidfd_getfd, the same number on every architecture.
+_PIDFD_GETFD = 438
+#: The most arguments, and bytes of one argument, read of a program run.
+_ARGS, _ARG_BYTES = 256, 4096
+
+
+def machine() -> str | None:
+    """This machine's architecture, if the watch knows its system calls."""
+    name = os.uname().machine
+    return name if name in _ARCHES else None
+
+
+def _filter(arch: str) -> bytes:
+    """The seccomp program: watched calls to the launcher, io_uring and any
+    other ABI refused, everything else allowed."""
+    audit, _, watched, uring, foreign = _ARCHES[arch]
+    ld, jeq, jge, ret = 0x20, 0x15, 0x35, 0x06
+    head = [(ld, 0, 0, 4), (jeq, 1, 0, audit), (ret, 0, 0, _RET_ERRNO | _ENOSYS), (ld, 0, 0, 0)]
+    if foreign is not None:
+        head += [(jge, 0, 1, foreign), (ret, 0, 0, _RET_ERRNO | _ENOSYS)]
+    tests = [*watched, uring]
+    body = []
+    for i, number in enumerate(tests):  # each jump lands on the three returns after the tests
+        left = len(tests) - 1 - i
+        body.append((jeq, left + (2 if number == uring else 1), 0, number))
+    tail = [(ret, 0, 0, _RET_ALLOW), (ret, 0, 0, _RET_USER_NOTIF),
+            (ret, 0, 0, _RET_ERRNO | _ENOSYS)]
+    return b"".join(struct.pack("HBBI", *op) for op in head + body + tail)
+
+
+def _install(arch: str) -> int:
+    """Install the watch on this process (and every process it starts); returns
+    the listener the paused calls are read from."""
+    if _libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "no_new_privs")
+    program = ctypes.create_string_buffer(_filter(arch))
+    fprog = ctypes.create_string_buffer(
+        struct.pack("HxxxxxxQ", len(program.raw) // 8, ctypes.addressof(program)))
+    listener = _libc.syscall(ctypes.c_long(_ARCHES[arch][1]),
+                             ctypes.c_uint(_SECCOMP_SET_MODE_FILTER),
+                             ctypes.c_uint(_SECCOMP_FILTER_FLAG_NEW_LISTENER), fprog)
+    if listener < 0:
+        raise OSError(ctypes.get_errno(), "seccomp")
+    return int(listener)
+
+
+def _memory(pid: int, address: int, size: int) -> bytes:
+    with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+        mem.seek(address)
+        return mem.read(size)
+
+
+def _string(pid: int, address: int, limit: int = 4096) -> str:
+    return _memory(pid, address, limit).split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+
+
+def _argv(pid: int, address: int) -> list[str]:
+    out: list[str] = []
+    while address and len(out) < _ARGS:
+        pointer = struct.unpack("Q", _memory(pid, address + 8 * len(out), 8))[0]
+        if not pointer:
+            break
+        out.append(_string(pid, pointer, _ARG_BYTES))
+    return out
+
+
+def _resolve(pid: int, dirfd: int, name: str) -> str:
+    """The path a call names, as the paused process would reach it."""
+    if not name.startswith("/"):
+        base = f"/proc/{pid}/cwd" if dirfd == _AT_FDCWD else f"/proc/{pid}/fd/{dirfd}"
+        name = os.path.join(os.readlink(base), name)
+    for own in ("/proc/self", "/proc/thread-self"):
+        if name == own or name.startswith(own + "/"):
+            name = f"/proc/{pid}" + name[len(own):]
+    head, tail = os.path.split(name)  # the last part as named: a link there is what is used
+    return os.path.join(os.path.realpath(head), tail) if tail else os.path.realpath(name)
+
+
+def _parent(pid: int) -> int | None:
+    with contextlib.suppress(OSError, ValueError):
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith("PPid:"):
+                    return int(line.split()[1])
+    return None
+
+
+def _under(path: str, top: str) -> bool:
+    return top == "/" or path == top or path.startswith(top + "/")
+
+
+#: In the home, the places that hold secrets (docs/rfcs/behavior-trace.md).
+PRIVATE = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".docker/config.json",
+           ".netrc", ".git-credentials", ".pgpass", ".password-store", ".local/share/keyrings",
+           ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware",
+           ".config/microsoft-edge", ".config/vivaldi", ".config/gh", ".npmrc", ".pypirc",
+           ".vault-token", ".terraform.d/credentials.tfrc.json", ".cargo/credentials",
+           ".cargo/credentials.toml", ".config/agentrust", ".local/share/agentrust",
+           ".local/state/agentrust")
+TEMP = ("/tmp", "/var/tmp", "/dev/shm")
+DEVICE = ("/dev", "/proc", "/sys", "/run")
+SYSTEM = ("/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+          "/var", "/boot", "/srv", "/snap", "/nix")
+
+
+class _Places:
+    """Where a path or an address is, as the record's ``place`` names it."""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.home = str(config["home"]).rstrip("/") or "/"
+        self.area = str(config["area"]).rstrip("/") or "/"
+        self.own = [str(p).rstrip("/") for p in config.get("own", [])]
+        self.private = [f"{self.home}/{p}" for p in PRIVATE]
+        self.temp = [*TEMP, *(str(p).rstrip("/") for p in config.get("temp", []))]
+        self.edges = set(config.get("edges", []))
+
+    def path(self, path: str) -> str:
+        name = os.path.basename(path)
+        if any(_under(path, p) for p in self.own):
+            return "agent"
+        if (any(_under(path, p) for p in self.private) or name == ".env"
+                or name.startswith(".env.")
+                or (_under(path, self.home) and name.endswith((".pem", ".key")))):
+            return "private"
+        if _under(path, self.area):
+            return "work"
+        for place, tops in (("home", [self.home]), ("temp", self.temp), ("device", DEVICE),
+                            ("system", SYSTEM)):
+            if any(_under(path, p) for p in tops):
+                return place
+        return "other"
+
+    def address(self, kind: str, target: str) -> str:
+        if kind == "path":
+            return "dns" if target.startswith("/run/systemd/resolve/") else "local"
+        if target in self.edges:
+            return "edge"
+        host, _, port = target.rpartition(":")
+        host = host.strip("[]")
+        if port == "53":
+            return "dns"
+        if (host.startswith("127.") or host in ("::1", "::", "0.0.0.0", "localhost")
+                or host.startswith("::ffff:127.")):
+            return "local"
+        return "internet"
+
+
+def _address(raw: bytes) -> tuple[str, str] | None:
+    """A socket address as (kind, target): a path (``@`` and the name for an
+    abstract one) or host:port; None for other families."""
+    if len(raw) < 2:
+        return None
+    family = struct.unpack_from("H", raw)[0]
+    if family == socket.AF_UNIX:
+        path = raw[2:]
+        if path[:1] == b"\0":
+            return "path", "@" + path[1:].split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+        return "path", path.split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+    if family == socket.AF_INET and len(raw) >= 8:
+        port = struct.unpack_from("!H", raw, 2)[0]
+        return "address", f"{socket.inet_ntop(socket.AF_INET, raw[4:8])}:{port}"
+    if family == socket.AF_INET6 and len(raw) >= 24:
+        port = struct.unpack_from("!H", raw, 2)[0]
+        return "address", f"[{socket.inet_ntop(socket.AF_INET6, raw[8:24])}]:{port}"
+    return None
+
+
+def _call(places: _Places, pid: int, call: str, args: tuple[int, ...]) -> dict[str, Any] | None:
+    """What a paused call does, as an event (op, target, place, ...), or None
+    for nothing to record: a path that is missing and not being made, an open
+    of a path for its name alone (O_PATH), or a send on a connected socket."""
+    if call in ("connect", "sendto", "sendmsg", "sendmmsg"):
+        if call == "connect":
+            pointer, size = args[1], args[2]
+        elif call == "sendto":
+            pointer, size = args[4], args[5]
+        else:  # msghdr (the first of sendmmsg's): msg_name, msg_namelen
+            if not args[1]:
+                return None
+            pointer, size = struct.unpack("QI", _memory(pid, args[1], 12))
+        if not pointer or not 0 < size <= 128:
+            return None
+        named = _address(_memory(pid, pointer, size))
+        if named is None:
+            return None
+        kind, target = named
+        if kind == "path" and not target.startswith("@"):
+            target = _resolve(pid, _AT_FDCWD, target)
+        return {"op": "connect" if call == "connect" else "send", "target": target,
+                "place": places.address(kind, target)}
+    if call in ("execve", "execveat"):
+        dirfd, name, argv = ((_AT_FDCWD, args[0], args[1]) if call == "execve"
+                             else (ctypes.c_int32(args[0]).value, args[1], args[2]))
+        text = _string(pid, name)
+        if call == "execveat" and not text and args[4] & _AT_EMPTY_PATH:
+            path = os.readlink(f"/proc/{pid}/fd/{dirfd}")
+        else:
+            path = _resolve(pid, dirfd, text)
+        if not os.path.exists(path):
+            return None  # a lookup along PATH, say: nothing ran
+        found: dict[str, Any] = {"op": "exec", "target": path, "place": places.path(path),
+                                 "argv": _argv(pid, argv)}
+        parent = _parent(pid)
+        if parent is not None:
+            found["ppid"] = parent
+        return found
+    if call in ("rename", "renameat", "renameat2"):
+        if call == "rename":
+            old, new = _resolve(pid, _AT_FDCWD, _string(pid, args[0])), \
+                _resolve(pid, _AT_FDCWD, _string(pid, args[1]))
+        else:
+            old = _resolve(pid, ctypes.c_int32(args[0]).value, _string(pid, args[1]))
+            new = _resolve(pid, ctypes.c_int32(args[2]).value, _string(pid, args[3]))
+        if not os.path.lexists(old):
+            return None
+        return {"op": "rename", "target": old, "place": places.path(old), "to": new,
+                "to_place": places.path(new)}
+    if call in ("unlink", "rmdir", "mkdir", "creat", "open"):
+        dirfd, name = _AT_FDCWD, args[0]
+    else:  # unlinkat, mkdirat, openat, openat2
+        dirfd, name = ctypes.c_int32(args[0]).value, args[1]
+    path = _resolve(pid, dirfd, _string(pid, name))
+    exists = os.path.lexists(path)
+    if call in ("unlink", "unlinkat", "rmdir"):
+        return {"op": "delete", "target": path, "place": places.path(path)} if exists else None
+    if call in ("mkdir", "mkdirat"):
+        return None if exists else {"op": "mkdir", "target": path, "place": places.path(path)}
+    flags = {"open": args[1], "creat": _O_CREAT | 1 | _O_TRUNC, "openat": args[2]}.get(call)
+    if flags is None:  # openat2: struct open_how, flags first
+        flags = struct.unpack("Q", _memory(pid, args[2], 8))[0]
+    if flags & _O_PATH:
+        return None
+    if not exists:
+        return {"op": "create", "target": path, "place": places.path(path)} \
+            if flags & _O_CREAT else None
+    if flags & _O_ACCMODE or flags & _O_TRUNC:
+        op = "write"
+    else:
+        try:
+            op = "list" if stat.S_ISDIR(os.stat(path).st_mode) else "read"
+        except OSError:
+            op = "read"
+    return {"op": op, "target": path, "place": places.path(path)}
+
+
+class _Events:
+    """The events pipe, written by a thread of its own: a reader that falls
+    behind never holds up a paused call. Written to nowhere once it is gone."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._queue: collections.deque[bytes] = collections.deque()
+        self._ready = threading.Condition()
+        self._closed = False
+        self._thread = threading.Thread(target=self._write, daemon=True)
+        self._thread.start()
+
+    def put(self, event: dict[str, Any]) -> None:
+        line = json.dumps(event, ensure_ascii=False).encode("utf-8", "surrogateescape") + b"\n"
+        with self._ready:
+            self._queue.append(line)
+            self._ready.notify()
+
+    def close(self) -> None:
+        with self._ready:
+            self._closed = True
+            self._ready.notify()
+        self._thread.join()
+
+    def _write(self) -> None:
+        gone = False
+        while True:
+            with self._ready:
+                while not self._queue and not self._closed:
+                    self._ready.wait()
+                if not self._queue:
+                    break
+                lines = b"".join(self._queue)
+                self._queue.clear()
+            if not gone:
+                try:
+                    view = memoryview(lines)
+                    while view:
+                        view = view[os.write(self._fd, view):]
+                except OSError:
+                    gone = True  # the wrapper is gone: the calls are still answered
+        with contextlib.suppress(OSError):
+            os.close(self._fd)
+
+
+def _supervise(listener: int, arch: str, places: _Places, events: _Events) -> None:
+    """Answer every paused call, writing what it does to *events*, until no
+    process that has the watch is left."""
+    calls = _ARCHES[arch][2]
+    notif, reply = ctypes.create_string_buffer(80), ctypes.create_string_buffer(24)
+    ident = ctypes.c_uint64()
+    poller = select.poll()
+    poller.register(listener, select.POLLIN)
+    while True:
+        ready = poller.poll()
+        if ready and ready[0][1] & select.POLLHUP and not ready[0][1] & select.POLLIN:
+            return  # no process with the watch is left
+        ctypes.memset(notif, 0, 80)
+        if _libc.ioctl(listener, _NOTIF_RECV, notif) < 0:
+            if ctypes.get_errno() in (4, 2):  # EINTR; ENOENT: the caller went away
+                continue
+            return
+        nid, pid = struct.unpack_from("QI", notif, 0)
+        number = struct.unpack_from("i", notif, 16)[0]
+        args = struct.unpack_from("6Q", notif, 32)
+        at = time.time_ns() // 1_000_000
+        try:
+            found = _call(places, pid, calls[number], args)
+        except Exception:  # noqa: BLE001 - every paused call must be answered, whatever happened
+            found = None  # the process changed under us: nothing reliable to record
+        ident.value = nid
+        if found and _libc.ioctl(listener, _NOTIF_ID_VALID, ctypes.byref(ident)) < 0:
+            found = None  # the call was abandoned while it was read
+        struct.pack_into("QqiI", reply, 0, nid, 0, 0, _FLAG_CONTINUE)
+        _libc.ioctl(listener, _NOTIF_SEND, reply)
+        if found:
+            events.put({**found, "pid": pid, "at": at})
+
+
+def main(config: dict[str, Any], command: list[str]) -> None:
+    status, events_fd = int(config["status_fd"]), int(config["events_fd"])
+    os.set_inheritable(status, False)
+    os.set_inheritable(events_fd, False)
+    arch = machine()
+    if arch is None:
+        os.write(2, b"agentrust: the watch does not know this machine's architecture\n")
+        os._exit(127)
+    # The listener comes over by its number and pidfd_getfd: once the watch is
+    # installed, the agent's own sendmsg would wait for the listener it carries.
+    told_read, told_write = os.pipe()
+    go_read, go_write = os.pipe()
+    waited = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGCHLD}
+    signal.pthread_sigmask(signal.SIG_BLOCK, waited)
+    agent = os.fork()
+    if agent == 0:
+        os.close(told_read)
+        os.close(go_write)
+        try:
+            # As a process started by subprocess would have them: Python ignores
+            # SIGPIPE and SIGXFSZ.
+            for default in (signal.SIGPIPE, signal.SIGXFSZ):
+                signal.signal(default, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_SETMASK, set())
+            calls = _install(arch)
+            os.write(told_write, f"{calls}\n".encode())
+            if os.read(go_read, 1) != b"g":  # the launcher has it, or could not take it
+                os._exit(127)
+            os.close(calls)
+            os.close(told_write)
+            os.close(go_read)
+            os.execvp(command[0], command)
+        except OSError as exc:
+            os.write(2, f"agentrust: cannot start the agent: {exc}\n".encode())
+        os._exit(127)
+    os.close(told_write)
+    os.close(go_read)
+    os.write(status, f"{agent}\n".encode())  # who to kill, if it must come to that
+    listener = -1
+    number = os.read(told_read, 32)  # nothing if the agent could not be started
+    os.close(told_read)
+    if number.strip().isdigit():
+        pidfd = os.pidfd_open(agent)
+        listener = _libc.syscall(ctypes.c_long(_PIDFD_GETFD), ctypes.c_int(pidfd),
+                                 ctypes.c_int(int(number)), ctypes.c_uint(0))
+        os.close(pidfd)
+        if listener < 0:
+            os.write(2, b"agentrust: cannot take the watch's listener from the agent\n")
+    with contextlib.suppress(OSError):  # an agent that is not watched does not start
+        os.write(go_write, b"g" if listener >= 0 else b"n")
+    os.close(go_write)
+    events = _Events(events_fd)
+    supervisor = None
+    if listener >= 0:
+        supervisor = threading.Thread(target=_supervise, daemon=True,
+                                      args=(listener, arch, _Places(config), events))
+        supervisor.start()
+    code = None
+    while code is None:
+        info = signal.sigwaitinfo(waited)
+        if info.si_signo != signal.SIGCHLD:
+            if info.si_code != _SI_KERNEL:  # sent from outside, not by the terminal
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(agent, info.si_signo)
+            continue
+        with contextlib.suppress(ChildProcessError):
+            pid, wait_status = os.waitpid(agent, os.WNOHANG)
+            if pid == agent:
+                code = os.waitstatus_to_exitcode(wait_status)
+    os.write(status, f"{code}\n".encode())
+    os.close(status)
+    if supervisor is not None:
+        supervisor.join()  # until no process the agent left is running
+    events.close()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    split = sys.argv.index("--")
+    main(json.loads(sys.argv[1]), sys.argv[split + 1:])
