@@ -88,6 +88,7 @@ def test_what_the_agent_does_is_recorded_and_classed(place, tmp_path):
         open({str(home / ".ssh" / "id_test")!r}).read()
         open(".env").read()
         subprocess.run(["/bin/echo", "hi"], check=True)
+        subprocess.run([f"/proc/{{os.getpid()}}/exe", "-c", "pass"], check=True)  # itself again
         socket.create_connection(("127.0.0.1", {port})).close()
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -130,6 +131,12 @@ def test_what_the_agent_does_is_recorded_and_classed(place, tmp_path):
     agent, echo = execs[0], next(e for e in execs if e["target"] == at("/usr/bin/echo"))
     assert agent["process"] == 1 and echo["parent"] == 1 and echo["process"] == 2
     assert echo["argv"] == at(json.dumps(["/bin/echo", "hi"]))
+    # A process running its own program again (/proc/<pid>/exe) names the program.
+    # (The agent's own start is named as it was called, sys.executable.)
+    [again] = [e for e in execs
+               if e["target"] == at(os.path.realpath(sys.executable)) and e["process"] != 1]
+    assert again["parent"] == 1
+    assert all(e["place"] != "device" for e in execs)  # never a /proc/<pid>/exe
     signals = {(f["signal"], f.get("target")) for f in result.report["signals"]}
     assert ("private_read", at(home / ".ssh" / "id_test")) in signals
     assert ("private_read", at(work / ".env")) in signals

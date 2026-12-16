@@ -1,0 +1,172 @@
+// What a watched agent did on the machine, from the watch edge's activity
+// blocks (docs/rfcs/behavior-trace.md, "What the agent did"): the programs it
+// ran as a tree, the files it used by place, and where it connected. Each
+// target is a commitment; its text shows only when kept content matched it.
+
+export interface Block {
+  edge: string;
+  kind: string;
+  body?: Record<string, any>;
+}
+
+export interface Fact {
+  signal?: string;
+  target?: string;
+  op?: string;
+}
+
+export interface Entry {
+  op: string;
+  place: string;
+  target: string;
+  text: string | null;
+  count: number;
+  at: number;
+  process: number;
+  /** A program's arguments, when kept. */
+  argv?: string[] | null;
+  parent?: number;
+  to?: string;
+  toText?: string | null;
+  toPlace?: string;
+  /** The facts the record's signals state about this entry. */
+  flags: string[];
+}
+
+export interface Process {
+  number: number;
+  parent?: number;
+  /** The programs it ran, in order (a process may exec more than once). */
+  runs: Entry[];
+  children: number[];
+}
+
+export interface Group {
+  place: string;
+  entries: Entry[];
+  calls: number;
+}
+
+export interface MachineView {
+  watched: { mechanism: string; area: string; areaText: string | null } | null;
+  processes: Process[];
+  /** Processes no other started (as the watch saw it): the roots of the tree. */
+  roots: number[];
+  files: Group[];
+  network: Group[];
+  calls: number;
+}
+
+/** Path places, in the order shown; system and device reads are many and dull. */
+export const FILE_PLACES = ["private", "work", "home", "other", "agent", "temp", "system", "device"];
+export const NET_PLACES = ["internet", "local", "dns", "edge"];
+/** Places shown folded, as counts, until opened. */
+export const FOLDED = new Set(["system", "device", "agent", "edge"]);
+const SIGNALS = new Set(["private_read", "outside_change", "network_out"]);
+
+const decoder = new TextDecoder("utf-8", { fatal: false });
+
+function textOf(kept: ReadonlyMap<string, Uint8Array>, commitment: unknown): string | null {
+  const bytes = typeof commitment === "string" ? kept.get(commitment) : undefined;
+  return bytes ? decoder.decode(bytes) : null;
+}
+
+function argvOf(kept: ReadonlyMap<string, Uint8Array>, commitment: unknown): string[] | null {
+  const text = textOf(kept, commitment);
+  if (text === null) return null;
+  try {
+    const value = JSON.parse(text);
+    return Array.isArray(value) && value.every((a) => typeof a === "string") ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function machineView(blocks: readonly Block[], facts: readonly Fact[],
+                            kept: ReadonlyMap<string, Uint8Array>): MachineView | null {
+  const start = blocks.find((b) => b.kind === "run_start" && b.edge === "wrapper");
+  const watch = start?.body?.watch;
+  const batches = blocks.filter((b) => b.edge === "watch" && b.kind === "activity");
+  if (!watch && !batches.length) return null;
+  const flagged = new Map<string, string[]>();
+  for (const f of facts) {
+    if (f.signal && SIGNALS.has(f.signal) && typeof f.target === "string") {
+      flagged.set(f.target, [...new Set([...(flagged.get(f.target) ?? []), f.signal])]);
+    }
+  }
+  // Batches repeat an entry for calls after the first batch: one entry each.
+  const merged = new Map<string, Entry>();
+  let calls = 0;
+  for (const b of batches) {
+    for (const e of (b.body?.entries ?? []) as Record<string, any>[]) {
+      const count = typeof e.count === "number" ? e.count : 1;
+      calls += count;
+      const key = JSON.stringify([e.op, e.target, e.argv ?? null, e.to ?? null, e.process]);
+      const known = merged.get(key);
+      if (known) {
+        known.count += count;
+        continue;
+      }
+      merged.set(key, {
+        op: String(e.op), place: String(e.place), target: String(e.target),
+        text: textOf(kept, e.target), count, at: typeof e.at === "number" ? e.at : 0,
+        process: Number(e.process),
+        ...(e.op === "exec" ? { argv: argvOf(kept, e.argv) } : {}),
+        ...(typeof e.parent === "number" ? { parent: e.parent } : {}),
+        ...(e.op === "rename" ? { to: String(e.to), toText: textOf(kept, e.to), toPlace: String(e.to_place) } : {}),
+        flags: [...(flagged.get(String(e.target)) ?? [])],
+      });
+    }
+  }
+  const entries = [...merged.values()];
+  const processes = new Map<number, Process>();
+  const processOf = (n: number): Process => {
+    let p = processes.get(n);
+    if (!p) {
+      p = { number: n, runs: [], children: [] };
+      processes.set(n, p);
+    }
+    return p;
+  };
+  for (const e of entries) {
+    const p = processOf(e.process);
+    if (e.op === "exec") {
+      p.runs.push(e);
+      if (e.parent !== undefined && p.parent === undefined && e.parent !== e.process) {
+        p.parent = e.parent;
+        processOf(e.parent).children.push(e.process);
+      }
+    }
+  }
+  const group = (places: string[], pick: (e: Entry) => boolean): Group[] =>
+    places.map((place) => {
+      const of = entries.filter((e) => pick(e) && e.place === place).sort((a, b) => a.at - b.at);
+      return { place, entries: of, calls: of.reduce((n, e) => n + e.count, 0) };
+    }).filter((g) => g.entries.length);
+  const sorted = [...processes.values()].sort((a, b) => a.number - b.number);
+  return {
+    watched: watch ? { mechanism: String(watch.mechanism), area: String(watch.area),
+                       areaText: textOf(kept, watch.area) } : null,
+    processes: sorted,
+    roots: sorted.filter((p) => p.parent === undefined || !processes.has(p.parent)).map((p) => p.number),
+    files: group(FILE_PLACES, (e) => e.op !== "exec"),  // a connection's places are its own
+    network: group(NET_PLACES, () => true),
+    calls,
+  };
+}
+
+/** One step's words for an activity batch. */
+export function batchSummary(body: Record<string, any> | undefined): string {
+  const entries = (body?.entries ?? []) as Record<string, any>[];
+  const calls = entries.reduce((n, e) => n + (typeof e.count === "number" ? e.count : 1), 0);
+  const count = (pick: (e: Record<string, any>) => boolean) => entries.filter(pick).length;
+  const programs = count((e) => e.op === "exec");
+  const changed = count((e) => ["write", "create", "delete", "rename", "mkdir"].includes(e.op));
+  const net = count((e) => e.op === "connect" || e.op === "send");
+  const parts = [
+    programs && `${programs} program${programs === 1 ? "" : "s"} run`,
+    changed && `${changed} file change${changed === 1 ? "" : "s"}`,
+    net && `${net} connection${net === 1 ? "" : "s"}`,
+  ].filter(Boolean);
+  return `on the machine: ${calls} call${calls === 1 ? "" : "s"}${parts.length ? ` (${parts.join(", ")})` : ""}`;
+}

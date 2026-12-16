@@ -78,6 +78,10 @@ send to is recorded, signed by the run's `watch` edge as `activity` blocks.
 `run_start` says the run was watched, and commits to the work folder (the folder
 the agent started in).
 
+- **In the dashboard:** a watched run has **On this machine**: the programs run,
+  as a tree of processes with their arguments; the files used, by place (the
+  system's and devices' folded); where it connected. Each name shows when the
+  kept content matches its commitment, and the checks' flags sit beside it.
 - **How:** each such call pauses for the watch launcher, the agent's parent,
   which records it and lets it go on (seccomp user notification). Nothing is
   refused or confined, and no privileges are needed.

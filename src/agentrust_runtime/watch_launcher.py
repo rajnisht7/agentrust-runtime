@@ -372,6 +372,9 @@ def _call(places: _Places, pid: int, call: str, args: tuple[int, ...]) -> dict[s
             path = _resolve(pid, dirfd, text, view)
         if not view.exists(path):
             return None  # a lookup along PATH, say: nothing ran
+        if _under(path, "/proc") and os.path.basename(path) == "exe":
+            with contextlib.suppress(OSError):  # a process running a program again: which one
+                path = os.readlink(view.root + path)
         found: dict[str, Any] = {"op": "exec", "target": path,
                                  "place": view.place(places, path),
                                  "argv": _argv(pid, argv)}

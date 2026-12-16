@@ -1266,3 +1266,60 @@ def test_a_link_opens_its_run(page: Any, setup: dict[str, Any]) -> None:
         stop()
     # Only the lookup of the run that is not there fails.
     assert [p for p in page.problems if "404" not in p] == []
+
+
+def test_what_a_watched_agent_did_is_shown(page: Any, tmp_path: pathlib.Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run's "On this machine" panel: the programs, by process; the files,
+    by place, a private read flagged and system reads folded; the network."""
+    import sys
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from agentrust_runtime.run import run_agent
+    from agentrust_runtime.watch import Watch, unavailable
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    home, work = tmp_path / "home", tmp_path / "home" / "project"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_test").write_text("secret")
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    script = tmp_path / "agent.py"
+    script.write_text(f"import subprocess\nopen({str(home / '.ssh' / 'id_test')!r}).read()\n"
+                      "open('made.txt', 'w').write('x')\n"
+                      "subprocess.run(['/bin/echo', 'hello'], check=True)\n")
+    result = run_agent({"requester": {"id": "workload:test"},
+                        "task": {"statement_commitment": "sha256:" + "1" * 64}},
+                       Ed25519PrivateKey.generate(), [sys.executable, "-I", str(script)],
+                       runs_dir=tmp_path / "runs", watch=Watch(work))
+    url, stop = serve(create_app(result.directory.parent, poll=0.1))
+    try:
+        page.goto(f"{url}/#run={result.directory.name}")
+        _status(page, result.directory.name)
+        page.get_by_test_id("machine-open").click()
+        panel = page.get_by_test_id("machine-panel")
+        sync_api.expect(page.get_by_test_id("machine-watched")).to_contain_text(str(work.resolve()))
+        programs = page.get_by_test_id("machine-programs")
+        sync_api.expect(programs).to_contain_text("/usr/bin/echo")
+        sync_api.expect(programs).to_contain_text("hello")  # its arguments
+        page.get_by_test_id("machine-tab-files").click()
+        places = page.get_by_test_id("machine-place")
+        assert places.first.get_attribute("data-place") == "private"
+        sync_api.expect(places.first).to_contain_text(str(home.resolve() / ".ssh" / "id_test"))
+        sync_api.expect(places.first.get_by_test_id("machine-flag")).to_have_text("private read")
+        work_place = page.locator("[data-testid=machine-place][data-place=work]")
+        sync_api.expect(work_place).to_contain_text("made.txt")
+        system = page.locator("[data-testid=machine-place][data-place=system]")
+        assert system.get_by_test_id("machine-entry").count() == 0  # folded until opened
+        system.get_by_role("button").click()
+        assert system.get_by_test_id("machine-entry").count() > 0
+        page.get_by_test_id("machine-tab-network").click()
+        sync_api.expect(page.get_by_test_id("machine-network")).to_be_visible()
+        page.keyboard.press("Escape")
+        sync_api.expect(panel).to_have_count(0)
+    finally:
+        stop()
+    assert page.problems == []

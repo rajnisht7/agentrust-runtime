@@ -2,6 +2,7 @@
 // contract with the pinned verifier. Nothing the service says is taken on
 // trust: a recorded report is only compared with the one computed here.
 
+import { batchSummary } from "./machine";
 import {
   blockDigest,
   canonicalJson,
@@ -125,7 +126,7 @@ export interface Analysis extends Verified {
 }
 
 /** Lane order: the wrapper, then each edge as it appears in the proposal. */
-export const LANE_ORDER = ["wrapper", "model-gateway", "cmcp", "egress-proxy", "sandbox", "ca2a"];
+export const LANE_ORDER = ["wrapper", "model-gateway", "cmcp", "egress-proxy", "sandbox", "watch", "ca2a"];
 
 export function isBlock(value: unknown): value is Block {
   if (typeof value !== "object" || value === null) return false;
@@ -784,7 +785,10 @@ export function describe(block: Block, run?: readonly Block[]): string {
   const str = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
   switch (block.kind) {
     case "run_start":
-      return body.parent ? "run started, delegated by another run" : "run started";
+      return (body.parent ? "run started, delegated by another run" : "run started")
+        + (body.watch ? ", watched on this machine" : "");
+    case "activity":
+      return batchSummary(body);
     case "run_end": {
       const how = howEnded(body) ?? neverRan(block, run);
       return `run ended: ${str(body.outcome)}${how ? ` (${how})` : ""}`;

@@ -9,6 +9,8 @@ import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import { AgentsPanel, type Related } from "./AgentsPanel";
+import { MachinePanel } from "./MachinePanel";
+import { machineView } from "./machine";
 import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
@@ -60,6 +62,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
 }) {
   const [details, setDetails] = useState(false);
   const [agentsOpen, setAgentsOpen] = useState(false);
+  const [machineOpen, setMachineOpen] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
@@ -248,7 +251,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // grows, only what was kept since (the service says how far it has read).
   const contentRead = useRef<Record<string, number>>({});
   useEffect(() => {
-    if (!details || !available) return;
+    if (!(details || machineOpen) || !available) return;
     let current = true;
     const after = Object.entries(contentRead.current).map(([edge, n]) => `${edge}:${n}`).join(",");
     void fetch(`api/runs/${encodeURIComponent(run.name)}/content${after ? `?after=${encodeURIComponent(after)}` : ""}`)
@@ -264,7 +267,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     return () => {
       current = false;
     };
-  }, [details, available, run]);
+  }, [details, machineOpen, available, run]);
+  // What the agent did on the machine, when the run was watched.
+  const machine = useMemo(() => (verified
+    ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
+    : null), [verified, kept]);
   const context = useMemo((): Context | null => {
     if (!verified) return null;
     const blocks = new Map<string, Block>(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
@@ -315,6 +322,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                     outcome={outcomeOf(analysis.blocks)} />
           <CoverageBar coverage={analysis.coverage} />
         </div>
+        {machine && (
+          <button onClick={() => setMachineOpen(true)} data-testid="machine-open"
+            aria-label="What the agent did on this machine"
+            title="What the agent did on this machine: the programs it ran, the files it used, where it connected"
+            className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
+            On this machine
+          </button>)}
         <button onClick={() => setAgentsOpen(true)} data-testid="agents-open" aria-label="The run's agents"
           title="The run's agents: who each is, what each may do and must ask, and what each did"
           className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
@@ -438,6 +452,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             : <Findings run={run} verified={analysis} />}
         </section>
       </div>
+      {machineOpen && machine && <MachinePanel view={machine} onClose={() => setMachineOpen(false)} />}
       {agentsOpen && verified && (
         <AgentsPanel onClose={() => setAgentsOpen(false)} related={related} served={served}
           current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,
