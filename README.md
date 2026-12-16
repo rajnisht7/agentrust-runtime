@@ -4,6 +4,33 @@ Edges that record an agent run as signed behavior-trace blocks
 (trace-spec `docs/rfcs/behavior-trace.md`). Each edge is a point the agent has to
 pass through; what it records is observed there, not reported by the agent.
 
+## One command
+
+```
+agentrust claude "fix the failing tests"
+agentrust [--approvals] [--no-open] [--no-content] [--name NAME] [--task TEXT] <agent> [its arguments]
+```
+
+Records the agent as one run, with no setup, and opens the dashboard on it:
+
+- a requester key for this machine is made on first use
+  (`~/.config/agentrust/requester.pem`, 0600) and signs each run's contract;
+- the contract records everything and limits nothing (add `--approvals` to hold
+  each action for you);
+- model calls go through the gateway to where the agent would have sent them:
+  its provider, or the `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` you already set;
+- runs are kept in `~/.local/share/agentrust/runs`, and one dashboard serves them
+  all, started in the background if it is not running (`--no-open` to keep the
+  browser closed).
+
+Each run starts by saying what it records and what it does not. Claude Code is
+known by name; any other program runs with both providers' SDKs pointed at the
+gateway. A program that reaches its model another way leaves no model calls,
+and the end of the run says so rather than showing an empty, verified run. In
+this mode the programs an agent runs, its files and the network are not
+recorded. `agentrust -- <program>` runs a program whose name is also an
+`agentrust` command.
+
 ## Running an agent
 
 ```

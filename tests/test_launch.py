@@ -1,0 +1,217 @@
+"""`agentrust <agent>`: one command records an agent, with the dashboard open on it
+(agentrust_runtime.launch)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import pathlib
+import signal
+import stat
+import sys
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from agentrust_runtime import launch
+from agentrust_runtime.cli import main
+from agentrust_runtime.run import EXIT_SETUP
+from tests.test_wrapper import AGENT, _agent_log
+
+
+@pytest.fixture
+def home(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
+    """XDG directories of a fresh user; the dashboard a test starts is stopped after."""
+    environ = {**os.environ}
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        environ[name] = str(tmp_path / name.lower())
+    for name in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "AGENTRUST_RUN_ID"):
+        environ.pop(name, None)
+    environ["AGENT_LOG"] = str(tmp_path / "agent.log")
+    yield environ
+    state = launch.state_dir(environ) / "dashboard.json"
+    if state.exists():
+        pid = json.loads(state.read_text())["pid"]
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def _run(home: dict[str, str], *argv: str, plan: list[Any] | None = None) -> tuple[int, str]:
+    environ = {**home, "AGENT_PLAN": json.dumps(plan if plan is not None else [])}
+    out = io.StringIO()
+    old = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(environ)  # the agent inherits the wrapper's environment
+    try:
+        code = launch.launch(list(argv), environ=environ, out=out)
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+    return code, out.getvalue()
+
+
+# ── One command ──────────────────────────────────────────────────────────────
+
+
+def test_an_agent_is_recorded_with_no_setup(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream  # where the agent's model calls would have gone
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, said
+    runs = list((launch.data_dir(home) / "runs").iterdir())
+    [run] = runs
+    bundle = json.loads((run / "bundle.json").read_text())
+    calls = [b for b in bundle["blocks"] if b["kind"] == "model_call"]
+    assert len(calls) == 1 and calls[0]["body"]["model"] == "fake-text"
+    assert bundle["report"]["verification"]["classification"] == "verified"
+    assert f"recording {pathlib.Path(sys.executable).name} as run {run.name}" in said
+    assert f"model calls: through AgenTrust's gateway, to {upstream} (anthropic)" in said
+    assert "programs it runs, files and the network: not recorded in this mode" in said
+    assert f"/#run={run.name}" in said
+    assert "made this machine's requester key" in said
+    assert "no model calls came through" not in said
+    # The contract the run was signed under: this machine's user, no limits.
+    assert bundle["contract"]["requester"]["id"].startswith("local:")
+    assert "scope" not in bundle["contract"]
+
+
+def test_the_key_and_the_dashboard_are_reused(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    state = json.loads((launch.state_dir(home) / "dashboard.json").read_text())
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0 and "made this machine's requester key" not in said
+    assert json.loads((launch.state_dir(home) / "dashboard.json").read_text()) == state
+    assert f"http://127.0.0.1:{state['port']}/#run=" in said
+    assert len(list((launch.data_dir(home) / "runs").iterdir())) == 2
+
+
+def test_a_run_with_no_model_calls_says_so(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    code, said = _run(home, "--no-open", *AGENT, plan=[["sleep", 0.1]])
+    assert code == 0
+    assert "no model calls came through AgenTrust" in said
+
+
+def test_the_agent_gets_its_arguments_and_exit_code(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    code, _ = _run(home, "--no-open", *AGENT, plan=[["exit", 3]])
+    assert code == 3
+    assert [s for s in _agent_log({"tmp": pathlib.Path(home["AGENT_LOG"]).parent})
+            if s["step"] == "env"]
+
+
+def test_approvals_hold_actions(home, upstream, monkeypatch):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    from agentrust_runtime import run as run_module
+
+    seen: dict[str, Any] = {}
+    real = run_module.run_agent
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "run_agent", spy)
+    _run(home, "--no-open", "--approvals", *AGENT, plan=[["sleep", 0.1]])
+    assert seen["approvals"] is not None
+
+
+# ── Refusals ─────────────────────────────────────────────────────────────────
+
+
+def test_an_unknown_program_is_refused(home):
+    code, said = _run(home, "--no-open", "no-such-agent-xyz")
+    assert code == EXIT_SETUP and "no program named no-such-agent-xyz" in said
+    assert not (launch.data_dir(home) / "runs").exists()
+
+
+def test_a_run_inside_a_run_is_refused(home):
+    home["AGENTRUST_RUN_ID"] = "sha256:" + "1" * 64
+    code, said = _run(home, "--no-open", *AGENT)
+    assert code == EXIT_SETUP and "already inside a recorded run" in said
+
+
+def test_a_key_others_can_read_is_refused(home, upstream):
+    key = launch.config_dir(home) / "requester.pem"
+    launch.requester_key(key)
+    os.chmod(key, 0o644)
+    home["ANTHROPIC_BASE_URL"] = upstream
+    code, said = _run(home, "--no-open", *AGENT)
+    assert code == EXIT_SETUP and "can be read by others" in said
+
+
+@pytest.mark.parametrize(("argv", "message"), [
+    ([], "name the agent to run"),
+    (["--name"], "--name needs a value"),
+    (["--bogus", "claude"], "unknown option --bogus"),
+])
+def test_bad_options_are_refused(home, argv, message):
+    code, said = _run(home, *argv)
+    assert code == EXIT_SETUP and message in said and "usage: agentrust" in said
+
+
+# ── The parts ────────────────────────────────────────────────────────────────
+
+
+def test_options_end_at_the_agent():
+    options, command = launch.parse(["--approvals", "--name", "n", "claude", "--no-open", "-p"])
+    assert (options.approvals, options.name, options.open_browser) == (True, "n", True)
+    assert command == ["claude", "--no-open", "-p"]  # the agent's own arguments, untouched
+    assert launch.parse(["--", "--weird-name"])[1] == ["--weird-name"]
+
+
+def test_upstreams_follow_what_the_agent_would_have_used():
+    claude = launch.PROFILES["claude"]
+    assert launch.upstreams(claude, {}) == {"anthropic": "https://api.anthropic.com"}
+    assert launch.upstreams(claude, {"ANTHROPIC_BASE_URL": "https://proxy.example/x"}) == {
+        "anthropic": "https://proxy.example/x"}
+    assert launch.upstreams(launch.generic("mytool"), {"OPENAI_BASE_URL": "https://g.example"}) == {
+        "anthropic": "https://api.anthropic.com", "openai": "https://g.example"}
+
+
+def test_the_key_is_made_once_and_private(tmp_path):
+    path = tmp_path / "cfg" / "requester.pem"
+    first, made = launch.requester_key(path)
+    assert made and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    again, made = launch.requester_key(path)
+    assert not made and again.public_key().public_bytes_raw() == \
+        first.public_key().public_bytes_raw()
+
+
+def test_the_requester_id_is_a_block_identifier():
+    assert launch.contract("acer") == {"requester": {"id": "local:acer"}}
+    assert launch.contract("Dom\\ain user")["requester"]["id"] == "local:Dom-ain-user"
+    assert launch.contract("")["requester"]["id"] == "local:user"
+
+
+def test_a_dead_dashboard_is_replaced(tmp_path):
+    state = tmp_path / "state" / "dashboard.json"
+    state.parent.mkdir()
+    # Recorded for these very runs, but the process is gone.
+    state.write_text(json.dumps({"pid": 2**22 + 12345, "port": 1,
+                                 "runs_dir": str(tmp_path / "runs")}))
+    started: list[list[str]] = []
+
+    def start(argv: list[str], log: pathlib.Path) -> int:
+        started.append(argv)  # nothing actually starts, so nothing answers
+        return os.getpid()
+
+    with pytest.raises(ValueError, match="did not start"):
+        launch.dashboard(tmp_path / "runs", state, start=start, wait_seconds=0.3)
+    assert started and started[0][-4:-2] == ["--runs-dir", str(tmp_path / "runs")]
+
+
+def test_unknown_first_words_go_to_the_launcher(monkeypatch):
+    seen: list[list[str]] = []
+    monkeypatch.setattr(launch, "launch", lambda argv: seen.append(argv) or 0)
+    assert main(["claude", "-p", "hi"]) == 0
+    assert main(["--approvals", "claude"]) == 0
+    assert seen == [["claude", "-p", "hi"], ["--approvals", "claude"]]
+    with pytest.raises(SystemExit):
+        main(["verify", "--help"])  # a command is still a command
+    assert len(seen) == 2

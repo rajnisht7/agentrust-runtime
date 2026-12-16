@@ -1,3 +1,4 @@
+import { runInLink } from "./link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
@@ -40,7 +41,8 @@ const SERVED = location.protocol === "http:" || location.protocol === "https:";
 export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  // `#run=NAME` opens a run straight away (`agentrust <agent>` opens the page so).
+  const [selected, setSelected] = useState<string | null>(() => (SERVED ? runInLink(location.hash) : null));
   const [opened, setOpened] = useState<RunData | null>(null);
   // Each file opened is a new run: its view starts over at "Verifying", so the
   // last run's status is never shown for it.
@@ -51,6 +53,19 @@ export function App() {
   const [expanded, setExpanded] = useExpanded();
   const { run: live, asks, ways } = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
+
+  useEffect(() => {
+    if (!SERVED) return;
+    const follow = () => {
+      const name = runInLink(location.hash);
+      if (name) {
+        setOpened(null);
+        setSelected(name);
+      }
+    };
+    window.addEventListener("hashchange", follow);
+    return () => window.removeEventListener("hashchange", follow);
+  }, []);
 
   useEffect(() => {
     if (!SERVED) return;

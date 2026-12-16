@@ -1247,3 +1247,22 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
     finally:
         stop()
     assert page.problems == []
+
+
+def test_a_link_opens_its_run(page: Any, setup: dict[str, Any]) -> None:
+    """`#run=NAME`, as `agentrust <agent>` opens the page: that run, no click needed."""
+    first = _go(setup, [["model", "fake-text"]]).directory
+    second = _go(setup, [["model", "fake-text"]]).directory
+    url, stop = serve(create_app(first.parent, poll=0.1))
+    try:
+        page.goto(f"{url}/#run={second.name}")
+        assert _status(page, second.name)[0] == "info"  # verified; first_touch.model
+        page.evaluate(f"location.hash = '#run={first.name}'")  # a later link switches to its run
+        assert _status(page, first.name)[0] == "info"
+        page.goto(f"{url}/?fresh#run=no-such-run")  # a new page: a run that is not there
+        sync_api.expect(page.get_by_text("Choose a run")).to_be_visible()
+        assert page.get_by_test_id("run-view").count() == 0
+    finally:
+        stop()
+    # Only the lookup of the run that is not there fails.
+    assert [p for p in page.problems if "404" not in p] == []

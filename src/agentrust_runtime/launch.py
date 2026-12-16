@@ -1,0 +1,355 @@
+"""`agentrust <agent>`: record an agent with one command.
+
+    agentrust claude "fix the failing tests"
+    agentrust [--approvals] [--no-open] <agent> [the agent's own arguments]
+
+Everything ``agentrust run`` needs is set up on the way:
+
+- a requester key for this machine, made on first use (``agentrust`` in the
+  config directory, 0600), which signs each run's contract;
+- a contract that records everything and limits nothing;
+- the model upstream: what the agent would have used (its provider's address,
+  or the ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` already set);
+- one dashboard for all runs, started if it is not running, opened in the
+  browser on this run.
+
+A profile says how a known agent reaches its model. Any other program runs with
+both providers' base URLs pointed at the gateway; if it never uses them, the
+run records no model calls, and the end of the run says so.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import getpass
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+#: Where each provider's SDK sends requests unless told otherwise.
+PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
+#: The variable each provider's SDK reads its base URL from.
+PROVIDER_VARIABLES = {"anthropic": "ANTHROPIC_BASE_URL", "openai": "OPENAI_BASE_URL"}
+DASHBOARD_PORT = 8700
+
+
+@dataclasses.dataclass(frozen=True)
+class Profile:
+    """What AgenTrust knows about an agent: how it reaches its model."""
+
+    name: str
+    title: str
+    providers: tuple[str, ...]
+    #: What this kind of run does not record, said at its start.
+    unseen: tuple[str, ...] = ()
+
+
+#: Agents AgenTrust knows by the command that starts them.
+PROFILES = {
+    "claude": Profile(
+        "claude", "Claude Code", ("anthropic",),
+        ("its tools run on this machine: the run records what the model asks to run and "
+         "the results it is given, not the running itself",)),
+}
+
+
+def generic(command: str) -> Profile:
+    """Any other program: both providers' SDKs are pointed at the gateway."""
+    return Profile(command, command, ("anthropic", "openai"),
+                   ("a program that reaches its model another way leaves no model calls",))
+
+
+def config_dir(environ: Mapping[str, str]) -> pathlib.Path:
+    base = environ.get("XDG_CONFIG_HOME") or str(pathlib.Path.home() / ".config")
+    return pathlib.Path(base) / "agentrust"
+
+
+def data_dir(environ: Mapping[str, str]) -> pathlib.Path:
+    base = environ.get("XDG_DATA_HOME") or str(pathlib.Path.home() / ".local" / "share")
+    return pathlib.Path(base) / "agentrust"
+
+
+def state_dir(environ: Mapping[str, str]) -> pathlib.Path:
+    base = environ.get("XDG_STATE_HOME") or str(pathlib.Path.home() / ".local" / "state")
+    return pathlib.Path(base) / "agentrust"
+
+
+def _private_dir(path: pathlib.Path) -> pathlib.Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def requester_key(path: pathlib.Path) -> tuple[Ed25519PrivateKey, bool]:
+    """This machine's requester key, made on first use. Returns it and whether it
+    was made now. A key others can read is refused, not used."""
+    from agentrust_trace.sign import load_key
+
+    _private_dir(path.parent)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        mode = os.stat(path, follow_symlinks=False).st_mode
+        if mode & 0o077:
+            raise ValueError(f"{path} can be read by others: run `chmod 600 {path}`") from None
+        return load_key(path.read_text(encoding="utf-8")), False
+    key = Ed25519PrivateKey.generate()
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption())
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(pem)
+    return key, True
+
+
+def contract(user: str) -> dict[str, Any]:
+    """A contract that records everything and limits nothing, from this machine's user."""
+    who = re.sub(r"[^A-Za-z0-9._@+~-]", "-", user)[:50] or "user"
+    return {"requester": {"id": f"local:{who}"}}
+
+
+def upstreams(profile: Profile, environ: Mapping[str, str]) -> dict[str, str]:
+    """Where the gateway forwards each provider's calls: the base URL the agent
+    would have used (already set in the environment), else the provider's own."""
+    out = {}
+    for provider in profile.providers:
+        given = environ.get(PROVIDER_VARIABLES[provider], "").strip()
+        out[provider] = given or PROVIDER_URLS[provider]
+    return out
+
+
+# ── The dashboard ────────────────────────────────────────────────────────────
+
+
+def _answers(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url}/api/runs", timeout=2) as response:  # noqa: S310
+            return bool(response.status == 200)
+    except (OSError, ValueError):
+        return False
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
+              start: Callable[[list[str], pathlib.Path], int] | None = None,
+              wait_seconds: float = 20.0) -> str:
+    """The URL of the dashboard for *runs_dir*: the one already running (as
+    *state* records it, and only if it still answers), or a new one started in
+    the background, which outlives this run."""
+    _private_dir(state.parent)
+    try:
+        known = json.loads(state.read_text(encoding="utf-8"))
+        url = f"http://127.0.0.1:{int(known['port'])}"
+        if (known.get("runs_dir") == str(runs_dir) and _alive(int(known["pid"]))
+                and _answers(url)):
+            return url
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    port = DASHBOARD_PORT if _port_free(DASHBOARD_PORT) else _free_port()
+    argv = [sys.executable, "-m", "agentrust_runtime.cli", "dashboard",
+            "--runs-dir", str(runs_dir), "--port", str(port)]
+    pid = (start or _start_background)(argv, state.with_name("dashboard.log"))
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + wait_seconds
+    while not _answers(url):
+        if time.monotonic() > deadline:
+            raise ValueError(f"the dashboard did not start; see {state.with_name('dashboard.log')}")
+        time.sleep(0.1)
+    temp = state.with_suffix(".tmp")
+    temp.write_text(json.dumps({"pid": pid, "port": port, "runs_dir": str(runs_dir)}),
+                    encoding="utf-8")
+    os.chmod(temp, 0o600)
+    temp.replace(state)
+    return url
+
+
+def _start_background(argv: list[str], log: pathlib.Path) -> int:
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as handle:
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=handle,
+                                   stderr=handle, start_new_session=True)
+    return process.pid
+
+
+def open_browser(url: str) -> bool:
+    """Open *url* in the browser, out of the agent's terminal. Whether a browser opener ran."""
+    opener = {"darwin": "open", "win32": None}.get(sys.platform, "xdg-open")
+    if opener is None or shutil.which(opener) is None:
+        import webbrowser
+
+        return webbrowser.open(url)
+    subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
+# ── Running an agent ─────────────────────────────────────────────────────────
+
+
+@dataclasses.dataclass
+class Options:
+    approvals: bool = False
+    open_browser: bool = True
+    keep_content: bool = True
+    name: str | None = None
+    task: str | None = None
+
+
+USAGE = """usage: agentrust [--approvals] [--no-open] [--no-content] [--name NAME] [--task TEXT]
+                 <agent> [the agent's own arguments]
+
+Record an agent as one run, with the dashboard open on it. Known agents: {known}.
+Any other program runs with its model SDKs pointed at AgenTrust's gateway.
+`agentrust -- <program> ...` runs a program whose name is also an agentrust command."""
+
+
+def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
+    """The launcher's own options, then the agent's command and its arguments."""
+    options = Options()
+    rest = list(argv)
+    while rest:
+        word = rest[0]
+        if word == "--":
+            rest.pop(0)
+            break
+        if not word.startswith("-"):
+            break
+        rest.pop(0)
+        if word == "--approvals":
+            options.approvals = True
+        elif word == "--no-open":
+            options.open_browser = False
+        elif word == "--no-content":
+            options.keep_content = False
+        elif word in ("--name", "--task"):
+            if not rest:
+                raise ValueError(f"{word} needs a value")
+            setattr(options, word[2:], rest.pop(0))
+        else:
+            raise ValueError(f"unknown option {word}")
+    if not rest:
+        raise ValueError("name the agent to run")
+    return options, rest
+
+
+def coverage(profile: Profile, routes: Mapping[str, str]) -> list[str]:
+    """What this run records and what it does not, in words."""
+    lines = [f"model calls: through AgenTrust's gateway, to {url} ({provider})"
+             for provider, url in routes.items()]
+    lines += list(profile.unseen)
+    lines.append("programs it runs, files and the network: not recorded in this mode")
+    return lines
+
+
+def model_calls(bundle: pathlib.Path | None) -> int | None:
+    if bundle is None:
+        return None
+    try:
+        blocks = json.loads(bundle.read_text(encoding="utf-8"))["blocks"]
+    except (OSError, ValueError, KeyError):
+        return None
+    return sum(1 for b in blocks if isinstance(b, dict) and b.get("kind") == "model_call")
+
+
+def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
+           out: Any = None) -> int:
+    """Run `agentrust <agent> ...`. Returns the agent's exit code, or EXIT_SETUP
+    when the run could not be set up."""
+    from agentrust_runtime.run import EXIT_SETUP, Approvals, RunError, run_agent
+
+    environ = os.environ if environ is None else environ
+    out = sys.stderr if out is None else out
+
+    def say(text: str) -> None:
+        print(f"agentrust: {text}", file=out, flush=True)
+
+    try:
+        options, command = parse(argv)
+    except ValueError as exc:
+        say(str(exc))
+        print(USAGE.format(known=", ".join(sorted(PROFILES))), file=out)
+        return EXIT_SETUP
+    if environ.get("AGENTRUST_RUN_ID"):
+        say("this shell is already inside a recorded run; hand the task to another agent "
+            "instead (agentrust run --delegate)")
+        return EXIT_SETUP
+    program = pathlib.PurePath(command[0]).name
+    if shutil.which(command[0], path=environ.get("PATH")) is None:
+        say(f"no program named {command[0]}")
+        return EXIT_SETUP
+    profile = PROFILES.get(program) or generic(program)
+    routes = upstreams(profile, environ)
+    try:
+        key, made = requester_key(config_dir(environ) / "requester.pem")
+        runs = _private_dir(data_dir(environ) / "runs")
+        url = dashboard(runs, state_dir(environ) / "dashboard.json")
+    except (OSError, ValueError) as exc:
+        say(str(exc))
+        return EXIT_SETUP
+    if made:
+        say(f"made this machine's requester key, {config_dir(environ) / 'requester.pem'}: it "
+            "signs each run's contract; keep it private")
+
+    def started(directory: pathlib.Path) -> None:
+        link = f"{url}/#run={directory.name}"
+        say(f"recording {profile.title} as run {directory.name}")
+        for line in coverage(profile, routes):
+            say(f"  {line}")
+        say(f"dashboard: {link}")
+        if options.open_browser:
+            with contextlib.suppress(OSError):
+                open_browser(link)
+
+    try:
+        result = run_agent(
+            contract(getpass.getuser()), key, command, runs_dir=runs, model_upstream=routes,
+            keep_content=options.keep_content,
+            task=options.task or f"{profile.title} session", name=options.name or profile.title,
+            approvals=Approvals() if options.approvals else None, on_start=started)
+    except (OSError, ValueError, RunError) as exc:
+        say(str(exc))
+        return EXIT_SETUP
+    for note in result.notes:
+        say(note)
+    if result.report is not None:
+        verification = result.report["verification"]
+        say(f"run {verification['classification']}; dashboard: {url}/#run={result.directory.name}")
+    if model_calls(result.bundle) == 0:
+        say("no model calls came through AgenTrust: this agent made none, or reached its "
+            "model another way, which the record cannot show")
+    return result.exit_code

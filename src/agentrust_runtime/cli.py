@@ -1,4 +1,7 @@
-"""``agentrust``: run an agent as a recorded run, and verify a run's bundle."""
+"""``agentrust``: run an agent as a recorded run, and verify a run's bundle.
+
+``agentrust <agent> [its arguments]`` records an agent with no setup
+(agentrust_runtime.launch); the commands below give full control."""
 
 from __future__ import annotations
 
@@ -113,7 +116,15 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
                        help="a requester public key (JWK file) to require; repeatable")
 
-    args = parser.parse_args(argv)
+    given = sys.argv[1:] if argv is None else list(argv)
+    if given and given[0] not in sub.choices and given[0] not in ("-h", "--help"):
+        from agentrust_runtime.launch import launch
+
+        try:
+            return launch(given)
+        except KeyboardInterrupt:  # Ctrl-C before or after the agent ran
+            return 130
+    args = parser.parse_args(given)
     try:
         if args.command == "run":
             return _run(args)

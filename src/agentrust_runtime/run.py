@@ -583,10 +583,12 @@ def run_agent(
     name: str | None = None,
     delegate: Mapping[str, str] | None = None,
     approvals: Approvals | None = None,
+    on_start: Callable[[pathlib.Path], None] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
-    run an edge stopped (approvals: too many denials) ends blocked."""
+    run an edge stopped (approvals: too many denials) ends blocked. *on_start* is
+    called with the run directory once the edges are up, before the agent starts."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
@@ -608,6 +610,8 @@ def run_agent(
                 recorded.stop_agent()
 
         try:
+            if on_start is not None:
+                on_start(recorded.directory)
             exit_code, outcome, returned = _run_agent(
                 command, {**os.environ, **recorded.env}, started)
             # An edge asks to stop before it answers the agent, so by now every
