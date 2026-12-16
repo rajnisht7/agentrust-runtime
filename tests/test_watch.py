@@ -200,3 +200,40 @@ def test_a_run_is_refused_where_the_watch_cannot_run(place, monkeypatch):
     monkeypatch.setattr(watch_module.sys, "platform", "darwin")
     with pytest.raises(RunError, match="cannot watch the agent: the watch runs on Linux only"):
         _run(place, ["true"])
+
+
+def test_the_agents_own_files_and_repeats(place, tmp_path):
+    own = place["home"] / ".agentconf"
+    own.mkdir()
+    result = run_agent(TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, f"""
+        with open({str(own / "state.json")!r}, "w") as f: f.write("{{}}")
+        for _ in range(3):
+            open("notes.txt").read()
+    """), runs_dir=place["runs"], watch=Watch(place["work"], [own]))
+    c = _commit(result)
+    entries = _entries(result)
+    [state] = [e for e in entries if e["target"] == c.bytes(str(own / "state.json").encode())]
+    assert state["place"] == "agent"
+    assert not [f for f in result.report["signals"] if f["signal"] == "outside_change"]
+    reads = [e for e in entries if e["op"] == "read"
+             and e["target"] == c.bytes(str(place["work"] / "notes.txt").encode())]
+    assert [e["count"] for e in reads] == [3]  # one entry, three calls
+
+
+def test_a_stop_from_outside_reaches_the_agent(place, tmp_path):
+    watch = Watch(place["work"])
+    argv, fds = watch.command(_agent(tmp_path, "import time; time.sleep(60)"), dict(os.environ))
+    launcher = subprocess.Popen(argv, pass_fds=fds)
+    watch.started()
+    deadline = time.monotonic() + 10
+    while watch.agent_pid is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    got: list[int] = []
+    waiting = threading.Thread(target=lambda: got.append(watch.wait()))
+    waiting.start()
+    launcher.terminate()  # passed on to the agent
+    waiting.join(10)
+    assert got == [-signal.SIGTERM]
+    assert launcher.wait(10) == 0
+    watch.close()

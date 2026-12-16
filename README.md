@@ -68,6 +68,39 @@ found with the shims left out, so a shim never runs itself; an agent that starts
 a tracked program inside its own run gets the program as it is, recorded once.
 `untrack` removes only shims AgenTrust made.
 
+## What the agent did on the machine
+
+`agentrust <agent>` watches what the agent does on this machine (Linux; `--no-watch`
+leaves it out; `agentrust run --watch` asks for it). Every program the agent and
+the processes it starts run, with its arguments, every file they read, write,
+create, delete, rename or make a folder for, and every address they connect or
+send to is recorded, signed by the run's `watch` edge as `activity` blocks.
+`run_start` says the run was watched, and commits to the work folder (the folder
+the agent started in).
+
+- **How:** each such call pauses for the watch launcher, the agent's parent,
+  which records it and lets it go on (seccomp user notification). Nothing is
+  refused or confined, and no privileges are needed.
+- **Where each target is:** the watch labels it as it signs it, because a
+  commitment cannot be read: `work`, `agent` (its own settings and login, such
+  as `~/.claude` or `~/.codex`), `private` (keys, credentials, keyrings, browser
+  profiles, `.env` files), `home`, `temp`, `system`, `device` or `other`; an
+  address is `edge` (the run's own), `local`, `dns` or `internet`.
+- **What it flags (info):** a private place read (`private_read`), a change
+  outside the work folder, temporary places and the agent's own files
+  (`outside_change`), an address on the internet (`network_out`). A run that
+  says it was watched with nothing from the watch is hard (`watch_missing`).
+- **What it costs the agent:** it runs with `no_new_privs`, so `sudo` and other
+  setuid programs cannot raise its privileges; io_uring is refused, since its
+  requests would pass unwatched; an agent that installs a seccomp listener of
+  its own cannot.
+- **Limits:** a path or address is read from the agent's memory while its call
+  waits, so another thread of a hostile agent could change it in between: the
+  record is evidence of what a normal agent did, not proof against a hostile
+  one. In the quick tier the agent runs as you and could reach the run's files.
+  Links, permission changes and truncation are not watched. A process the agent
+  leaves running keeps working after the run; what it does then is not recorded.
+
 ## Running an agent
 
 ```
