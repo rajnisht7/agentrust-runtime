@@ -485,10 +485,17 @@ Recorded, streamed or not:
   OpenRouter, Groq, Together, LiteLLM, Azure OpenAI and most OpenAI-compatible
   servers also speak. A stream holds everything from the first tool call, and
   `[DONE]`.
+- OpenAI Responses (`POST .../responses`), which Codex CLI and newer OpenAI SDK
+  code speak (Groq too). Items the client runs (`function_call`,
+  `custom_tool_call`, `local_shell_call`, `computer_call`) are its actions;
+  items the provider ran (web search, code interpreter, MCP, ...) are recorded as
+  the provider's. A stream holds everything from the first item the client runs,
+  and its end. Approvals do not cover this format yet: a run with `--approvals`
+  refuses Responses calls, rather than letting their actions through unasked.
 
 The format comes from the path, so a server under a path prefix works. Other
-requests pass through unrecorded. Other wire formats (such as OpenAI's Responses
-API) are adapters on the same core (`model_gateway/observe.py`).
+requests pass through unrecorded. Other wire formats are adapters on the same
+core (`model_gateway/observe.py`).
 
 The run file is written by the wrapper; its format is in
 `agentrust_trace.edge.load_run_file`.

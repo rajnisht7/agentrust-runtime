@@ -45,6 +45,7 @@ from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
 from agentrust_runtime.model_gateway.observe import event_fields as _fields
 from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
+from agentrust_runtime.model_gateway.responses import ResponsesAdapter
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -56,8 +57,9 @@ Send = Callable[[bytes], Awaitable[tuple[int, bytes]]]
 ADAPTERS: tuple[tuple[str, Adapter], ...] = (
     ("/v1/messages", MessagesAdapter()),
     ("/chat/completions", ChatCompletionsAdapter()),
+    ("/responses", ResponsesAdapter()),
 )
-PROVIDERS = tuple(adapter.name for _, adapter in ADAPTERS)
+PROVIDERS = tuple(dict.fromkeys(adapter.name for _, adapter in ADAPTERS))
 #: The key of the bare upstream, for every path without a provider prefix.
 DEFAULT = "*"
 
@@ -165,6 +167,9 @@ def create_app(
         if gate is not None and adapter is not None:
             if gate.stopped is not None:
                 return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
+            if isinstance(adapter, ResponsesAdapter):
+                return _error(400, "this run holds each action for a person, and approvals "
+                              "do not cover the OpenAI Responses API yet", retry=False)
             provider = adapter.provider_tools(body)
             if provider:
                 return _error(400, "every action in this run needs a person's approval, and "
