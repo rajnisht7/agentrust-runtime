@@ -1323,3 +1323,29 @@ def test_what_a_watched_agent_did_is_shown(page: Any, tmp_path: pathlib.Path,
     finally:
         stop()
     assert page.problems == []
+
+
+def test_which_action_a_program_ran_for_is_shown(page: Any, setup: dict[str, Any],
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under approvals, the program that ran the approved Bash command is shown as
+    a tool run for it, and a tool run no action asked for is flagged."""
+    from agentrust_runtime.watch import unavailable
+    from tests.fake_model import BASH
+    from tests.test_programs import _agent_run
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    result, _ = _agent_run(setup, monkeypatch, True, also="touch extra")
+    url, stop = serve(create_app(result.directory.parent, poll=0.1))
+    try:
+        page.goto(f"{url}/#run={result.directory.name}")
+        _status(page, result.directory.name)
+        page.get_by_test_id("machine-open").click()
+        programs = page.get_by_test_id("machine-programs")
+        sync_api.expect(programs.get_by_test_id("machine-tool-run")).to_have_count(2)
+        sync_api.expect(programs.get_by_test_id("machine-ran-for")).to_have_text(
+            f"ran for Bash: {BASH}")
+        sync_api.expect(programs.get_by_test_id("machine-flag")).to_have_text(
+            "no approved action asked for this")
+    finally:
+        stop()

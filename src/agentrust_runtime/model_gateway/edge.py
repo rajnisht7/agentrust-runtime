@@ -16,6 +16,7 @@ from agentrust_trace.edge import (
     open_edge,
 )
 
+from agentrust_runtime.model_gateway.commands import commands
 from agentrust_runtime.model_gateway.observe import Observation
 
 _MAX_SAFE = 2**53 - 1
@@ -85,7 +86,16 @@ class ModelEdge:
                 name, hashed = identifier(tool.name)
                 if hashed:
                     provenance[f"/body/requested_tools/{i}/tool"] = "derived"
-                body["requested_tools"].append({"tool": name, "args": self._args(tool.args)})
+                action: dict[str, Any] = {"tool": name, "args": self._args(tool.args)}
+                if tool.client:
+                    lines, opaque = commands(tool.name, tool.args)
+                    if lines:
+                        action["commands"] = [
+                            self._commit.bytes(line.encode("utf-8", "surrogatepass"))
+                            for line in lines]
+                    if opaque:
+                        action["opaque"] = True
+                body["requested_tools"].append(action)
         if seen.returned:
             # Under the run's key, as cMCP commits a result: equal text, equal commitment.
             body["returned"] = [self._commit.bytes(t.encode("utf-8", "surrogatepass"))

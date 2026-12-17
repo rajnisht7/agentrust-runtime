@@ -94,6 +94,25 @@ the agent started in).
   outside the work folder, temporary places and the agent's own files
   (`outside_change`), an address on the internet (`network_out`). A run that
   says it was watched with nothing from the watch is hard (`watch_missing`).
+- **Which action a program ran for:** the model gateway signs the shell
+  commands each action asks for (`commands`: Claude Code's `Bash` `command`,
+  Codex's `exec_command` `cmd`, and in Codex's code mode each
+  `tools.exec_command({cmd: "..."})` whose `cmd` is a string literal; `opaque`
+  when it could not read one). The watch signs the command each shell runs
+  (`sh -c`), unwrapped from Claude Code's wrapper around its Bash tool, and marks
+  a **tool run**: that wrapper, or a shell Codex's sandbox starts. Both commit
+  under the run's key, so equal commitments relate a program to its action; the
+  dashboard shows "ran for Bash: <command>".
+- **Approved X, Y ran (with `--approvals`):** a tool run whose process ran no
+  allowed action's command (approved by a person, or an exception) is hard
+  (`unapproved_program`); info instead (`program_unlinked`) when an allowed
+  action was `opaque`, since it may have asked for that command. An allowed
+  action's command that no program ran is info (`action_not_seen`). Commands
+  are matched, not counted: one approval covers every program that ran it.
+  Programs not in a known tool-run form are the agent's own and not judged (a
+  shell Claude Code starts for its snapshot, `rg`, Codex's own setup), so an
+  agent that runs a command outside its usual form is not caught by this; nor a
+  Codex command run with its sandbox off.
 - **What it costs the agent:** it runs with `no_new_privs`, so `sudo` and other
   setuid programs cannot raise its privileges; io_uring is refused, since its
   requests would pass unwatched; an agent that installs a seccomp listener of

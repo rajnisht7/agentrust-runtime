@@ -13,6 +13,7 @@ export interface Fact {
   signal?: string;
   target?: string;
   op?: string;
+  process?: number;
 }
 
 export interface Entry {
@@ -25,6 +26,9 @@ export interface Entry {
   process: number;
   /** A program's arguments, when kept. */
   argv?: string[] | null;
+  /** The command line a shell ran (commitment), and whether it was a tool run. */
+  command?: string;
+  toolRun?: boolean;
   parent?: number;
   to?: string;
   toText?: string | null;
@@ -39,6 +43,12 @@ export interface Process {
   /** The programs it ran, in order (a process may exec more than once). */
   runs: Entry[];
   children: number[];
+  /** It ran a tool, in a form the watch knows for the agent. */
+  toolRun: boolean;
+  /** The actions whose command one of its programs ran: tool and command text. */
+  ranFor: { tool: string; text: string | null }[];
+  /** The facts the record's signals state about this process. */
+  flags: string[];
 }
 
 export interface Group {
@@ -63,6 +73,7 @@ export const NET_PLACES = ["internet", "local", "dns", "edge"];
 /** Places shown folded, as counts, until opened. */
 export const FOLDED = new Set(["system", "device", "agent", "edge"]);
 const SIGNALS = new Set(["private_read", "outside_change", "network_out"]);
+const PROCESS_SIGNALS = new Set(["unapproved_program", "program_unlinked"]);
 
 const decoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -94,6 +105,23 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
       flagged.set(f.target, [...new Set([...(flagged.get(f.target) ?? []), f.signal])]);
     }
   }
+  const byProcess = new Map<number, string[]>();
+  for (const f of facts) {
+    if (f.signal && PROCESS_SIGNALS.has(f.signal) && typeof f.process === "number") {
+      byProcess.set(f.process, [...new Set([...(byProcess.get(f.process) ?? []), f.signal])]);
+    }
+  }
+  // An action's commands, by commitment: equal commitments, the same command.
+  const asked = new Map<string, Set<string>>();
+  for (const b of blocks) {
+    if (b.edge !== "model-gateway" || b.kind !== "model_call") continue;
+    for (const action of (b.body?.requested_tools ?? []) as Record<string, any>[]) {
+      for (const command of (action.commands ?? []) as unknown[]) {
+        if (typeof command !== "string") continue;
+        asked.set(command, new Set([...(asked.get(command) ?? []), String(action.tool)]));
+      }
+    }
+  }
   // Batches repeat an entry for calls after the first batch: one entry each.
   const merged = new Map<string, Entry>();
   let calls = 0;
@@ -101,7 +129,8 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
     for (const e of (b.body?.entries ?? []) as Record<string, any>[]) {
       const count = typeof e.count === "number" ? e.count : 1;
       calls += count;
-      const key = JSON.stringify([e.op, e.target, e.argv ?? null, e.to ?? null, e.process]);
+      const key = JSON.stringify([e.op, e.target, e.argv ?? null, e.to ?? null, e.process,
+                                  e.command ?? null, e.tool_run === true]);
       const known = merged.get(key);
       if (known) {
         known.count += count;
@@ -112,6 +141,8 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
         text: textOf(kept, e.target), count, at: typeof e.at === "number" ? e.at : 0,
         process: Number(e.process),
         ...(e.op === "exec" ? { argv: argvOf(kept, e.argv) } : {}),
+        ...(typeof e.command === "string" ? { command: e.command } : {}),
+        ...(e.tool_run === true ? { toolRun: true } : {}),
         ...(typeof e.parent === "number" ? { parent: e.parent } : {}),
         ...(e.op === "rename" ? { to: String(e.to), toText: textOf(kept, e.to), toPlace: String(e.to_place) } : {}),
         flags: [...(flagged.get(String(e.target)) ?? [])],
@@ -123,7 +154,7 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
   const processOf = (n: number): Process => {
     let p = processes.get(n);
     if (!p) {
-      p = { number: n, runs: [], children: [] };
+      p = { number: n, runs: [], children: [], toolRun: false, ranFor: [], flags: byProcess.get(n) ?? [] };
       processes.set(n, p);
     }
     return p;
@@ -132,6 +163,10 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
     const p = processOf(e.process);
     if (e.op === "exec") {
       p.runs.push(e);
+      p.toolRun ||= e.toolRun === true;
+      for (const tool of e.command !== undefined ? asked.get(e.command) ?? [] : []) {
+        if (!p.ranFor.some((r) => r.tool === tool)) p.ranFor.push({ tool, text: textOf(kept, e.command) });
+      }
       if (e.parent !== undefined && p.parent === undefined && e.parent !== e.process) {
         p.parent = e.parent;
         processOf(e.parent).children.push(e.process);

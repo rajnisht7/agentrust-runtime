@@ -15,6 +15,8 @@ const PLACE_WORD: Record<string, string> = {
 const FLAG_WORD: Record<string, string> = {
   private_read: "private read", outside_change: "change outside the work folder",
   network_out: "on the internet",
+  unapproved_program: "no approved action asked for this",
+  program_unlinked: "no action's command matches (one could not be read)",
 };
 
 function Name({ text, commitment }: { text: string | null; commitment: string }) {
@@ -102,6 +104,13 @@ function Tree({ view, number }: { view: MachineView; number: number }) {
               {r.argv && r.argv.length > 1 && <Args text={r.argv.slice(1).join(" ")} />}
             </span>))
         : <span className="text-neutral-500">(started by a fork; ran nothing new)</span>}
+      {p.toolRun && (
+        <span className="ml-1 rounded bg-sky-100 px-1 text-[10px] text-sky-800 dark:bg-sky-900 dark:text-sky-200"
+              data-testid="machine-tool-run">tool run</span>)}
+      {p.ranFor.map((r) => (
+        <span key={r.tool} className="ml-2 text-neutral-500" data-testid="machine-ran-for">
+          ran for {r.tool}{r.text !== null && <>: <span className="font-mono">{r.text}</span></>}</span>))}
+      <Flags flags={p.flags} />
       {p.children.length > 0 && (
         <ul className="ml-4 border-l border-neutral-200 pl-2 dark:border-neutral-800">
           {p.children.map((c) => <Tree key={c} view={view} number={c} />)}

@@ -19,7 +19,9 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import select
+import shlex
 import signal
 import sys
 import threading
@@ -38,6 +40,46 @@ MECHANISM = "linux-seccomp"
 BATCH = 512
 #: A batch is signed this many seconds after its first entry, at the latest.
 BATCH_SECONDS = 2.0
+#: Programs whose ``-c`` argument is a command line.
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh"})
+#: Claude Code runs its Bash tool's command as ``eval <command, quoted>`` at the
+#: end of its own wrapper.
+_CLAUDE_TOOL = re.compile(
+    r"(?:\A|\A.*? && )eval (.+) < /dev/null && pwd -P >\| \S*claude-\w+-cwd\Z", re.S)
+#: Codex runs a tool's command in a shell its sandbox starts, which runs as this.
+_CODEX_SANDBOX = "codex-linux-sandbox"
+
+
+def shell_command(target: str, argv: list[Any]) -> str | None:
+    """The command line *argv*, run as *target*, gives a shell with ``-c``."""
+    if os.path.basename(target) not in SHELLS or not all(isinstance(a, str) for a in argv):
+        return None
+    given, i = False, 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+        elif arg == "--":
+            i += 1
+            break
+        elif len(arg) > 1 and arg[0] in "-+":
+            given = given or (arg[0] == "-" and arg[1] != "-" and "c" in arg[1:])
+            i += 1
+        else:
+            break
+    return argv[i] if given and i < len(argv) else None
+
+
+def claude_tool(command: str) -> str | None:
+    """The command of Claude Code's Bash tool that *command* runs, if it is
+    Claude Code's wrapper around one."""
+    m = _CLAUDE_TOOL.match(command)
+    if m is None:
+        return None
+    try:
+        return " ".join(shlex.split(m.group(1)))
+    except ValueError:
+        return None
 
 
 def unavailable() -> str | None:
@@ -68,6 +110,8 @@ class Watch:
         self._committer: Committer | None = None
         self._commitments: dict[str, str] = {}
         self._processes: dict[int, int] = {}  # pid: its number
+        self._ran_as: dict[int, str] = {}  # number: the name its last program ran as
+        self._parents: dict[int, int] = {}  # number: its parent's
         self._batch: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._since = 0.0
         self._lock = threading.Lock()
@@ -210,11 +254,13 @@ class Watch:
             entry: dict[str, Any] = {"op": op, "target": self._commit(target), "place": place,
                                      "process": process}
             if op == "exec":
-                entry["argv"] = self._commit(json.dumps(event.get("argv", []),
-                                                        ensure_ascii=False))
+                argv = event.get("argv", [])
+                entry["argv"] = self._commit(json.dumps(argv, ensure_ascii=False))
                 parent = self._processes.get(event.get("ppid", -1))
                 if parent is not None:
                     entry["parent"] = parent
+                    self._parents.setdefault(process, parent)
+                entry.update(self._tool_run(process, target, argv))
             if op == "rename":
                 entry["to"] = self._commit(str(event.get("to", "")))
                 entry["to_place"] = event.get("to_place")
@@ -231,6 +277,23 @@ class Watch:
             self._batch[key] = {**entry, "count": 1, "at": at}
             if len(self._batch) >= BATCH:
                 self._sign()
+
+    def _tool_run(self, process: int, target: str, argv: Any) -> dict[str, Any]:
+        """``command`` and ``tool_run`` of an exec, and what the process runs as."""
+        if isinstance(argv, list) and argv and isinstance(argv[0], str):
+            self._ran_as[process] = os.path.basename(argv[0])
+        command = shell_command(target, argv) if isinstance(argv, list) else None
+        if command is None:
+            return {}
+        tool = claude_tool(command)
+        if tool is not None:
+            return {"command": self._commit(tool), "tool_run": True}
+        parent = self._parents.get(process)
+        if parent is not None and self._ran_as.get(parent) == _CODEX_SANDBOX:
+            # The shell Codex's sandbox starts for a tool; shells it starts in turn are
+            # the command's own.
+            return {"command": self._commit(command), "tool_run": True}
+        return {"command": self._commit(command)}
 
     def _commit(self, text: str) -> str:
         assert self._committer is not None

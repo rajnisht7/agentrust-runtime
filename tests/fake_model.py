@@ -22,6 +22,8 @@ no provider is called. Scripts:
                         worker a task, then, given its result, answers quoting it
     fake-agent          a tool-use loop: asks for the request's weather tool, then,
                         given its tool_result, answers quoting it
+    fake-bash           a Bash tool_use (Claude Code's shell tool) running BASH; given
+                        tool results, text quoting them
     anything else       echoed as the model, with one text block
 """
 
@@ -37,6 +39,8 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 TOOL_INPUT = {"city": "Paris", "days": 3}
+#: The command fake-bash asks its Bash tool to run.
+BASH = "printf '%s\\n' \"it's a b\" | wc -l"
 #: The ways any fake proposes when offered the gateway's tool for them.
 PROPOSE = "agentrust_propose_paths"
 WAYS = [{"title": "Use the forecast", "plan": "1. Call get_forecast for Paris.\n2. Summarise it.",
@@ -119,6 +123,9 @@ def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str,
         return _agent_turn(params or {})
     if model == "fake-delegator":
         return _delegator_turn(params)
+    if model == "fake-bash":
+        return _answered(params) or [{"type": "tool_use", "id": "toolu_bash", "name": "Bash",
+                                      "input": {"command": BASH}}]
     if model in ("fake-tool", "fake-two-tools", "fake-bad-ways"):
         answered = _answered(params or {})
         if answered is not None:

@@ -57,6 +57,40 @@ describe("machineView", () => {
   });
 });
 
+describe("machineView, programs and actions", () => {
+  it("links a process to the actions whose command it ran, and flags the ones no action asked for", () => {
+    const kept = new Map([[c(60), bytes("ls -la")]]);
+    const ask: Block = { edge: "model-gateway", kind: "model_call", body: { requested_tools: [
+      { tool: "Bash", args: c(5), commands: [c(60)] }, { tool: "exec", args: c(6), commands: [c(60), c(64)] },
+      { tool: "Read", args: c(7) }] } };
+    const v = machineView([
+      start, ask,
+      batch(e("exec", 10, "system", { argv: c(11) }),
+            e("exec", 12, "system", { argv: c(13), process: 2, parent: 1, command: c(63), tool_run: true }),
+            e("exec", 12, "system", { argv: c(14), process: 2, parent: 1, command: c(60) }),
+            e("exec", 12, "system", { argv: c(17), process: 2, parent: 1, command: c(64) }),
+            e("exec", 12, "system", { argv: c(15), process: 3, parent: 1, command: c(61), tool_run: true }),
+            e("exec", 12, "system", { argv: c(16), process: 4, parent: 1, command: c(62) })),
+      { edge: "cmcp", kind: "model_call", body: { requested_tools: [{ tool: "Evil", commands: [c(62)] }] } },
+    ], [{ signal: "unapproved_program", process: 3 }, { signal: "program_unlinked", process: 3 },
+        { signal: "loop", process: 4 }], kept)!;
+    const of = (n: number) => v.processes.find((p) => p.number === n)!;
+    expect(of(1)).toMatchObject({ toolRun: false, ranFor: [], flags: [] });
+    expect(of(2)).toMatchObject({ toolRun: true, ranFor: [{ tool: "Bash", text: "ls -la" }, { tool: "exec", text: "ls -la" }], flags: [] });
+    expect(of(2).runs.map((r) => [r.command, r.toolRun])).toEqual(
+      [[c(63), true], [c(60), undefined], [c(64), undefined]]);
+    expect(of(3)).toMatchObject({ toolRun: true, ranFor: [], flags: ["unapproved_program", "program_unlinked"] });
+    expect(of(4)).toMatchObject({ toolRun: false, ranFor: [], flags: [] });
+  });
+
+  it("keeps a program's runs apart when only their command differs", () => {
+    const v = machineView([start, batch(
+      e("exec", 12, "system", { argv: c(13), process: 2, command: c(60) }),
+      e("exec", 12, "system", { argv: c(13), process: 2, command: c(61), tool_run: true }))], [], new Map())!;
+    expect(v.processes[0]!.runs.map((r) => r.command)).toEqual([c(60), c(61)]);
+  });
+});
+
 describe("batchSummary", () => {
   it("counts calls, programs, changes and connections", () => {
     expect(batchSummary({ entries: [e("exec", 1, "system", { argv: c(2) }), e("read", 3, "work", { count: 4 }),
