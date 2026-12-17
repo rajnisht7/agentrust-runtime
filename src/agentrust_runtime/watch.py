@@ -38,6 +38,8 @@ from agentrust_runtime import watch_launcher
 MECHANISM = "linux-seccomp"
 #: The most entries in one activity block.
 BATCH = 512
+#: How long a call that breaks a restriction waits for a person before it is refused.
+HOLD_SECONDS = 10.0
 #: A batch is signed this many seconds after its first entry, at the latest.
 BATCH_SECONDS = 2.0
 #: Programs whose ``-c`` argument is a command line.
@@ -103,9 +105,18 @@ class Watch:
     arguments and process is one entry, with the time of its first call and how
     many calls there were; processes are numbered in the order first seen."""
 
-    def __init__(self, area: pathlib.Path, own: Iterable[pathlib.Path] = ()) -> None:
+    def __init__(self, area: pathlib.Path, own: Iterable[pathlib.Path] = (),
+                 guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS) -> None:
+        """*area*, the work folder; *own*, the agent's own files; *guard*, the
+        run's controls (its rules file, the requester's key), which the agent may
+        not change; *hold_seconds*, how long a call that breaks a restriction
+        waits for a person (govern)."""
         self.area = area.resolve()
         self.own = [p.expanduser().resolve() for p in own]
+        self.guard = [p.expanduser().resolve() for p in guard]
+        self.hold_seconds = hold_seconds
+        self._rules: list[dict[str, Any]] = []
+        self._asks: pathlib.Path | None = None
         self._edge: LiveEdge | None = None
         self._committer: Committer | None = None
         self._commitments: dict[str, str] = {}
@@ -125,6 +136,21 @@ class Watch:
         #: The agent's own process id, once the launcher has said; and set once it ended.
         self.agent_pid: int | None = None
         self.ended = threading.Event()
+
+    def govern(self, restrict: Iterable[tuple[int, str, str, str]], asks: pathlib.Path) -> None:
+        """Hold each call that breaks a restriction, (rule, kind, pattern, words)
+        of the contract's controls, of kind path, host or program, and ask in
+        the run's answers file *asks*, which the agent may not change either."""
+        for rule, kind, pattern, words in restrict:
+            if kind not in ("path", "host", "program"):
+                continue
+            if kind == "path":
+                if pattern.startswith("~"):
+                    pattern = os.path.expanduser(pattern)
+                elif not pattern.startswith(("/", "*")):
+                    pattern = str(self.area / pattern)
+            self._rules.append({"rule": rule, "kind": kind, "pattern": pattern, "words": words})
+        self._asks = asks.resolve()
 
     def open(self, edge: LiveEdge, committer: Committer) -> None:
         """Sign on *edge*, committing with *committer*, from now on."""
@@ -149,7 +175,10 @@ class Watch:
                   "home": str(pathlib.Path.home().resolve()), "area": str(self.area),
                   "own": [str(p) for p in self.own],
                   "temp": [env["XDG_RUNTIME_DIR"]] if env.get("XDG_RUNTIME_DIR") else [],
-                  "edges": edges}
+                  "edges": edges,
+                  "guard": [str(p) for p in (*self.guard, *([self._asks] if self._asks else []))],
+                  "rules": self._rules, "hold_seconds": self.hold_seconds,
+                  "asks": str(self._asks) if self._asks else None}
         launcher = pathlib.Path(watch_launcher.__file__).resolve()
         argv = [sys.executable, "-I", str(launcher), json.dumps(config), "--", *command]
         return argv, (events_write, status_write)
@@ -264,7 +293,14 @@ class Watch:
             if op == "rename":
                 entry["to"] = self._commit(str(event.get("to", "")))
                 entry["to_place"] = event.get("to_place")
-            key = tuple(sorted(entry.items()))
+            held = event.get("held")
+            if (isinstance(held, dict) and held.get("decision") in ("refused", "allowed")
+                    and isinstance(held.get("by"), str)):
+                entry["held"] = {"decision": held["decision"], "by": held["by"],
+                                 **({"rule": held["rule"]} if type(held.get("rule")) is int
+                                    else {})}
+            key = tuple(sorted((k, json.dumps(v, sort_keys=True) if isinstance(v, dict) else v)
+                               for k, v in entry.items()))
             known = self._batch.get(key)
             if known is not None:
                 known["count"] += 1

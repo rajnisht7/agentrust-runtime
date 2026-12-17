@@ -7,8 +7,13 @@ process reading another's memory (Yama ``ptrace_scope`` 1). It
    agent, and of every process it starts, pauses for this process (seccomp user
    notification, after ``no_new_privs``, which the kernel requires for it);
 2. writes each such call to the events pipe as one JSON line, its target classed
-   by where it is (``_Places``), and lets the call go on. Nothing is refused,
-   but io_uring and a second ABI, through which calls would pass unwatched;
+   by where it is (``_Places``), and lets the call go on, but io_uring and a
+   second ABI, through which calls would pass unwatched. A change to the run's
+   controls (``guard``: the rules, the requester's key, the run's answers) is
+   refused at once (EACCES). A call that breaks one of the run's restrictions
+   (``rules``) is held: asked in the run's answers file (``asks``), and let go on
+   if a person allows it within ``hold_seconds``, refused otherwise; the other
+   calls go on meanwhile;
 3. passes stop signals sent from outside on to the agent (one the terminal sent
    already reached it), and never stops for them itself: a process the agent
    started could open no file without it;
@@ -46,6 +51,9 @@ _RET_ALLOW, _RET_USER_NOTIF, _RET_ERRNO = 0x7FFF0000, 0x7FC00000, 0x00050000
 _ENOSYS = 38
 _NOTIF_RECV, _NOTIF_SEND, _NOTIF_ID_VALID = 0xC0502100, 0xC0182101, 0x40082102
 _FLAG_CONTINUE = 1
+_EACCES = 13
+#: Changes a call can make to a path (refused on the run's controls).
+_CHANGES = frozenset({"write", "create", "delete", "rename", "mkdir"})
 _AT_FDCWD = -100
 _AT_EMPTY_PATH = 0x1000
 _O_ACCMODE, _O_CREAT, _O_TRUNC, _O_PATH = 0o3, 0o100, 0o1000, 0o10000000
@@ -286,9 +294,12 @@ class _Places:
         self.private = [f"{self.home}/{p}" for p in PRIVATE]
         self.temp = [*TEMP, *(str(p).rstrip("/") for p in config.get("temp", []))]
         self.edges = set(config.get("edges", []))
+        self.guard = [str(p) for p in config.get("guard", [])]
 
     def path(self, path: str) -> str:
         name = os.path.basename(path)
+        if any(path == g or _under(path, g) for g in self.guard):
+            return "controls"
         if any(_under(path, p) or path.startswith(p + ".") for p in self.own):
             return "agent"  # its files, and their siblings: ~/.claude.json.lock
         if (any(_under(path, p) for p in self.private) or name == ".env"
@@ -477,17 +488,138 @@ class _Events:
             os.close(self._fd)
 
 
-def _supervise(listener: int, arch: str, places: _Places, events: _Events) -> None:
+def glob(pattern: str, value: str) -> bool:
+    """Whether *value* is *pattern* whole, where ``*`` stands for any text
+    (agentrust_trace.signals.glob, which this file cannot import)."""
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return value == pattern
+    if not value.startswith(parts[0]) or not value.endswith(parts[-1]):
+        return False
+    at, end = len(parts[0]), len(value) - len(parts[-1])
+    if at > end:
+        return False
+    for part in parts[1:-1]:
+        found = value.find(part, at, end)
+        if found < 0:
+            return False
+        at = found + len(part)
+    return True
+
+
+def _broken(rules: list[dict[str, Any]], found: dict[str, Any]) -> dict[str, Any] | None:
+    """The first restriction *found* (a call, as an event) breaks, or None: a path
+    rule by its target (or a rename's new path), a program rule by the program's
+    path or name, a host rule by the address's host (no case)."""
+    op, target = found["op"], found["target"]
+    for rule in rules:
+        pattern, kind = rule["pattern"], rule["kind"]
+        if kind == "path" and op not in ("exec", "connect", "send") and (
+                glob(pattern, target) or (op == "rename" and glob(pattern, found["to"]))):
+            return rule
+        if kind == "program" and op == "exec" and (
+                glob(pattern, target) or glob(pattern, os.path.basename(target))):
+            return rule
+        if kind == "host" and op in ("connect", "send"):
+            host = target.rpartition(":")[0].strip("[]") if ":" in target else target
+            if glob(pattern.casefold(), host.casefold()):
+                return rule
+    return None
+
+
+class _Asks:
+    """The run's answers file (agentrust_runtime.asks, whose format this mirrors):
+    asks appended, answers read as they come."""
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        self._offset = 0
+        self.answers: dict[str, bool] = {}
+
+    def append(self, entry: dict[str, Any]) -> None:
+        if self.path is None:
+            return
+        with contextlib.suppress(OSError):
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.write(fd, (json.dumps(entry, ensure_ascii=False) + "\n").encode(
+                    "utf-8", "surrogateescape"))
+            finally:
+                os.close(fd)
+
+    def read(self) -> None:
+        if self.path is None:
+            return
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return
+        try:
+            os.lseek(fd, self._offset, os.SEEK_SET)
+            data = b""
+            while chunk := os.read(fd, 65536):
+                data += chunk
+        finally:
+            os.close(fd)
+        complete = data[: data.rfind(b"\n") + 1]
+        self._offset += len(complete)
+        for line in complete.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(entry, dict) and isinstance(entry.get("answer"), str)
+                    and isinstance(entry.get("allow"), bool)):
+                self.answers.setdefault(entry["answer"], entry["allow"])
+
+
+def _supervise(listener: int, arch: str, places: _Places, events: _Events,
+               config: dict[str, Any] | None = None) -> None:
     """Answer every paused call, writing what it does to *events*, until no
-    process that has the watch is left."""
+    process that has the watch is left. A call on the run's controls is refused;
+    one that breaks a restriction is held and asked (module docstring)."""
+    config = config or {}
     calls = _ARCHES[arch][2]
     notif, reply = ctypes.create_string_buffer(80), ctypes.create_string_buffer(24)
     ident = ctypes.c_uint64()
     poller = select.poll()
     poller.register(listener, select.POLLIN)
+    rules: list[dict[str, Any]] = list(config.get("rules", []))
+    hold = float(config.get("hold_seconds", 10))
+    asks = _Asks(config.get("asks"))
+    # Held calls by their ask: (notification id, the event, deadline).
+    held: dict[str, tuple[int, dict[str, Any], float]] = {}
+
+    def answer(nid: int, allow: bool) -> None:
+        if allow:
+            struct.pack_into("QqiI", reply, 0, nid, 0, 0, _FLAG_CONTINUE)
+        else:
+            struct.pack_into("QqiI", reply, 0, nid, 0, -_EACCES, 0)
+        _libc.ioctl(listener, _NOTIF_SEND, reply)
+
+    def settle(now: float) -> None:
+        asks.read()
+        for ask, (nid, found, until) in list(held.items()):
+            given = asks.answers.get(ask)
+            if given is None and now < until:
+                continue
+            del held[ask]
+            by = "local-user" if given is not None else "timeout"
+            answer(nid, given is True)
+            asks.append({"closed": ask, "allow": given is True, "by": by})
+            events.put({**found, "held": {"decision": "allowed" if given else "refused",
+                                          "by": by, "rule": found.pop("_rule")}})
+
     while True:
-        ready = poller.poll()
-        if ready and ready[0][1] & select.POLLHUP and not ready[0][1] & select.POLLIN:
+        ready = poller.poll(200 if held else None)
+        if held:
+            settle(time.time())
+        if not ready:
+            continue
+        if ready[0][1] & select.POLLHUP and not ready[0][1] & select.POLLIN:
+            for ask, (nid, _, _) in list(held.items()):  # their processes are gone
+                held[ask] = (nid, held[ask][1], 0.0)
+            settle(time.time())
             return  # no process with the watch is left
         ctypes.memset(notif, 0, 80)
         if _libc.ioctl(listener, _NOTIF_RECV, notif) < 0:
@@ -505,8 +637,24 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events) -> No
         ident.value = nid
         if found and _libc.ioctl(listener, _NOTIF_ID_VALID, ctypes.byref(ident)) < 0:
             found = None  # the call was abandoned while it was read
-        struct.pack_into("QqiI", reply, 0, nid, 0, 0, _FLAG_CONTINUE)
-        _libc.ioctl(listener, _NOTIF_SEND, reply)
+        if found and found["op"] in _CHANGES and "controls" in (
+                found["place"], found.get("to_place")):
+            answer(nid, False)  # the run's controls are not the agent's to change
+            events.put({**found, "pid": pid, "at": at,
+                        "held": {"decision": "refused", "by": "controls"}})
+            continue
+        rule = _broken(rules, found) if found and rules else None
+        if found and rule is not None:
+            ask = os.urandom(8).hex()
+            until = time.time() + hold
+            asks.append({"ask": ask, "edge": "watch", "call": None, "index": None,
+                         "tool": found["op"], "input": {"target": found["target"]},
+                         "held": {"rule": rule["rule"], "words": rule.get("words", ""),
+                                  "op": found["op"], "target": found["target"]},
+                         "until": round(until, 3)})
+            held[ask] = (nid, {**found, "pid": pid, "at": at, "_rule": rule["rule"]}, until)
+            continue
+        answer(nid, True)
         if found:
             events.put({**found, "pid": pid, "at": at})
 
@@ -566,7 +714,7 @@ def main(config: dict[str, Any], command: list[str]) -> None:
     supervisor = None
     if listener >= 0:
         supervisor = threading.Thread(target=_supervise, daemon=True,
-                                      args=(listener, arch, _Places(config), events))
+                                      args=(listener, arch, _Places(config), events, config))
         supervisor.start()
     code = None
     while code is None:

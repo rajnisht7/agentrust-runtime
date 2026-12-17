@@ -1480,3 +1480,61 @@ def test_a_refusal_by_the_rules_and_a_rule_made_from_the_page(page: Any, setup: 
         assert page.problems == []
     finally:
         stop()
+
+
+def test_a_held_call_is_allowed_from_the_page(page: Any, tmp_path: pathlib.Path) -> None:
+    """A watched run reads a file a rule restricts: the call waits, held, in the
+    steps; Allow lets it through, and the machine view says so."""
+    import subprocess
+    import sys
+
+    from agentrust_runtime.watch import unavailable
+    from tests.test_watch import READ_KEY, TEMPLATE, _agent
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    home, work = tmp_path / "home", tmp_path / "home" / "project"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_test").write_text("secret")
+    work.mkdir()
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    # Its own process: a run handles signals, which only a main thread may.
+    script = f"""
+import pathlib
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from agentrust_runtime import controls
+from agentrust_runtime.run import run_agent
+from agentrust_runtime.watch import Watch
+run_agent({TEMPLATE!r}, Ed25519PrivateKey.generate(),
+          {_agent(tmp_path, READ_KEY)!r}, runs_dir=pathlib.Path({str(runs)!r}),
+          model_upstream="http://127.0.0.1:9", watch=Watch(pathlib.Path.cwd(), hold_seconds=60),
+          controls=controls.for_agent("## All agents\\n- restrict path `~/.ssh/*`: keys\\n", "x"))
+"""
+    runner = subprocess.Popen([sys.executable, "-c", script], cwd=work,
+                              env={**os.environ, "HOME": str(home)})
+    url, stop = serve(create_app(runs, poll=0.1))
+    try:
+        page.goto(url + "/")
+        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("1 waiting", timeout=20000)
+        page.get_by_test_id("run-waiting").click()
+        ask = page.get_by_test_id("ask")
+        sync_api.expect(ask.get_by_test_id("ask-held")).to_contain_text(
+            f"read {home.resolve()}/.ssh/id_test", timeout=10000)
+        ask.get_by_test_id("ask-held").click()
+        sync_api.expect(page.get_by_test_id("held-detail")).to_contain_text(
+            "Rule 0: files matching `~/.ssh/*` (keys)")
+        page.get_by_test_id("detail-allow").click()
+        assert runner.wait(60) == 0
+        assert (work / "result.txt").read_text() == "read"
+        [run] = runs.iterdir()
+        page.goto(f"{url}/#run={run.name}")
+        _status(page, run.name)
+        page.get_by_test_id("machine-open").click()
+        page.get_by_test_id("machine-tab-files").click()
+        sync_api.expect(page.get_by_test_id("machine-held")).to_have_text("allowed: by you, rule 0")
+        assert page.problems == []
+    finally:
+        stop()
+        if runner.poll() is None:
+            runner.kill()

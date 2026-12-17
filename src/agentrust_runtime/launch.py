@@ -479,7 +479,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     routes = upstreams(profile, environ)
     unwatched = "--no-watch" if not options.watch else unavailable()
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
-    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own]) \
+    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem"]
+    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard) \
         if unwatched is None else None
     try:
         key, made = requester_key(config_dir(environ) / "requester.pem")

@@ -300,7 +300,8 @@ Questions and answers go through `approvals.jsonl` in the run directory (0600);
 the gateway also writes each approved action there for cMCP, before the agent
 gets it. In the quick tier the agent runs as the same user and could write an
 answer, or an approved action, there itself; what it would have to do so is an action that waits for approval
-too. An action the client runs (a shell command) is released only once
+too. A watched run (`agentrust <agent>` on Linux) closes this: the watch refuses the agent's writes to
+that file, and the record flags the attempt. An action the client runs (a shell command) is released only once
 approved, but the gateway does not see it run; the confined tier observes that.
 
 ## Handing tasks to other agents
@@ -443,7 +444,7 @@ How each rule is kept, with or without `--approvals`:
 | `restrict host` | model gateway | likewise, for an action whose `url` names the host (no case) |
 | `restrict model` | model gateway | the call is refused before it reaches the model; the agent gets an error |
 | `restrict agent` | cA2A edge | the hand-off is not made; the agent gets an error |
-| `restrict program` | the watch (later) | named in the contract and the model's instructions |
+| `restrict path`, `host`, `program` | the watch too | when the run is watched, any call that breaks one (opening a file, connecting, running a program; not only tool actions) is held: it waits on the dashboard as **Held**, with **Allow** and **Deny**, and is refused (the agent gets "permission denied") unless you allow it within 10 seconds. The watch sees addresses, not host names: a host rule there matches the address connected to |
 | `prefer` | model gateway | added, with a list of what is restricted, to every model call's instructions (advice) |
 
 After `limit` refusals the run is stopped and ends `blocked`. A provider-run
@@ -451,6 +452,12 @@ tool (one that runs at the provider) a rule names is refused with the request,
 since nothing could refuse it once it ran. What an action could do that its
 arguments do not show (a command built at run time, a file opened by a
 script) is not matched.
+
+When the run is watched, the agent may not change its own controls: a write,
+delete or rename of `controls.md`, the requester key or the run's answers file
+(`approvals.jsonl`) is refused, and the record flags the attempt
+(`controls_tampered`, hard). So an agent running as you cannot loosen its rules
+or answer its own approvals.
 
 The contract signs the rules: a tool, model or agent by its pattern, anything
 else by a salted commitment, and the text added to each call by a commitment;

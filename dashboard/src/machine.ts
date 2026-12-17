@@ -35,6 +35,8 @@ export interface Entry {
   toPlace?: string;
   /** The facts the record's signals state about this entry. */
   flags: string[];
+  /** The watch held the call: refused (it did not happen) or allowed, by whom, and the rule. */
+  held?: { decision: string; by: string; rule?: number };
 }
 
 export interface Process {
@@ -68,7 +70,7 @@ export interface MachineView {
 }
 
 /** Path places, in the order shown; system and device reads are many and dull. */
-export const FILE_PLACES = ["private", "work", "home", "other", "agent", "temp", "system", "device"];
+export const FILE_PLACES = ["controls", "private", "work", "home", "other", "agent", "temp", "system", "device"];
 export const NET_PLACES = ["internet", "local", "dns", "edge"];
 /** Places shown folded, as counts, until opened. */
 export const FOLDED = new Set(["system", "device", "agent", "edge"]);
@@ -130,7 +132,7 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
       const count = typeof e.count === "number" ? e.count : 1;
       calls += count;
       const key = JSON.stringify([e.op, e.target, e.argv ?? null, e.to ?? null, e.process,
-                                  e.command ?? null, e.tool_run === true]);
+                                  e.command ?? null, e.tool_run === true, e.held ?? null]);
       const known = merged.get(key);
       if (known) {
         known.count += count;
@@ -145,6 +147,7 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
         ...(e.tool_run === true ? { toolRun: true } : {}),
         ...(typeof e.parent === "number" ? { parent: e.parent } : {}),
         ...(e.op === "rename" ? { to: String(e.to), toText: textOf(kept, e.to), toPlace: String(e.to_place) } : {}),
+        ...(e.held && typeof e.held === "object" ? { held: e.held } : {}),
         flags: [...(flagged.get(String(e.target)) ?? [])],
       });
     }

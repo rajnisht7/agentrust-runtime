@@ -99,3 +99,24 @@ describe("batchSummary", () => {
     expect(batchSummary({ entries: [e("read", 3, "work")] })).toBe("on the machine: 1 call");
   });
 });
+
+describe("held calls", () => {
+  it("keeps a held call apart from the same call let through, and words it", async () => {
+    const { heldWords } = await import("../src/MachinePanel");
+    const view = machineView([
+      start,
+      batch(e("read", 20, "private", { held: { decision: "refused", by: "timeout", rule: 0 } }),
+            e("read", 20, "private"),
+            e("write", 22, "controls", { held: { decision: "refused", by: "controls" } })),
+    ], [], new Map())!;
+    const all = view.files.flatMap((g) => g.entries);
+    const reads = all.filter((x) => x.op === "read");
+    expect(reads.map((x) => x.held ?? null)).toEqual([{ decision: "refused", by: "timeout", rule: 0 }, null]);
+    expect(heldWords(reads[0]!.held)).toBe("refused (it did not happen): no answer in time, rule 0");
+    expect(heldWords({ decision: "allowed", by: "local-user", rule: 2 })).toBe("allowed: by you, rule 2");
+    expect(view.files[0]!.place).toBe("controls");  // shown first
+    expect(heldWords(all.find((x) => x.place === "controls")!.held))
+      .toBe("refused (it did not happen): by the watch itself");
+    expect(heldWords(undefined)).toBeNull();
+  });
+});

@@ -25,6 +25,8 @@ export interface Ask {
   /** A use of what a person revoked, held by the edge that enforces it. */
   authority?: { kind: string; name: string };
   edge?: string;
+  /** A call the watch holds because it breaks a rule of the run's controls. */
+  held?: { rule: number; words: string; op: string; target: string };
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */

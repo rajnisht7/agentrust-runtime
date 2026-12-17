@@ -407,6 +407,14 @@ class RecordedRun:
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
         # Every run: a person may revoke what the agent may do, with or without approvals.
         asks.create(directory / asks.ASKS)
+        if watch is not None:
+            # The watch holds what breaks a restriction, and keeps the agent off
+            # the run's answers (with or without controls).
+            from agentrust_runtime.model_gateway.restrict import Restriction
+
+            watch.govern(((n, r.kind, r.pattern, Restriction(r.kind, r.pattern, r.reason).words())
+                          for n, r in enumerate(controls.restrict if controls else ())),
+                         directory / asks.ASKS)
         if self._gate_rules is not None:
             _write(directory / APPROVALS_RULES, json.dumps(self._gate_rules) + "\n", 0o600)
         if self._controls_kept is not None:

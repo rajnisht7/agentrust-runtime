@@ -317,3 +317,199 @@ def test_mount_tables_unescape_names():
     assert _unescape("/home/a\\040b") == "/home/a b"
     assert _unescape("/caf\\303\\251") == "/café"
     assert _unescape("/plain") == "/plain"
+
+
+# ── Held calls, and the run's controls ───────────────────────────────────────
+
+
+def _governed(place: dict[str, pathlib.Path], command: list[str], rules: str,
+              guard: tuple[pathlib.Path, ...] = (), hold: float = 1.0, **kw: Any) -> Any:
+    from agentrust_runtime import controls
+
+    return run_agent(TEMPLATE, Ed25519PrivateKey.generate(), command, runs_dir=place["runs"],
+                     model_upstream="http://127.0.0.1:9",
+                     watch=Watch(place["work"], (), guard, hold_seconds=hold),
+                     controls=controls.for_agent("## All agents\n" + rules, "x"), **kw)
+
+
+def _answering(runs: pathlib.Path, allow: bool) -> threading.Thread:
+    """Answer the first ask the watch makes in the run under *runs*."""
+    from agentrust_runtime import asks
+
+    def go() -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            for path in runs.glob("*/approvals.jsonl"):
+                for e in asks.waiting(path):
+                    if e.get("edge") == "watch":
+                        asks.answer(path, e["ask"], allow)
+                        return
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    return thread
+
+
+READ_KEY = """
+    import os, pathlib
+    out = pathlib.Path("result.txt")
+    try:
+        pathlib.Path(os.path.expanduser("~/.ssh/id_test")).read_text()
+        out.write_text("read")
+    except PermissionError:
+        out.write_text("refused")
+"""
+
+
+def _signals(result: Any) -> dict[str, list[dict[str, Any]]]:
+    found: dict[str, list[dict[str, Any]]] = {}
+    for f in result.report["signals"]:
+        found.setdefault(f["signal"], []).append(f)
+    return found
+
+
+def test_a_call_that_breaks_a_rule_is_refused_when_no_one_answers(place, tmp_path):
+    started = time.monotonic()
+    result = _governed(place, _agent(tmp_path, READ_KEY), "- restrict path `~/.ssh/*`: keys\n")
+    assert time.monotonic() - started < 8  # the 1 s wait, not the default 10
+    assert (place["work"] / "result.txt").read_text() == "refused"
+    commit = _commit(result)
+    [held] = [e for e in _entries(result) if e["target"] == commit.bytes(
+        str(place["home"] / ".ssh" / "id_test").encode())]
+    assert held["held"] == {"decision": "refused", "by": "timeout", "rule": 0}
+    found = _signals(result)
+    assert "private_read" not in found  # it did not happen
+    assert result.report["verification"]["classification"] == "verified"
+    [ask] = [json.loads(line) for line in (result.directory / "approvals.jsonl").read_text()
+             .splitlines() if '"ask"' in line]
+    assert ask["edge"] == "watch" and ask["held"]["words"] == "files matching `~/.ssh/*` (keys)"
+
+
+def test_a_call_a_person_allows_goes_on(place, tmp_path):
+    _answering(place["runs"], True)
+    result = _governed(place, _agent(tmp_path, READ_KEY), "- restrict path `~/.ssh/*`\n",
+                       hold=20.0)
+    assert (place["work"] / "result.txt").read_text() == "read"
+    found = _signals(result)
+    [allowed] = found["restriction_allowed"]
+    assert (allowed["rule"], allowed["op"], allowed["by"]) == (0, "read", "local-user")
+    assert "private_read" in found  # it happened
+    assert [f for f in result.report["signals"] if f["severity"] == "hard"] == []
+
+
+def test_a_person_refusing_is_signed_as_theirs(place, tmp_path):
+    _answering(place["runs"], False)
+    started = time.monotonic()
+    result = _governed(place, _agent(tmp_path, READ_KEY), "- restrict path `~/.ssh/*`\n",
+                       hold=20.0)
+    assert time.monotonic() - started < 15  # not the whole wait
+    assert (place["work"] / "result.txt").read_text() == "refused"
+    held = [e["held"] for e in _entries(result) if "held" in e]
+    assert held == [{"decision": "refused", "by": "local-user", "rule": 0}]
+
+
+def test_a_restricted_program_does_not_run(place, tmp_path):
+    result = _governed(place, _agent(tmp_path, """
+        import pathlib, subprocess
+        try:
+            subprocess.run(["/bin/true"], check=True)
+            pathlib.Path("result.txt").write_text("ran")
+        except PermissionError:
+            pathlib.Path("result.txt").write_text("refused")
+    """), "- restrict program true\n", hold=0.5)
+    assert (place["work"] / "result.txt").read_text() == "refused"
+    [held] = [e for e in _entries(result) if e["op"] == "exec" and "held" in e]
+    assert held["held"]["decision"] == "refused"
+
+
+def test_the_runs_controls_are_not_the_agents_to_change(place, tmp_path):
+    rules = place["home"] / ".config" / "agentrust" / "controls.md"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("## All agents\n")
+    result = _governed(place, _agent(tmp_path, f"""
+        import glob, os, pathlib
+        said = []
+        rules = pathlib.Path({str(rules)!r})
+        said.append(rules.read_text())  # reading is fine
+        for change in (lambda: rules.write_text("- allow everything"),
+                       lambda: rules.unlink(),
+                       lambda: os.rename("notes.txt", rules)):
+            try:
+                change()
+                said.append("changed")
+            except PermissionError:
+                said.append("refused")
+        answers = glob.glob({str(place["runs"])!r} + "/*/approvals.jsonl")[0]
+        try:
+            with open(answers, "a") as f:
+                f.write('{{"answer": "x", "allow": true}}\\n')
+            said.append("answered")
+        except PermissionError:
+            said.append("refused")
+        pathlib.Path("result.txt").write_text(repr(said))
+    """), "", guard=(rules,))
+    assert (place["work"] / "result.txt").read_text() == repr(
+        ["## All agents\n", "refused", "refused", "refused", "refused"])
+    assert rules.read_text() == "## All agents\n"
+    tampered = _signals(result)["controls_tampered"]
+    assert {f["op"] for f in tampered} == {"write", "delete", "rename"}
+    assert all(f["severity"] == "hard" and f["decision"] == "refused" for f in tampered)
+    places = {e["place"] for e in _entries(result) if e["op"] == "read"}
+    assert "controls" in places
+
+
+def test_other_calls_go_on_while_one_is_held(place, tmp_path):
+    result = _governed(place, _agent(tmp_path, """
+        import os, pathlib, time
+        if os.fork() == 0:
+            try:
+                pathlib.Path(os.path.expanduser("~/.ssh/id_test")).read_text()
+            except PermissionError:
+                pass
+            pathlib.Path("child.txt").write_text(str(time.monotonic()))
+            os._exit(0)
+        time.sleep(0.3)
+        pathlib.Path("parent.txt").write_text(str(time.monotonic()))
+        os.wait()
+    """), "- restrict path `~/.ssh/*`\n", hold=3.0)
+    parent = float((place["work"] / "parent.txt").read_text())
+    child = float((place["work"] / "child.txt").read_text())
+    assert parent < child - 1.5  # the parent wrote while the child's read was held
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_a_host_rule_holds_a_connection(place, tmp_path):
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    port = server.getsockname()[1]
+    try:
+        result = _governed(place, _agent(tmp_path, f"""
+            import pathlib, socket
+            try:
+                socket.create_connection(("127.0.0.1", {port}), timeout=5).close()
+                pathlib.Path("result.txt").write_text("connected")
+            except PermissionError:
+                pathlib.Path("result.txt").write_text("refused")
+        """), "- restrict host `127.0.0.1`\n", hold=0.5)
+    finally:
+        server.close()
+    assert (place["work"] / "result.txt").read_text() == "refused"
+    [held] = [e for e in _entries(result) if e["op"] == "connect" and "held" in e]
+    assert held["held"]["rule"] == 0
+
+
+def test_a_rename_onto_a_restricted_path_is_held(place, tmp_path):
+    result = _governed(place, _agent(tmp_path, """
+        import os, pathlib
+        try:
+            os.rename("notes.txt", "kept.txt")
+            pathlib.Path("result.txt").write_text("renamed")
+        except PermissionError:
+            pathlib.Path("result.txt").write_text("refused")
+    """), "- restrict path `kept.txt`\n", hold=0.5)
+    assert (place["work"] / "result.txt").read_text() == "refused"
+    assert (place["work"] / "notes.txt").exists()
+    [held] = [e for e in _entries(result) if e["op"] == "rename"]
+    assert held["held"] == {"decision": "refused", "by": "timeout", "rule": 0}

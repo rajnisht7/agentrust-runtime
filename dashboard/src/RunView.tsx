@@ -468,6 +468,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
           {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
                                       onChoose={(path) => void choose(selectedWays, path)} />
+            : selectedAsk?.held ? <HeldDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow) => void answer(selectedAsk, allow)} />
             : selectedAsk?.authority ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, restore) => void answer(selectedAsk, allow, undefined, false, undefined, undefined, restore)} />
             : selectedAsk?.handover ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
@@ -1184,6 +1186,25 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
   ask: Ask; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void;
   onAnswer: (allow: boolean, explore?: boolean, restore?: boolean) => void;
 }) {
+  if (ask.held) {
+    const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
+    return (
+      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
+           className={`flex h-full w-full items-center gap-2 border-l-4 border-rose-500 bg-rose-50 px-2 text-xs dark:bg-rose-950 ${
+             selected ? "ring-1 ring-inset ring-rose-500" : ""}`}>
+        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                title="A call that breaks one of your rules, held: choose for more">
+          <span className="shrink-0 font-semibold text-rose-800 dark:text-rose-300">Held:</span>
+          <span className="min-w-0 truncate" data-testid="ask-held">{ask.held.op} {ask.held.target}</span>
+        </button>
+        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
+        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
+                title="Let this call go on, this once" className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
+                title="Refuse it: the agent gets permission denied" className={`${button} bg-red-600 hover:bg-red-700`}>Deny</button>
+      </div>
+    );
+  }
   if (ask.authority) {
     const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
     return (
@@ -1365,6 +1386,31 @@ function WaysDetail({ ways, left, busy, onChoose }: {
 
 /** A held action in full, with every answer. */
 /** A use of what a person revoked, held: what it is, and the three answers. */
+function HeldDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean) => void;
+}) {
+  const held = ask.held;
+  if (!held) return null;
+  const button = "rounded px-2 py-1 text-white disabled:opacity-50";
+  return (
+    <div data-testid="held-detail">
+      <h3 className="mb-1 text-sm font-semibold">The agent's call breaks one of your rules</h3>
+      <p className="mb-1 break-all"><b>{held.op}</b> {held.target}</p>
+      <p className="mb-3 text-neutral-600 dark:text-neutral-400">
+        Rule {held.rule}: {held.words}. The watch holds the call until you answer. Not answered in {left} s, it is
+        refused, and the agent gets "permission denied".
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="detail-allow"
+                className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow this once</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="detail-deny"
+                className={`${button} bg-red-600 hover:bg-red-700`}>Deny</button>
+      </div>
+      <p className="mt-3 text-neutral-500">The answer is signed into the run's record by the watch.</p>
+    </div>
+  );
+}
+
 function UseDetail({ ask, left, busy, onAnswer }: {
   ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, restore?: boolean) => void;
 }) {

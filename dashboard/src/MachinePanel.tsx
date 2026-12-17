@@ -21,6 +21,24 @@ export function entryItem(entry: Entry, command: string | null = null): Item | n
   return { kind: "file", path: entry.text };
 }
 
+/** What the watch did with a held call. */
+export function heldWords(held: Entry["held"]): string | null {
+  if (!held) return null;
+  const who = held.by === "timeout" ? "no answer in time" : held.by === "controls" ? "by the watch itself"
+    : held.by === "local-user" ? "by you" : `by ${held.by}`;
+  const rule = held.rule !== undefined ? `, rule ${held.rule}` : "";
+  return `${held.decision === "allowed" ? "allowed" : "refused (it did not happen)"}: ${who}${rule}`;
+}
+
+function Held({ held }: { held: Entry["held"] }) {
+  const said = heldWords(held);
+  if (!said) return null;
+  return <span data-testid="machine-held"
+               className={`ml-1 rounded px-1 text-[10px] ${held?.decision === "allowed"
+                 ? "bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100"
+                 : "bg-rose-100 text-rose-900 dark:bg-rose-900 dark:text-rose-100"}`}>{said}</span>;
+}
+
 function RuleButton({ item }: { item: Item | null }) {
   const make = useContext(MakeRule);
   if (!make || !item) return null;
@@ -35,11 +53,14 @@ const PLACE_WORD: Record<string, string> = {
   work: "the work folder", agent: "the agent's own files", private: "private places",
   home: "elsewhere in the home", temp: "temporary places", system: "the system",
   device: "devices and /proc", other: "elsewhere", internet: "the internet",
+  controls: "the run's controls (its rules, the requester's key, its answers)",
   local: "this machine", dns: "name servers", edge: "the run's own edges",
 };
 const FLAG_WORD: Record<string, string> = {
   private_read: "private read", outside_change: "change outside the work folder",
   network_out: "on the internet",
+  controls_tampered: "a change to the run's controls",
+  restriction_allowed: "broke a rule, and was allowed",
   unapproved_program: "no approved action asked for this",
   program_unlinked: "no action's command matches (one could not be read)",
 };
@@ -68,6 +89,7 @@ function Row({ entry }: { entry: Entry }) {
           <> → <Name text={entry.toText ?? null} commitment={entry.to} />
             <span className="text-neutral-500"> ({PLACE_WORD[entry.toPlace ?? ""] ?? entry.toPlace})</span></>)}
         <Flags flags={entry.flags} />
+        <Held held={entry.held} />
       </span>
       {entry.count > 1 && <span className="shrink-0 text-neutral-500">×{entry.count}</span>}
       <RuleButton item={entryItem(entry)} />
@@ -127,6 +149,7 @@ function Tree({ view, number }: { view: MachineView; number: number }) {
         ? p.runs.map((r, i) => (
             <span key={i} className="mr-2">
               <Name text={r.text} commitment={r.target} />
+              <Held held={r.held} />
               {r.argv && r.argv.length > 1 && <Args text={r.argv.slice(1).join(" ")} />}
               <RuleButton item={entryItem(r, p.ranFor.find((f) => f.text !== null)?.text ?? null)} />
             </span>))

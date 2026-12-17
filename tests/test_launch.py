@@ -19,7 +19,7 @@ import pytest
 
 from agentrust_runtime import launch
 from agentrust_runtime.cli import main
-from agentrust_runtime.run import EXIT_SETUP
+from agentrust_runtime.run import EXIT_SETUP, RunError
 from tests.test_wrapper import AGENT, _agent_log
 
 
@@ -246,6 +246,25 @@ def test_the_agents_rules_go_into_its_run(home, upstream):
     # The shared rules and this agent's (its program, python3), not another's.
     assert contract["controls"]["restrict"] == [{"kind": "tool", "pattern": "WebSearch"}]
     assert "prefer" in contract["controls"]
+
+
+def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeypatch):
+    from agentrust_runtime.watch import unavailable
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    home["ANTHROPIC_BASE_URL"] = upstream
+    seen: list[Any] = []
+
+    def fake_run(*args: Any, watch: Any = None, **kw: Any) -> Any:
+        seen.append(watch)
+        raise RunError("stop here")
+
+    monkeypatch.setattr("agentrust_runtime.run.run_agent", fake_run)
+    _run(home, "--no-open", *AGENT, plan=[])
+    [watch] = seen
+    config = launch.config_dir(home).resolve()
+    assert watch.guard == [config / "controls.md", config / "requester.pem"]
 
 
 def test_a_dashboard_for_another_rules_file_is_not_reused(tmp_path, monkeypatch):
