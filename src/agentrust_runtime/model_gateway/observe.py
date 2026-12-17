@@ -172,3 +172,8 @@ class Adapter(Protocol):
         """Tools in the request that the provider would run itself, which no one
         could approve before they ran."""
         ...
+
+    def instructed(self, body: bytes, text: str) -> bytes | None:
+        """The request with *text* added after its own instructions (the system
+        prompt), as JSON; None when it is not a request of this format."""
+        ...

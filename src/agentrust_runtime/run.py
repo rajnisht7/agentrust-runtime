@@ -74,6 +74,7 @@ from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks
+from agentrust_runtime.controls import Controls
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
 from agentrust_runtime.watch import MECHANISM, Watch, unavailable
 
@@ -90,6 +91,9 @@ _AGENT_GRACE = 10.0
 #: The gateway's approvals rules, with the guidance texts (0600; the agent may
 #: read them in the quick tier: they are what it is told on a denial anyway).
 APPROVALS_RULES = "approvals-rules.json"
+#: The rules of the run's controls as written (patterns, reasons, the text added
+#: to each model call) and the salt of their commitments: for the run's owner only.
+CONTROLS_FILE = "controls.json"
 
 
 class RunError(Exception):
@@ -247,6 +251,39 @@ def _with_approvals(
     return {**template, "approvals": signed}, rules
 
 
+def _with_controls(
+    template: dict[str, Any], controls: Controls | None, cwd: str
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """*template* with the contract's controls; the rules the gateway enforces
+    them by; and what is kept for the run's owner (controls.json). A tool, model
+    or agent is signed by its pattern, anything else by a salted commitment to it,
+    as is the text the gateway adds to each model call."""
+    if "controls" in template:
+        raise RunError('give controls once: as controls, or as the contract\'s "controls"')
+    if controls is None or not controls:
+        return template, None, None
+    from agentrust_runtime.model_gateway.restrict import Restriction, instructions
+
+    salt = secrets.token_bytes(32)
+    signed_restrict = [
+        {"kind": r.kind, "pattern": r.pattern} if r.kind in ("tool", "model", "agent")
+        else {"kind": r.kind, "commitment": task_commitment(r.pattern, salt)}
+        for r in controls.restrict]
+    written = [{"kind": r.kind, "pattern": r.pattern, "reason": r.reason}
+               for r in controls.restrict]
+    text = instructions(tuple(Restriction(r.kind, r.pattern, r.reason)
+                              for r in controls.restrict), controls.prefer)
+    signed: dict[str, Any] = {"restrict": signed_restrict, "limit": controls.limit}
+    if text is not None:
+        signed["prefer"] = task_commitment(text, salt)
+    if controls.explore:
+        signed["explore"] = True
+    rules = {"restrict": written, "limit": controls.limit, "explore": controls.explore,
+             "instructions": text, "cwd": cwd}
+    kept = {"salt": _b64(salt), "restrict": written, "instructions": text}
+    return {**template, "controls": signed}, rules, kept
+
+
 class RecordedRun:
     """One recorded run: its keys, contract, edges and, at the end, its bundle.
 
@@ -270,6 +307,7 @@ class RecordedRun:
         delegate: Mapping[str, str] | None = None,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
+        controls: Controls | None = None,
     ) -> None:
         """*task*, the text of what the run is for: its salted commitment goes
         into the signed contract, and the text with its salt is kept in the run
@@ -282,12 +320,19 @@ class RecordedRun:
         through cMCP's ``agent.delegate`` tool (README, "Handing tasks to other
         agents"). *approvals*: hold each action the model asks for until a person
         answers it (Approvals); it needs a model upstream. *watch*: record what
-        the agent does on this machine (watch.py), signed by a ``watch`` edge."""
+        the agent does on this machine (watch.py), signed by a ``watch`` edge.
+        *controls*: rules the person keeps for the agent (controls.py): the
+        gateway refuses what they restrict and adds what they say to each model
+        call; the contract signs them."""
         template, salt = _with_task_and_name(template, task, name)
         template, self._approval_rules = _with_approvals(template, approvals)
+        template, controls_rules, self._controls_kept = _with_controls(
+            template, controls, os.getcwd())
         self.upstreams = _upstreams(model_upstream)
         if self._approval_rules is not None and not self.upstreams:
             raise RunError("approvals hold the actions a model asks for: give a model upstream")
+        if controls_rules is not None and not self.upstreams:
+            raise RunError("the model gateway enforces the controls: give a model upstream")
         self.cmcp_config = cmcp_config
         self.delegate = dict(delegate or {})
         if self.delegate and cmcp_config is None:
@@ -304,6 +349,13 @@ class RecordedRun:
                 raise RunError(f"{NAME} hands tasks to other agents and is always asked: "
                                "it cannot run without asking")
             self._approval_rules["handoff"] = NAME
+        # What the model gateway holds actions by: the approvals, the controls, or both.
+        self._gate_rules: dict[str, Any] | None = None
+        if self._approval_rules is not None or controls_rules is not None:
+            self._gate_rules = (dict(self._approval_rules) if self._approval_rules is not None
+                                else {"timeout_seconds": 300, "ask": False})
+            if controls_rules is not None:
+                self._gate_rules["controls"] = controls_rules
         names = ["wrapper"]
         if self.upstreams:
             names.append("model-gateway")
@@ -355,8 +407,10 @@ class RecordedRun:
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
         # Every run: a person may revoke what the agent may do, with or without approvals.
         asks.create(directory / asks.ASKS)
-        if self._approval_rules is not None:
-            _write(directory / APPROVALS_RULES, json.dumps(self._approval_rules) + "\n", 0o600)
+        if self._gate_rules is not None:
+            _write(directory / APPROVALS_RULES, json.dumps(self._gate_rules) + "\n", 0o600)
+        if self._controls_kept is not None:
+            _write(directory / CONTROLS_FILE, json.dumps(self._controls_kept) + "\n", 0o600)
 
         beat = self.contract.get("heartbeat", {})
         every_seconds = beat.get("every_seconds", HEARTBEAT_EVERY_SECONDS)
@@ -405,6 +459,8 @@ class RecordedRun:
                 directory / "edges" / DELEGATE_FILE, requester, self.delegate,
                 self.contract.get("scope", {}), directory / asks.ASKS,
                 approvals=self._approval_rules is not None,
+                restricted=[(r.pattern, r.reason) for r in (controls.restrict if controls else ())
+                            if r.kind == "agent"],
             )
 
     def start(self) -> None:
@@ -413,7 +469,7 @@ class RecordedRun:
         try:
             if "model-gateway" in self.edges:
                 _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory,
-                                     approvals=self._approval_rules is not None)
+                                     approvals=self._gate_rules is not None)
             env: dict[str, str] = {}
             if "ca2a" in self.edges:
                 _start_delegation(self.edges["ca2a"], self.directory)
@@ -466,13 +522,16 @@ class RecordedRun:
             self._check_stop_locked()
 
     def _check_stop_locked(self) -> None:
-        if self._approval_rules is None or self.stopped is not None:
+        if self._gate_rules is None or self.stopped is not None:
             return
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
         for entry in entries:
             if isinstance(entry.get("stop"), str):
                 if entry["stop"] == "deny_limit":
                     why = f"{entry.get('denied')} actions were not approved (the deny limit)"
+                elif entry["stop"] == "controls_limit":
+                    why = (f"{entry.get('refused')} actions broke the agent's controls "
+                           "(the controls' limit)")
                 elif entry["stop"] == "not_approved":
                     why = (f"the agent ran {entry.get('tool')}, which no one approved; "
                            "it was refused")
@@ -628,6 +687,7 @@ def run_agent(
     on_start: Callable[[pathlib.Path], None] | None = None,
     arguments: Callable[[Mapping[str, str]], Sequence[str]] | None = None,
     watch: Watch | None = None,
+    controls: Controls | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -636,14 +696,15 @@ def run_agent(
     *arguments*, given the run's environment (the edges' URLs), returns arguments
     to put after the program's name, such as a setting that points the agent at
     the model gateway; run_start's command is the command as given, without them.
-    *watch*: record what the agent does on this machine (RecordedRun)."""
+    *watch*: record what the agent does on this machine, *controls*: the rules
+    the person keeps for it (RecordedRun)."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
                            task=task, name=name, command=command, delegate=delegate,
-                           approvals=approvals, watch=watch)
+                           approvals=approvals, watch=watch, controls=controls)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()

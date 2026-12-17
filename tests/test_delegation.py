@@ -295,3 +295,20 @@ def test_a_revoked_agent_is_asked_for_and_kept_from_its_tasks(hosted: dict[str, 
     report = run_report(parent["blocks"], parent["contract"])
     assert report["verification"] == {"classification": "verified", "codes": []}
     assert [f for f in report["signals"] if f["severity"] == "hard"] == []
+
+
+def test_a_restricted_agent_is_refused_before_anything_is_sent(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "d.json"
+    delegation.write_delegate_file(path, Ed25519PrivateKey.generate(),
+                                   {"worker": "http://127.0.0.1:9", "planner": "http://127.0.0.1:9"},
+                                   {}, restricted=[("w*", "it is slow"), ("x", None)])
+    assert json.loads(path.read_text())["restricted"] == [["w*", "it is slow"], ["x", None]]
+    edge = delegation.DelegationEdge.__new__(delegation.DelegationEdge)
+    edge.peers = {"worker": "http://127.0.0.1:9", "x": "http://127.0.0.1:9"}
+    edge.restricted = [("w*", "it is slow"), ("x", None)]
+    edge.authority = None
+    ok, why = edge.delegate("worker", "find trees")
+    assert not ok and why == ("handing tasks to worker breaks a rule the person running you set: "
+                              "it is slow; do the task another way")
+    ok, why = edge.delegate("x", "find trees")
+    assert not ok and why.startswith("handing tasks to x breaks a rule") and "set;" in why

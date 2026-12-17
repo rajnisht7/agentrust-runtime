@@ -9,10 +9,13 @@ rule is one list line::
     - restrict tool WebSearch
     - prefer: Use pytest for tests, not unittest.
     - limit 3
+    - explore
 
 A restricted action is refused before it runs and the model goes on another way;
-after ``limit`` of them (3 unless a section says) the run stops. A preference is
-sent to the model with every call: advice it may or may not follow.
+after ``limit`` of them (3 unless a section says) the run stops. With
+``explore``, the model proposes other ways after a refusal and the person
+chooses one. A preference is sent to the model with every call: advice it may
+or may not follow.
 
 Text that is not a list line is a note and is kept as it is. Everything before
 the first ``##`` section is notes too. In a section, every list line must be a
@@ -57,11 +60,13 @@ section: `## All agents` for every agent, or `## <agent>` (for example
     - restrict command `git push --force*`
     - prefer: Use pytest for tests, not unittest.
     - limit 3
+    - explore
 
 Restrict rules are enforced: the action is refused before it runs and the agent
-goes on another way; after `limit` refusals (3 unless set) the run stops. Prefer
-rules are advice sent to the model, which may or may not follow them. A pattern
-may use `*` for any text. Rules apply from the next run.
+goes on another way; after `limit` refusals (3 unless set) the run stops. With
+`explore`, the agent proposes other ways after a refusal and you choose one.
+Prefer rules are advice sent to the model, which may or may not follow them. A
+pattern may use `*` for any text. Rules apply from the next run.
 
 ## All agents
 
@@ -73,6 +78,10 @@ _FENCE = re.compile(r" {0,3}(```|~~~)")
 _RESTRICT = re.compile(r"-\s+restrict(?:\s+(\S+))?(?:\s+(.*))?$")
 _PREFER = re.compile(r"-\s+prefer\s*:\s*(.*?)\s*$")
 _LIMIT = re.compile(r"-\s+limit\s+(\S+)\s*$")
+_EXPLORE = re.compile(r"-\s+explore\s*$")
+#: A tool, model or agent is named in the clear in the contract: as a name is.
+_NAME_PATTERN = re.compile(r"[A-Za-z0-9._:/@+*-]{1,256}")
+_NAMED = ("tool", "model", "agent")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,6 +106,7 @@ class Section:
     restrict: list[Restriction] = dataclasses.field(default_factory=list)
     prefer: list[str] = dataclasses.field(default_factory=list)
     limit: int | None = None
+    explore: bool = False
     #: The line of the section's last rule (or its heading), where a new one goes.
     last: int = 0
 
@@ -108,6 +118,8 @@ class Controls:
     restrict: tuple[Restriction, ...] = ()
     prefer: tuple[str, ...] = ()
     limit: int = DEFAULT_LIMIT
+    #: A refused action is explored: the model proposes other ways, the person chooses.
+    explore: bool = False
 
     def __bool__(self) -> bool:
         return bool(self.restrict or self.prefer)
@@ -185,6 +197,7 @@ def parse(text: str) -> tuple[dict[str, Section], list[Problem]]:
             problems.append(Problem(number, f"a rule is at most {MAX_TEXT} characters"))
             continue
         restrict, prefer, limit = _RESTRICT.match(item), _PREFER.match(item), _LIMIT.match(item)
+        explore = _EXPLORE.match(item)
         if restrict:
             kind = restrict.group(1)
             if kind is None:
@@ -198,6 +211,10 @@ def parse(text: str) -> tuple[dict[str, Section], list[Problem]]:
             found = _pattern((restrict.group(2) or "").strip())
             if isinstance(found, str):
                 problems.append(Problem(number, found))
+                continue
+            if kind in _NAMED and not _NAME_PATTERN.fullmatch(found[0]):
+                problems.append(Problem(number, f"a {kind} pattern is letters, digits and "
+                                                "._:/@+-*, at most 256"))
                 continue
             current.restrict.append(Restriction(kind, found[0], found[1], current.name, number))
         elif prefer:
@@ -214,9 +231,15 @@ def parse(text: str) -> tuple[dict[str, Section], list[Problem]]:
                 problems.append(Problem(number, "this section already sets a limit"))
                 continue
             current.limit = int(value)
+        elif explore:
+            if current.explore:
+                problems.append(Problem(number, "this section already says explore"))
+                continue
+            current.explore = True
         else:
             problems.append(Problem(number, "not a rule: a list line in a section must start "
-                                            "'- restrict', '- prefer:' or '- limit'"))
+                                            "'- restrict', '- prefer:', '- limit' or "
+                                            "'- explore'"))
             continue
         current.last = number
         rules += 1
@@ -243,7 +266,8 @@ def for_agent(text: str, agent: str, path: pathlib.Path | None = None) -> Contro
     parts = [s for s in (shared, own) if s is not None]
     limit = next((s.limit for s in reversed(parts) if s.limit is not None), DEFAULT_LIMIT)
     return Controls(tuple(r for s in parts for r in s.restrict),
-                    tuple(p for s in parts for p in s.prefer), limit)
+                    tuple(p for s in parts for p in s.prefer), limit,
+                    any(s.explore for s in parts))
 
 
 def load(path: pathlib.Path, agent: str) -> Controls:

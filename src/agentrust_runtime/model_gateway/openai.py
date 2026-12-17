@@ -197,6 +197,9 @@ class ChatCompletionsAdapter:
             completion["usage"] = last["usage"]
         return _dumps(completion)
 
+    def instructed(self, body: bytes, text: str) -> bytes | None:
+        return _instructed(body, text)
+
     def provider_tools(self, body: bytes) -> list[str]:
         request = _object(body) or {}
         found = ["web_search_options"] if "web_search_options" in request else []
@@ -205,6 +208,20 @@ class ChatCompletionsAdapter:
             if kind not in (None, "function", "custom"):
                 found.append(str(kind))
         return found
+
+
+def _instructed(body: bytes, text: str) -> bytes | None:
+    params = _object(body)
+    messages = params.get("messages") if params is not None else None
+    if params is None or not isinstance(messages, list):
+        return None
+    # After the leading instructions, so theirs come first.
+    at = 0
+    while at < len(messages) and isinstance(messages[at], dict) and messages[at].get(
+            "role") in ("system", "developer"):
+        at += 1
+    params["messages"] = [*messages[:at], {"role": "system", "content": text}, *messages[at:]]
+    return _dumps(params)
 
 
 class _ChatStream:

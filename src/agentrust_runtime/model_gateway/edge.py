@@ -54,6 +54,17 @@ class ModelEdge:
         # This gateway attests nothing: it says so in every heartbeat.
         self._live = open_edge(run, "model-gateway", sink=sink, timer=timer,
                                ext={ATTESTATION: "none"})
+        #: The text the gateway adds to each call's instructions (the contract's
+        #: controls.prefer), as JSON writes it: a call whose request carries it
+        #: is signed ``preferred``.
+        self._instructions: tuple[bytes, ...] = ()
+
+    def instruct(self, text: str) -> None:
+        """Calls whose request carries *text* (as the adapters write JSON) are
+        signed ``preferred``."""
+        self._instructions = tuple(
+            json.dumps(text, ensure_ascii=ascii)[1:-1].encode("utf-8", "surrogatepass")
+            for ascii in (False, True))
 
     def close(self) -> None:
         """Stop heartbeats and write the last one. Call once no call is in flight."""
@@ -114,6 +125,8 @@ class ModelEdge:
             body["continues"] = continues
         if explores is not None:
             body["explores"] = explores
+        if self._instructions and any(text in request for text in self._instructions):
+            body["preferred"] = True
         block = self._live.append(
             "model_call", body, parents=after, provenance=provenance or None,
             duration_ms=duration_ms,
@@ -132,6 +145,7 @@ class ModelEdge:
         explore: bool = False,
         remember: str | None = None,
         handover: str | None = None,
+        rule: int | None = None,
     ) -> str:
         """Sign the answer to action *index* of *call*: an approval naming it, after
         the call. *guidance*, on a denial, is the contract's guidance commitment
@@ -139,7 +153,8 @@ class ModelEdge:
         approval it repeats; *explore*, on a person's denial, that they asked for
         other ways. Allowing: *remember*, the person allowed this action or tool
         for the rest of the run; *handover*, allowing a hand-off, what of the
-        run's approvals they handed over. Returns the block digest."""
+        run's approvals they handed over. *rule*, on a refusal by the controls,
+        the restriction's position. Returns the block digest."""
         action = call.requested[index]
         body: dict[str, Any] = {
             "approver": approver,
@@ -157,6 +172,8 @@ class ModelEdge:
             body["remember"] = remember
         if handover is not None and allow:
             body["handover"] = handover
+        if rule is not None and not allow:
+            body["rule"] = rule
         parents = [call.digest] + ([source] if source is not None else [])
         return block_digest(self._live.append("approval", body, parents=parents))
 

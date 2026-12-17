@@ -433,6 +433,33 @@ rule: a line that is not one is a problem, and a run whose rules file has a
 problem does not start (the dashboard shows each problem and does not save it).
 Rules apply from each agent's next run.
 
+How each rule is kept, with or without `--approvals`:
+
+| Rule | Enforced at | What happens |
+|---|---|---|
+| `restrict tool` | model gateway | the action is refused before the agent gets it; the model is told why and asked to go on (with `- explore`, it proposes other ways and you choose one) |
+| `restrict command` | model gateway | likewise, for a shell action whose command (as read from its arguments: Claude Code's `Bash`, Codex's `exec_command`) matches |
+| `restrict path` | model gateway | likewise, for an action whose `file_path`, `path` or `notebook_path` matches (`~` is your home; a relative pattern is under the work folder) |
+| `restrict host` | model gateway | likewise, for an action whose `url` names the host (no case) |
+| `restrict model` | model gateway | the call is refused before it reaches the model; the agent gets an error |
+| `restrict agent` | cA2A edge | the hand-off is not made; the agent gets an error |
+| `restrict program` | the watch (later) | named in the contract and the model's instructions |
+| `prefer` | model gateway | added, with a list of what is restricted, to every model call's instructions (advice) |
+
+After `limit` refusals the run is stopped and ends `blocked`. A provider-run
+tool (one that runs at the provider) a rule names is refused with the request,
+since nothing could refuse it once it ran. What an action could do that its
+arguments do not show (a command built at run time, a file opened by a
+script) is not matched.
+
+The contract signs the rules: a tool, model or agent by its pattern, anything
+else by a salted commitment, and the text added to each call by a commitment;
+the patterns, reasons and salt are kept in the run folder (`controls.json`,
+0600). Each refusal is an `approval` by `controls` naming its rule, and each
+model call that carried the text says `preferred`. trace-spec flags a
+restricted tool, model or agent used anyway (`restricted_used`) and a call
+without the text (`preferences_not_sent`).
+
 ## Dashboard
 
 ```

@@ -393,3 +393,30 @@ def test_the_cli_says_where_the_file_is_and_checks_it(tmp_path: pathlib.Path) ->
     controls.write(path, "## x\n- nope\n")
     bad = _cli(tmp_path)
     assert bad.returncode == 1 and f"{path}:2: not a rule" in bad.stderr
+
+
+def test_explore_is_a_rule_of_its_own() -> None:
+    assert controls.for_agent("## All agents\n- explore\n", "x").explore
+    assert controls.for_agent("## claude\n- explore\n", "claude").explore
+    assert not controls.for_agent("## claude\n- explore\n", "codex").explore
+    both = "## All agents\n- prefer: a\n## claude\n- explore\n"
+    assert controls.for_agent(both, "claude").explore
+    assert not controls.for_agent(both, "codex").explore
+    _, problems = controls.parse("## x\n- explore\n- explore\n")
+    assert [p.message for p in problems] == ["this section already says explore"]
+    assert controls.parse("## x\n- explore now\n")[1][0].message.startswith("not a rule")
+
+
+@pytest.mark.parametrize(("line", "ok"), [
+    ("- restrict tool mcp__cmcp__*", True),
+    ("- restrict model claude-opus-5.5", True),
+    ("- restrict agent `my agent`", False),  # the contract names it in the clear, as a name
+    ("- restrict tool `a,b`", False),
+    ("- restrict command `a,b c`", True),  # committed, not named
+    ("- restrict host `a b`", True),
+])
+def test_names_in_the_clear_are_names(line: str, ok: bool) -> None:
+    problems = controls.parse(f"## x\n{line}\n")[1]
+    assert (problems == []) is ok
+    if not ok:
+        assert "pattern is letters, digits" in problems[0].message

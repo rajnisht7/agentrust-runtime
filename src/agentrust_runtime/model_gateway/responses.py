@@ -111,6 +111,9 @@ class ResponsesAdapter:
     def stream(self) -> _ResponsesStream:
         return _ResponsesStream()
 
+    def instructed(self, body: bytes, text: str) -> bytes | None:
+        return _instructed(body, text)
+
     def provider_tools(self, body: bytes) -> list[str]:
         found = []
         for tool in _list((_object(body) or {}).get("tools")):
@@ -212,6 +215,15 @@ class ResponsesAdapter:
         if reply is None or not replies:
             return first
         return _dumps(_joined(reply, replies))
+
+
+def _instructed(body: bytes, text: str) -> bytes | None:
+    params = _object(body)
+    if params is None:
+        return None
+    given = params.get("instructions")
+    params["instructions"] = f"{given}\n\n{text}" if isinstance(given, str) and given else text
+    return _dumps(params)
 
 
 class _ResponsesStream:

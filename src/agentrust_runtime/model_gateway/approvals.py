@@ -16,6 +16,13 @@ model call.
 What a person revoked (authority.Authority) narrows this: an exception revoked
 is asked like any action, as of the model call that asked for it, and an
 allowance revoked no longer answers for the person.
+
+The contract's ``controls`` (controls.py, restrict.py) come first, with or
+without approvals: an action a restriction names is refused at once, signed as
+an approval by ``controls`` naming the restriction (``rule``), and the model is
+asked to go on as after a person's denial (or, with ``explore``, to propose
+other ways). After ``limit`` refusals the run is stopped. Without approvals
+(``ask`` false) nothing else is held.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import RequestedTool
+from agentrust_runtime.model_gateway.restrict import Restriction, action_rule, named
 
 if TYPE_CHECKING:
     from agentrust_runtime.model_gateway.authority import Authority
@@ -46,6 +54,8 @@ PERSON = "local-user"
 TIMEOUT = "timeout"
 REMEMBERED = "remembered"
 SHUTDOWN = "shutdown"
+#: The approver of a refusal by the run's controls (agentrust_trace.signals.CONTROLS).
+CONTROLS = "controls"
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,8 @@ class Denials:
     by_person: dict[int, str] = field(default_factory=dict)
     #: Whether a person denying asked for other ways.
     explore: bool = False
+    #: Whether the controls refused any of the actions.
+    restricted: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,6 +96,17 @@ class Rules:
     #: The hand-off tool, as cMCP names it, when the run delegates: allowing a
     #: call of it, the person chooses what of the approvals the child gets.
     handoff: str | None = None
+    #: Whether a person is asked for each action (the contract has approvals);
+    #: without, only what the controls refuse is held.
+    ask: bool = True
+    #: The contract's controls: restrictions (their position is their rule), the
+    #: refusals the run takes before it stops, whether a refusal is explored, the
+    #: text added to each model call, and the folder the agent works in.
+    restrict: tuple[Restriction, ...] = ()
+    limit: int | None = None
+    controls_explore: bool = False
+    instructions: str | None = None
+    cwd: str = "/"
 
     @classmethod
     def load(cls, path: pathlib.Path) -> Rules:
@@ -93,7 +116,15 @@ class Rules:
         def guide(value: Any) -> Guidance | None:
             return Guidance(value["text"], value["commitment"]) if value else None
 
+        controls = data.get("controls") or {}
         return cls(
+            ask=data.get("ask", True) is True,
+            restrict=tuple(Restriction(r["kind"], r["pattern"], r.get("reason"))
+                           for r in controls.get("restrict", [])),
+            limit=controls.get("limit"),
+            controls_explore=controls.get("explore") is True,
+            instructions=controls.get("instructions"),
+            cwd=controls.get("cwd") or "/",
             timeout_seconds=int(data["timeout_seconds"]),
             except_tools=frozenset(data.get("except", [])),
             deny_limit=data.get("deny_limit"),
@@ -137,13 +168,35 @@ class Gate:
         self._actions: dict[tuple[str, str], list[str]] = {}
         self._tools: dict[str, list[str]] = {}
         self._denied = 0
+        self._refused = 0
         self.stopped: str | None = None
         # Answers are settled on worker threads, concurrent calls at once.
         self._lock = threading.Lock()
 
     def needs(self, call: Recorded, tools: list[RequestedTool]) -> bool:
-        """Whether any of these actions (asked for by *call*) is held for an answer."""
-        return any(t.client and not self._exempt(t.name, call) for t in tools)
+        """Whether any of these actions (asked for by *call*) is held for an
+        answer, or refused by the controls."""
+        return any(t.client and (self.restriction(t) is not None or (
+            self.rules.ask and not self._exempt(t.name, call))) for t in tools)
+
+    def restriction(self, tool: RequestedTool) -> int | None:
+        """The rule (a restriction's position) that refuses action *tool*, or None."""
+        return action_rule(self.rules.restrict, tool.name, tool.args, self.rules.aliases,
+                           self.rules.cwd)
+
+    def model_rule(self, model: str) -> Restriction | None:
+        """The restriction a call to *model* breaks, or None."""
+        n = named(self.rules.restrict, "model", model)
+        return self.rules.restrict[n] if n is not None else None
+
+    def provider_rule(self, tools: list[str]) -> tuple[str, Restriction] | None:
+        """A tool the provider would run itself (it runs before anyone could
+        refuse it) that a restriction names, and the restriction; or None."""
+        for tool in tools:
+            n = action_rule(self.rules.restrict, tool, None, self.rules.aliases, self.rules.cwd)
+            if n is not None:
+                return tool, self.rules.restrict[n]
+        return None
 
     def _exempt(self, tool: str, call: Recorded) -> bool:
         """Whether *tool* runs without asking: an exception not revoked as of *call*."""
@@ -242,7 +295,13 @@ class Gate:
         denied = Denials()
         try:
             for i, tool in enumerate(tools):
-                if not tool.client or self._exempt(tool.name, call):
+                if not tool.client:
+                    continue
+                rule = self.restriction(tool)
+                if rule is not None:
+                    await asyncio.to_thread(self._refuse, call, i, tool, rule, denied)
+                    continue
+                if not self.rules.ask or self._exempt(tool.name, call):
                     continue
                 # A hand-off is always asked (it is never remembered: see _settle).
                 handoff = self.hands_off(tool.name)
@@ -286,6 +345,28 @@ class Gate:
                     logger.exception("approvals: could not sign a shutdown denial")
             raise
         return denied
+
+    def _refuse(self, call: Recorded, index: int, tool: RequestedTool, rule: int,
+                denied: Denials) -> None:
+        """Refuse action *index* of *call* by restriction *rule*: signed, and its
+        text for the agent; after the controls' limit, the run is stopped."""
+        restriction = self.rules.restrict[rule]
+        with self._signing():
+            digest = self.edge.approve(call, index, allow=False, approver=CONTROLS, rule=rule)
+        denied.texts[index] = (f"Refused: {tool.name} breaks a rule the person running you set: "
+                               f"{restriction.words()}. Do the task another way without it, or "
+                               "stop if there is none.")
+        denied.by_person[index] = digest  # a deliberate refusal: the model goes on after it
+        denied.restricted = True
+        asks.append(self.asks_path, {"refused": digest, "tool": tool.name, "rule": rule})
+        with self._lock:
+            self._refused += 1
+            limit = self.rules.limit
+            if limit is not None and self._refused >= limit and self.stopped is None:
+                self.stopped = (f"{self._refused} actions broke the agent's controls (the run "
+                                f"allows {limit})")
+                asks.append(self.asks_path, {"stop": "controls_limit", "by": "model-gateway",
+                                             "refused": self._refused})
 
     def _repeat(self, call: Recorded, index: int, tool: str) -> bool:
         """Approve action *index* again when a person said to allow it for the run

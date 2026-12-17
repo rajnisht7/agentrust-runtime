@@ -233,6 +233,21 @@ def test_a_rules_file_with_a_problem_stops_the_run_before_it_starts(home, upstre
     assert _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])[0] == 0
 
 
+def test_the_agents_rules_go_into_its_run(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    path = launch.config_dir(home) / "controls.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("## All agents\n- restrict tool WebSearch\n\n## fake-agent-x\n"
+                    "- restrict model nope-*\n\n## python3\n- prefer: Be brief.\n")
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, said
+    [run] = (launch.data_dir(home) / "runs").iterdir()
+    contract = json.loads((run / "bundle.json").read_text())["contract"]
+    # The shared rules and this agent's (its program, python3), not another's.
+    assert contract["controls"]["restrict"] == [{"kind": "tool", "pattern": "WebSearch"}]
+    assert "prefer" in contract["controls"]
+
+
 def test_a_dashboard_for_another_rules_file_is_not_reused(tmp_path, monkeypatch):
     state = tmp_path / "state" / "dashboard.json"
     state.parent.mkdir()

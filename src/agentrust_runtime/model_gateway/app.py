@@ -181,16 +181,32 @@ def create_app(
         encoding = request.headers.get("content-encoding", "")
         body = _decoded(sent, encoding) if adapter is not None else sent
         resumed = adapter.resumed(body, threads) if adapter is not None and threads else None
+        # Whether the gateway changed the request: then it goes upstream as plain JSON.
+        rewritten = resumed is not None
         if resumed is not None:  # goes on from a reply approvals changed: set straight
             body = sent = resumed
         if gate is not None and adapter is not None:
             if gate.stopped is not None:
                 return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
             provider = adapter.provider_tools(body)
-            if provider:
+            if provider and gate.rules.ask:
                 return _error(400, "every action in this run needs a person's approval, and "
                               f"{', '.join(provider)} would run at the provider before anyone "
                               "could approve it", retry=False)
+            banned = gate.provider_rule(provider) if provider else None
+            if banned is not None:
+                return _error(400, f"{banned[0]} would run at the provider, and it breaks a rule "
+                              f"the person running you set: {banned[1].words()}", retry=False)
+            model = adapter.request_model(body) or ""
+            refused = gate.model_rule(model)
+            if refused is not None:
+                return _error(403, f"the model {model} breaks a rule the person running you set: "
+                              f"{refused.reason or 'it is restricted'}", retry=False)
+            told = gate.rules.instructions
+            instructed = adapter.instructed(body, told) if told else None
+            if instructed is not None:  # the rules go to the model with every call
+                body = sent = instructed
+                rewritten = True
         ticket: Ticket | None = None
         if authority is not None and adapter is not None:
             model = adapter.request_model(body) or ""
@@ -201,7 +217,7 @@ def create_app(
         url = base + path + (f"?{request.url.query}" if request.url.query else "")
         client = state["client"]
         forwarded = _keep(request.headers, _DROP_REQUEST)
-        if resumed is not None:
+        if rewritten:
             forwarded = {k: v for k, v in forwarded.items() if k.lower() != "content-encoding"}
         outgoing = client.build_request(request.method, url, headers=forwarded, content=sent)
         # The gateway's own calls send JSON as it is.
@@ -309,7 +325,8 @@ async def _go_on(
     while True:
         note: str | None = None
         after = tuple(denials.by_person[i] for i in sorted(denials.by_person))
-        if gate.rules.explore_all or denials.explore:
+        if gate.rules.explore_all or denials.explore or (
+                gate.rules.controls_explore and denials.restricted):
             outcome: tuple[str, str] | str | None = None
             async for step in _explore(gate, adapter, edge, send, request, reply, recorded,
                                        denials, keepalive):

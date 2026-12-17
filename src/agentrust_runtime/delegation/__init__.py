@@ -39,7 +39,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from agentrust_trace.behavior import block_digest
@@ -88,12 +88,14 @@ def write_delegate_file(
     scope: Mapping[str, Any],
     asks_path: pathlib.Path | None = None,
     approvals: bool = False,
+    restricted: Sequence[tuple[str, str | None]] = (),
 ) -> str:
     """Issue the run's credential and write the edge's settings (0600). Returns
     the token the agent.delegate tool must present to the edge. *asks_path*:
     the run's approvals.jsonl, where a person may revoke an agent; *approvals*,
     whether the run also holds each action for a person (then each hand-off
-    carries what of them the person handed over)."""
+    carries what of them the person handed over). *restricted*: agents the
+    run's controls forbid it to hand tasks to, each (pattern, reason)."""
     from ca2a_runtime.delegation.credential import DelegationCredential
 
     for name, url in peers.items():
@@ -121,6 +123,7 @@ def write_delegate_file(
         "scope": {k: v for k, v in scope.items() if k in ("tools", "models")},
         "token": token,
         **({"asks": str(asks_path), "approvals": approvals} if asks_path is not None else {}),
+        **({"restricted": [list(r) for r in restricted]} if restricted else {}),
     }
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -306,6 +309,8 @@ class DelegationEdge:
         self.asks_path = pathlib.Path(settings["asks"]) if settings.get("asks") else None
         # Settings from before "approvals" was its own key had "asks" only with them.
         self.approvals = self.asks_path is not None and settings.get("approvals", True) is True
+        #: Agents the run's controls forbid hand-offs to: (pattern, reason).
+        self.restricted = [(p, r) for p, r in settings.get("restricted", [])]
         self._used: set[str] = set()  # grants a hand-off has taken
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
@@ -338,6 +343,12 @@ class DelegationEdge:
                 ", ".join(sorted(self.peers)) or "none")
         if not isinstance(task, str) or not task.strip():
             return False, "the task is empty"
+        from agentrust_trace.signals import glob
+
+        banned = next((r for p, r in self.restricted if glob(p, agent)), False)
+        if banned is not False:
+            return False, (f"handing tasks to {agent} breaks a rule the person running you set"
+                           + (f": {banned}" if banned else "") + "; do the task another way")
         if self.authority is not None:
             self.authority.hold(agent)  # a revoked agent waits for the person
         with self.authority.lock if self.authority is not None else contextlib.nullcontext():

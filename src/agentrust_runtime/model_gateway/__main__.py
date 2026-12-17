@@ -65,9 +65,12 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         authority = Authority(args.asks, edge, wait_seconds=(
-            rules.timeout_seconds if rules is not None else Authority.HOLD_SECONDS))
+            rules.timeout_seconds if rules is not None and rules.ask
+            else Authority.HOLD_SECONDS))
         if rules is not None:
             gate = Gate(rules, args.asks, edge, authority=authority)
+            if rules.instructions:
+                edge.instruct(rules.instructions)
     uvicorn.run(create_app(edge, upstreams, gate=gate, authority=authority),
                 host=args.host, port=args.port)
     return 0

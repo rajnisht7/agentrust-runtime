@@ -472,7 +472,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         return EXIT_SETUP
     try:  # rules that may be wrong are not half applied: the run does not start
-        controls_file.load(config_dir(environ) / controls_file.FILE, program)
+        rules = controls_file.load(config_dir(environ) / controls_file.FILE, program)
     except (controls_file.ControlsError, OSError, UnicodeDecodeError) as exc:
         say(f"{exc}; fix it (the dashboard's Controls shows each problem)")
         return EXIT_SETUP
@@ -509,7 +509,9 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             keep_content=options.keep_content,
             task=options.task or f"{profile.title} session", name=options.name or profile.title,
             approvals=Approvals() if options.approvals else None, on_start=started,
-            arguments=arguments(profile, options.approvals), watch=watch)
+            # Exploring a refusal waits for a person, as approvals do.
+            arguments=arguments(profile, options.approvals or rules.explore), watch=watch,
+            controls=rules or None)
     except (OSError, ValueError, RunError) as exc:
         say(str(exc))
         return EXIT_SETUP

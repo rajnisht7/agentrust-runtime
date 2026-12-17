@@ -170,6 +170,9 @@ class MessagesAdapter:
                 message[member] = last[member]
         return _dumps(message)
 
+    def instructed(self, body: bytes, text: str) -> bytes | None:
+        return _instructed(body, text)
+
     def provider_tools(self, body: bytes) -> list[str]:
         request = _object(body) or {}
         found = []
@@ -181,6 +184,20 @@ class MessagesAdapter:
         if request.get("mcp_servers"):
             found.append("mcp_servers")
         return found
+
+
+def _instructed(body: bytes, text: str) -> bytes | None:
+    params = _object(body)
+    if params is None:
+        return None
+    system = params.get("system")
+    if isinstance(system, list):
+        params["system"] = [*system, {"type": "text", "text": text}]
+    elif isinstance(system, str) and system:
+        params["system"] = f"{system}\n\n{text}"
+    else:
+        params["system"] = text
+    return _dumps(params)
 
 
 class _MessagesStream:
