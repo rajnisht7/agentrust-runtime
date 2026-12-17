@@ -9,6 +9,8 @@ import { authorityState, changeAuthority, checkedGuidance, isRevoked, type Autho
 import { catalogView } from "./catalog";
 import { verify, type RunData } from "./model";
 import { policyView } from "./policy";
+import { checkedTask } from "./naming";
+import { controlsView } from "./rules";
 
 /** A run linked to this one by a hand-off, as the run list shows it. */
 export interface Related {
@@ -141,6 +143,8 @@ function Agent({ info, controls }: { info: AgentInfo; controls: Controls | null 
         </ul>
       </Section>
       <Section title="What it must ask" testId="agent-oversight"><Facts facts={info.oversight} /></Section>
+      {info.rules.length > 0 && (
+        <Section title="Its rules (controls.md)" testId="agent-rules"><Facts facts={info.rules} /></Section>)}
       {controls && agents.length > 0 && (
         <Section title="Agents it may hand tasks to" testId="agent-peers">
           <ul className="space-y-1">{agents.map((a) => (
@@ -182,6 +186,7 @@ async function describeRun(r: Related): Promise<AgentInfo | null> {
     catalog: await catalogView(inputs?.catalog ?? null, verified.blocks),
     policies: await policyView(inputs?.policies ?? {}, verified.blocks),
     guidance: await checkedGuidance(inputs?.approvals ?? null, run.contract),
+    controls: await controlsView(run.contract, inputs?.controls ?? null, checkedTask),
   });
 }
 

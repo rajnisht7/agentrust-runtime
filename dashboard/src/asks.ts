@@ -182,6 +182,7 @@ export function approverWords(approver: unknown): string {
     case "timeout": return "no one: it was not answered in time";
     case "remembered": return "an earlier answer that allowed it again";
     case "shutdown": return "no one: the run ended while it waited";
+    case "controls": return "the rules you keep for this agent (controls.md), with no one asked";
     default: return String(approver);
   }
 }

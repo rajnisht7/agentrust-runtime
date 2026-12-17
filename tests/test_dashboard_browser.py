@@ -1347,6 +1347,14 @@ def test_which_action_a_program_ran_for_is_shown(page: Any, setup: dict[str, Any
             f"ran for Bash: {BASH}")
         sync_api.expect(programs.get_by_test_id("machine-flag")).to_have_text(
             "no approved action asked for this")
+        # Any program can become a rule: here the one that ran the approved command.
+        programs.get_by_test_id("machine-ran-for").locator("xpath=..") \
+            .get_by_test_id("machine-rule").first.click()
+        picker = page.get_by_test_id("rule-picker")
+        sync_api.expect(picker.get_by_test_id("rule-choices")).to_contain_text(f"command {BASH}")
+        sync_api.expect(picker.get_by_test_id("rule-choices")).to_contain_text("program ")
+        picker.get_by_test_id("rule-close").click()
+        sync_api.expect(picker).to_be_hidden()
     finally:
         stop()
 
@@ -1401,5 +1409,74 @@ def test_the_rules_file_is_edited_from_the_page(page: Any, tmp_path: pathlib.Pat
         # Only the two refusals this test made, which the browser logs as such.
         assert [p for p in page.problems if not re.search(r"status of (400|409)\b", p)] == []
         assert len(page.problems) == 2
+    finally:
+        stop()
+
+
+def test_a_refusal_by_the_rules_and_a_rule_made_from_the_page(page: Any, setup: dict[str, Any],
+                                                              tmp_path: pathlib.Path) -> None:
+    """A real run whose action the controls refused: the step says so and which
+    rule, the Agents panel lists the rules, and Add to controls writes a new rule."""
+    from agentrust_runtime import controls
+    from tests.test_controls_run import _rules, _run
+
+    result = _run(setup, [["loop", "fake-agent"]],
+                  _rules("- restrict tool weather.get: no weather today\n"))
+    assert result.exit_code == 0
+    path = tmp_path / "cfg" / controls.FILE
+    url, stop = serve(create_app(result.directory.parent, controls=path))
+    try:
+        page.goto(f"{url}/#run={result.directory.name}")
+        _status(page, result.directory.name)
+        steps = page.get_by_test_id("steps")
+        refusal = steps.locator("li", has_text="refused by your controls: weather_get (rule 0)")
+        sync_api.expect(refusal).to_have_count(1)
+        refusal.click()  # before Details, which words the steps from their content
+        page.get_by_test_id("details").click()
+        sync_api.expect(steps.locator("li", has_text="refused by your controls: weather_get(")
+                        ).to_have_count(1)
+        detail = page.get_by_test_id("what-it-did")
+        sync_api.expect(detail).to_contain_text("0: tool weather.get (no weather today)")
+        sync_api.expect(detail).to_contain_text("the rules you keep for this agent")
+        # The Agents panel lists the rules, and how many it refused.
+        page.get_by_test_id("agents-open").click()
+        rules = page.get_by_test_id("agent-rules")
+        sync_api.expect(rules).to_contain_text(
+            "weather.get (no weather today, as kept; not signed)")
+        sync_api.expect(rules).to_contain_text("refused in this run")
+        page.get_by_test_id("agents-close").click()
+        # A rule from the first model call: its action, restricted, for this agent only.
+        steps.locator("li", has_text="weather_get").first.click()
+        page.get_by_test_id("rule-open").click()
+        picker = page.get_by_test_id("rule-picker")
+        picker.get_by_test_id("rule-item").select_option(index=0)
+        sync_api.expect(picker.get_by_test_id("rule-choices")).to_contain_text(
+            "tool weather_get (would have caught 1 in this run)")
+        picker.get_by_test_id("rule-reason").fill("ask a person")
+        agent = picker.get_by_test_id("rule-section").input_value()
+        sync_api.expect(picker.get_by_test_id("rule-line")).to_have_text(
+            "- restrict tool weather_get: ask a person")
+        picker.get_by_test_id("rule-add").click()
+        sync_api.expect(picker.get_by_test_id("rule-result")).to_contain_text(
+            f"Added to {agent} in controls.md")
+        sections, _ = controls.parse(path.read_text())
+        assert [r.pattern for r in sections[agent].restrict] == ["weather_get"]
+        assert controls.SHARED not in sections or not sections[controls.SHARED].restrict
+        picker.get_by_test_id("rule-add").click()
+        sync_api.expect(picker.get_by_test_id("rule-result")).to_contain_text("Already in")
+        picker.get_by_test_id("rule-close").click()
+        # The whole run, as a preference for every agent.
+        page.get_by_test_id("run-rule-open").click()
+        picker = page.get_by_test_id("rule-picker")
+        sync_api.expect(picker.get_by_test_id("rule-choices")).to_contain_text(
+            "the tool weather_get, which this run asked for")
+        picker.get_by_test_id("rule-prefer").check()
+        picker.get_by_test_id("rule-text").fill("Answer from what you know first.")
+        picker.get_by_test_id("rule-section").select_option("All agents")
+        picker.get_by_test_id("rule-add").click()
+        sync_api.expect(picker.get_by_test_id("rule-result")).to_contain_text("Added to All agents")
+        assert controls.for_agent(path.read_text(), "anyone").prefer == (
+            "Answer from what you know first.",)
+        assert page.problems == []
     finally:
         stop()

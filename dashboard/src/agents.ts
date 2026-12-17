@@ -11,6 +11,7 @@ import type { ManifestView } from "./manifest";
 import { sameTool as verifierSameTool } from "@agentrust-io/trust-record-verify";
 import type { Block, Verified } from "./model";
 import type { PolicyView } from "./policy";
+import type { ControlsView } from "./rules";
 
 export interface Fact {
   label: string;
@@ -68,6 +69,8 @@ export interface AgentInfo {
   limits: Fact[];
   activity: Fact[];
   policies: { id: string; effect: string }[];
+  /** The rules the person keeps for it (the contract's controls). */
+  rules: Fact[];
 }
 
 export interface AgentInput {
@@ -83,6 +86,8 @@ export interface AgentInput {
   guidance?: ReadonlyMap<string, string> | null;
   /** The command the run started, kept and checked (run_start's command). */
   command?: string | null;
+  /** The contract's controls, with what was kept for them checked (rules.ts). */
+  controls?: ControlsView | null;
 }
 
 const NO_ONE = new Set(["timeout", "shutdown", "remembered"]);
@@ -270,7 +275,29 @@ export function agentInfo(input: AgentInput): AgentInfo {
     name: input.label || str(contract.name ?? requester.id ?? input.run), role: input.role, run: input.run,
     runId: start ? verified.digests[blocks.indexOf(start)] ?? null : null, status: outcome, identity, protection,
     models: [...models.values()], modelScope, tools, toolScope, handOffs, oversight, limits, activity, policies,
+    rules: rulesOf(input.controls ?? null, blocks),
   };
+}
+
+/** The rules the person keeps for the agent, as the contract signs them. */
+export function rulesOf(controls: ControlsView | null, blocks: readonly Block[]): Fact[] {
+  if (!controls) return [];
+  const out: Fact[] = controls.rules.map((r, n) => ({
+    label: `restrict ${r.kind} (rule ${n})`,
+    value: r.pattern === null ? "its pattern is a commitment; the pattern is not kept with this run"
+      : `${r.pattern}${r.reason ? ` (${r.reason}, as kept; not signed)` : ""}`,
+    source: r.source ?? "signed",
+  }));
+  out.push({ label: "refusals before the run stops", value: String(controls.limit), source: "signed" });
+  if (controls.explore) out.push({ label: "a refusal", value: "is explored: the model proposes other ways, you choose", source: "signed" });
+  if (controls.instructed) {
+    out.push(controls.instructions !== null
+      ? { label: "told the model", value: controls.instructions, source: "kept" }
+      : { label: "told the model", value: "a text the contract commits to (not kept with this run)", source: "signed" });
+  }
+  const refused = blocks.filter((b) => b.kind === "approval" && b.body?.approver === "controls").length;
+  out.push({ label: "refused in this run", value: String(refused), source: "derived" });
+  return out;
 }
 
 function manifestWords(read: unknown): string {

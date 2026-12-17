@@ -817,6 +817,9 @@ export function describe(block: Block, run?: readonly Block[]): string {
     case "policy_decision":
       return `${str(body.tool)}: ${str(body.decision)}`;
     case "approval": {
+      if (body.approver === "controls") {
+        return `refused by your controls: ${typeof body.tool === "string" ? body.tool : "an action"} (rule ${String(body.rule)})`;
+      }
       const who = body.approver === "timeout" ? "no answer in time" : body.approver === "shutdown" ? "run ended first"
         : body.approver === "remembered" ? "allowed again" : "person";
       const what = typeof body.tool === "string" ? body.tool : "an action";

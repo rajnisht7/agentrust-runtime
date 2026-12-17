@@ -3,8 +3,33 @@
 // connected (machine.ts). A target's text shows when kept content matched its
 // signed commitment; otherwise the commitment itself.
 
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import { FOLDED, type Entry, type Group, type MachineView, type Process } from "./machine";
+import { hostOfTarget, type Item } from "./rules";
+
+// "Add to controls" for an entry, when the page may change the rules.
+const MakeRule = createContext<((items: readonly Item[]) => void) | null>(null);
+
+/** An entry as what a rule could be made of: a program, a host, or a file. */
+export function entryItem(entry: Entry, command: string | null = null): Item | null {
+  if (entry.text === null) return null;
+  if (entry.op === "exec") return { kind: "program", path: entry.text, command };
+  if (entry.op === "connect" || entry.op === "send") {
+    const host = hostOfTarget(entry.text);
+    return host ? { kind: "host", host } : null;
+  }
+  return { kind: "file", path: entry.text };
+}
+
+function RuleButton({ item }: { item: Item | null }) {
+  const make = useContext(MakeRule);
+  if (!make || !item) return null;
+  return (
+    <button onClick={() => make([item])} data-testid="machine-rule"
+      title="Make a rule of this for the agent's next runs (controls.md)"
+      className="ml-1 shrink-0 rounded border border-neutral-300 px-1 text-[10px] dark:border-neutral-700">
+      + rule</button>);
+}
 
 const PLACE_WORD: Record<string, string> = {
   work: "the work folder", agent: "the agent's own files", private: "private places",
@@ -45,6 +70,7 @@ function Row({ entry }: { entry: Entry }) {
         <Flags flags={entry.flags} />
       </span>
       {entry.count > 1 && <span className="shrink-0 text-neutral-500">×{entry.count}</span>}
+      <RuleButton item={entryItem(entry)} />
     </li>
   );
 }
@@ -102,6 +128,7 @@ function Tree({ view, number }: { view: MachineView; number: number }) {
             <span key={i} className="mr-2">
               <Name text={r.text} commitment={r.target} />
               {r.argv && r.argv.length > 1 && <Args text={r.argv.slice(1).join(" ")} />}
+              <RuleButton item={entryItem(r, p.ranFor.find((f) => f.text !== null)?.text ?? null)} />
             </span>))
         : <span className="text-neutral-500">(started by a fork; ran nothing new)</span>}
       {p.toolRun && (
@@ -119,7 +146,11 @@ function Tree({ view, number }: { view: MachineView; number: number }) {
   );
 }
 
-export function MachinePanel({ view, onClose }: { view: MachineView; onClose: () => void }) {
+export function MachinePanel({ view, onClose, onRule }: {
+  view: MachineView; onClose: () => void;
+  /** Open "Add to controls" with these items; none: the page may not change the rules. */
+  onRule?: (items: readonly Item[]) => void;
+}) {
   const [tab, setTab] = useState<"programs" | "files" | "network">("programs");
   useEffect(() => {
     const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -131,6 +162,7 @@ export function MachinePanel({ view, onClose }: { view: MachineView; onClose: ()
                 ["files", `Files (${view.files.reduce((n, g) => n + g.entries.length, 0)})`],
                 ["network", `Network (${view.network.reduce((n, g) => n + g.entries.length, 0)})`]] as const;
   return (
+    <MakeRule.Provider value={onRule ?? null}>
     <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/40" onClick={onClose}>
       <div role="dialog" aria-modal="true" aria-label="What the agent did on this machine"
            data-testid="machine-panel"
@@ -165,5 +197,6 @@ export function MachinePanel({ view, onClose }: { view: MachineView; onClose: ()
         </div>
       </div>
     </div>
+    </MakeRule.Provider>
   );
 }

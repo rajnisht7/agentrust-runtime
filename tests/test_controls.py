@@ -420,3 +420,23 @@ def test_names_in_the_clear_are_names(line: str, ok: bool) -> None:
     assert (problems == []) is ok
     if not ok:
         assert "pattern is letters, digits" in problems[0].message
+
+
+def test_a_runs_kept_controls_are_served_in_their_shape_only(served) -> None:
+    import json
+
+    url, _ = served
+    runs = pathlib.Path(url and served[1]).parent.parent / "runs"
+    directory = runs / "20261217T000000Z-00000000"
+    for sub in ("blocks", "edges", "logs", "tips"):
+        (directory / sub).mkdir(parents=True)
+    (directory / "contract.json").write_text("{}")
+    (directory / "controls.json").write_text(json.dumps({
+        "salt": "c2FsdA", "instructions": "RULES", "extra": "no",
+        "restrict": [{"kind": "tool", "pattern": "x", "reason": "why", "other": 1}, "bad",
+                     {"kind": 5}]}))
+    got = httpx.get(f"{url}/api/runs/{directory.name}/inputs").json()
+    assert got["controls"] == {"salt": "c2FsdA", "instructions": "RULES", "restrict": [
+        {"kind": "tool", "pattern": "x", "reason": "why"}, {}]}
+    (directory / "controls.json").write_text('["not", "kept"]')
+    assert httpx.get(f"{url}/api/runs/{directory.name}/inputs").json()["controls"] is None

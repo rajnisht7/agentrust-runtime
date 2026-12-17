@@ -504,7 +504,11 @@ class Runs:
                 "trust_anchor": _json(directory / "agent-manifest-trust-anchor.json"),
                 # Only for a run that holds actions for a person.
                 **({"approvals": _guidance(_json(directory / "approvals-rules.json"))}
-                   if (directory / "approvals-rules.json").exists() else {})}
+                   if (directory / "approvals-rules.json").exists() else {}),
+                # The controls' patterns, reasons and text, for the page to check
+                # against the contract's commitments.
+                **({"controls": _controls(_json(directory / "controls.json"))}
+                   if (directory / "controls.json").exists() else {})}
 
     def audit(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
@@ -587,6 +591,21 @@ def _guidance(rules: Any) -> dict[str, Any] | None:
     return {"guidance": {tool: g for tool, v in given.items() if (g := kept(v))}
             if isinstance(given, dict) else {},
             "default_guidance": kept(rules.get("default_guidance"))}
+
+
+def _controls(kept: Any) -> dict[str, Any] | None:
+    """A run's kept controls (run.py's controls.json) in their shape only."""
+    if not isinstance(kept, dict) or not isinstance(kept.get("salt"), str):
+        return None
+    rules = kept.get("restrict")
+    return {
+        "salt": kept["salt"],
+        "restrict": [{k: r.get(k) for k in ("kind", "pattern", "reason")
+                      if isinstance(r.get(k), str)} for r in rules if isinstance(r, dict)]
+        if isinstance(rules, list) else [],
+        "instructions": kept.get("instructions") if isinstance(
+            kept.get("instructions"), str) else None,
+    }
 
 
 def _sse(event: str, data: Any) -> bytes:

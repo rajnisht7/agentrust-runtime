@@ -10,6 +10,7 @@
 // as not kept.
 
 import { approverWords } from "./asks";
+import { ruleWords, type RuleView } from "./rules";
 import { howEnded, type Block } from "./model";
 import { clock } from "./time";
 
@@ -264,6 +265,8 @@ export interface Context {
   logs?: ReadonlyMap<string, string>;
   /** Approvals' guidance texts, by the contract's commitment, already checked. */
   guidance?: ReadonlyMap<string, string>;
+  /** The contract's restrictions, by position, patterns kept checked (rules.ts). */
+  rules?: readonly RuleView[];
 }
 
 function seconds(ms: number): string {
@@ -427,6 +430,11 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
         : "denied: the action never reached the agent");
       if (typeof body.tool === "string") signed("action", `${body.tool} (position ${String(body.index)} of what the model asked for)`);
       signed("answered by", approverWords(body.approver));
+      if (typeof body.rule === "number") {
+        const rule = ctx.rules?.[body.rule];
+        out.push({ label: "by the rule", source: rule?.source ?? "signed",
+                   value: `${body.rule}: ${ruleWords(rule)}${rule?.reason ? ` (${rule.reason})` : ""}` });
+      }
       if (typeof body.approves === "string") signed("answers", body.approves);
       if (body.args !== undefined) {
         kept("its input", body.args, (b) => {
@@ -556,7 +564,8 @@ export function summary(block: Block, ctx: Context): string | null {
   }
   if (block.kind === "approval" && typeof body.tool === "string") {
     const args = value(body.args);
-    const verb = body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
+    const verb = body.approver === "controls" ? "refused by your controls"
+      : body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
       : "denied";
     if (args) return `${verb}: ${body.tool}(${compact(parse(args) ?? text(args))})`;
   }

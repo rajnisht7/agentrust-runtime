@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
-import { namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
+import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { contractSections } from "./contract";
 import { clock } from "./time";
 import { Graph } from "./Graph";
@@ -9,6 +9,8 @@ import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
 import { AgentsPanel, type Related } from "./AgentsPanel";
+import { RulePicker } from "./RulePicker";
+import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
 import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
@@ -64,6 +66,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [agentsOpen, setAgentsOpen] = useState(false);
   const [machineOpen, setMachineOpen] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
+  // What "Add to controls" makes a rule of, while its picker is open.
+  const [rulesOpen, setRulesOpen] = useState<readonly Item[] | null>(null);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
   const [tab, setTab] = useState<Tab>("steps");
@@ -73,12 +77,21 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // hash cMCP signed, before any policy text is shown.
   const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown;
                                           manifest?: string | null; trust_anchor?: unknown;
-                                          approvals?: unknown } | null>(null);
+                                          approvals?: unknown; controls?: unknown } | null>(null);
   // Approvals' guidance texts, each checked against the contract's commitment.
   const [guidance, setGuidance] = useState<ReadonlyMap<string, string>>(new Map());
   useEffect(() => {
     let current = true;
     void checkedGuidance(inputs?.approvals ?? null, run.contract).then((g) => current && setGuidance(g));
+    return () => {
+      current = false;
+    };
+  }, [inputs, run.contract]);
+  // The contract's controls, with the patterns and text kept for them checked.
+  const [ruled, setRuled] = useState<ControlsView | null>(null);
+  useEffect(() => {
+    let current = true;
+    void controlsView(run.contract, inputs?.controls ?? null, checkedTask).then((v) => current && setRuled(v));
     return () => {
       current = false;
     };
@@ -285,8 +298,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       named,
       logs: details ? logs : undefined,
       guidance,
+      rules: ruled?.rules,
     };
-  }, [verified, kept, details, available, names.task, named, logs, guidance]);
+  }, [verified, kept, details, available, names.task, named, logs, guidance, ruled]);
   // The step list with each held action right after the model call that asked
   // for it: where the action's own block comes once it is approved.
   const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
@@ -314,6 +328,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     );
   }
   const node = selected ? byDigest.get(selected) ?? null : null;
+  const blockMap = new Map((verified?.blocks ?? []).map((b, i) => [verified?.digests[i] ?? "", b]));
+  const everything = rulesOpen ? runItems(verified?.blocks ?? [], blockMap, kept.values) : [];
+  const nodeItems = served && node && !node.missing ? blockItems(node.block, blockMap, kept.values) : [];
+  const agent = verified ? agentSection(commandOf(verified, context)) : null;
   return (
     <div className="flex h-full flex-col">
       <header className="flex items-start gap-4 border-b border-neutral-200 p-3 dark:border-neutral-800">
@@ -328,6 +346,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             title="What the agent did on this machine: the programs it ran, the files it used, where it connected"
             className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
             On this machine
+          </button>)}
+        {served && (
+          <button onClick={() => setRulesOpen([runItem(runItems(verified?.blocks ?? [], blockMap, kept.values),
+                                                       context?.task ?? null)])}
+            data-testid="run-rule-open"
+            title="Make a rule of this whole run for the agent's next runs (controls.md)"
+            className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
+            Add to controls
           </button>)}
         <button onClick={() => setAgentsOpen(true)} data-testid="agents-open" aria-label="The run's agents"
           title="The run's agents: who each is, what each may do and must ask, and what each did"
@@ -448,15 +474,25 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                     onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, remember, explore) => void answer(selectedAsk, allow, remember, explore)} />
-            : node ? <Detail node={node} context={details ? context : null} />
+            : node ? <>
+                {nodeItems.length > 0 && (
+                  <button onClick={() => setRulesOpen(nodeItems)} data-testid="rule-open"
+                    title="Make a rule of this for the agent's next runs: restrict it, or prefer it (controls.md)"
+                    className="mb-2 rounded border border-neutral-300 px-2 py-0.5 dark:border-neutral-700">
+                    Add to controls…</button>)}
+                <Detail node={node} context={details ? context : null} />
+              </>
             : <Findings run={run} verified={analysis} />}
         </section>
       </div>
-      {machineOpen && machine && <MachinePanel view={machine} onClose={() => setMachineOpen(false)} />}
+      {machineOpen && machine && <MachinePanel view={machine} onClose={() => setMachineOpen(false)}
+                                               onRule={served ? setRulesOpen : undefined} />}
+      {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
+                                onClose={() => setRulesOpen(null)} />}
       {agentsOpen && verified && (
         <AgentsPanel onClose={() => setAgentsOpen(false)} related={related} served={served}
           current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,
-                     manifest, guidance, command: commandOf(verified, context) }} />
+                     manifest, guidance, command: commandOf(verified, context), controls: ruled }} />
       )}
       {hovered && context && byDigest.get(hovered.digest) && !byDigest.get(hovered.digest)?.missing && (
         <InfoBox at={hovered} node={byDigest.get(hovered.digest) as Node} context={context} />
