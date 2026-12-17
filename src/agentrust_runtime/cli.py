@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from typing import Any
@@ -95,6 +96,13 @@ def main(argv: list[str] | None = None) -> int:
     view = sub.add_parser("dashboard", help="view the runs in a runs directory, on 127.0.0.1")
     view.add_argument("--runs-dir", type=pathlib.Path, default=pathlib.Path("agentrust-runs"))
     view.add_argument("--port", type=int, default=8700)
+    view.add_argument("--controls", type=pathlib.Path, metavar="FILE",
+                      help="the rules file to show and edit (default: controls.md in the config "
+                           "directory)")
+
+    rule = sub.add_parser("controls", help="where the rules file (controls.md) is, and whether "
+                          "its rules are valid")
+    rule.add_argument("--agent", help="also list the rules a run of this agent gets")
 
     answer = sub.add_parser("approve", help="list the actions a run holds for a person, or "
                             "answer one")
@@ -151,6 +159,8 @@ def main(argv: list[str] | None = None) -> int:
             return _host(args)
         if args.command == "approve":
             return _approve(args)
+        if args.command == "controls":
+            return _controls(args)
         if args.command == "tracked":
             from agentrust_runtime import launch as launcher
 
@@ -167,7 +177,41 @@ def _dashboard(args: argparse.Namespace) -> int:
 
     print(f"agentrust: dashboard for {args.runs_dir} at http://127.0.0.1:{args.port}",
           file=sys.stderr)
-    uvicorn.run(create_app(args.runs_dir), host="127.0.0.1", port=args.port, log_level="warning")
+    from agentrust_runtime import controls, launch
+
+    path = args.controls or launch.config_dir(os.environ) / controls.FILE
+    uvicorn.run(create_app(args.runs_dir, controls=path), host="127.0.0.1", port=args.port,
+                log_level="warning")
+    return 0
+
+
+def _controls(args: argparse.Namespace) -> int:
+    from agentrust_runtime import controls, launch
+
+    path = launch.config_dir(os.environ) / controls.FILE
+    try:
+        text = controls.read(path)
+    except FileNotFoundError:
+        print(f"{path}: none yet (the dashboard's Controls makes it)")
+        return 0
+    except (OSError, UnicodeDecodeError, controls.ControlsError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return 1
+    sections, problems = controls.parse(text)
+    for p in problems:
+        print(f"{path}:{p.line}: {p.message}", file=sys.stderr)
+    if problems:
+        return 1
+    print(f"{path}: {sum(len(s.restrict) + len(s.prefer) for s in sections.values())} rules in "
+          f"{len(sections)} sections")
+    if args.agent:
+        got = controls.for_agent(text, args.agent, path)
+        for r in got.restrict:
+            print(f"  restrict {r.kind} {r.pattern}" + (f": {r.reason}" if r.reason else "")
+                  + f"  ({r.section}, line {r.line})")
+        for text_ in got.prefer:
+            print(f"  prefer: {text_}")
+        print(f"  limit {got.limit}")
     return 0
 
 

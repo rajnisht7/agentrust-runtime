@@ -403,6 +403,36 @@ allow-once or restore since (`revoked_used`) and a change no person made, or on
 an edge that does not enforce it (`authority_invalid`). `approvals.jsonl`
 carries the requests and what each edge signed (`agentrust_runtime.asks`).
 
+## Rules for your agents (controls.md)
+
+`controls.md` in the config directory (`~/.config/agentrust/`) holds rules you
+keep for the agents you run: what they must not do, and what you prefer. Open
+it from the dashboard's **Controls** (it is made on the first save), or edit it
+by hand; `agentrust controls [--agent NAME]` says where it is and checks it.
+
+```markdown
+## All agents
+
+- restrict tool WebSearch: no web searches
+- restrict command `git push --force*`
+- prefer: Use pytest for tests, not unittest.
+
+## claude
+
+- restrict model claude-opus-*
+- limit 5
+```
+
+Rules in `## All agents` apply to every agent; rules in a section named for an
+agent (its name as `agentrust <agent>` gives it) apply to that agent only, and
+its `limit` replaces the shared one. A **restrict** rule names a `tool`,
+`command`, `model`, `agent`, `path`, `host` or `program`, with `*` for any text
+(quote a pattern with spaces in backticks) and an optional reason. A
+**prefer** rule is text for the model. Each list line in a section must be a
+rule: a line that is not one is a problem, and a run whose rules file has a
+problem does not start (the dashboard shows each problem and does not save it).
+Rules apply from each agent's next run.
+
 ## Dashboard
 
 ```

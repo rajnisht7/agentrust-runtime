@@ -7,6 +7,7 @@ import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { GroupView } from "./group";
+import { ControlsPanel } from "./ControlsPanel";
 import VerifyWorker from "./verify.worker?worker&inline";
 
 interface Summary {
@@ -48,6 +49,7 @@ export function App() {
   // last run's status is never shown for it.
   const [openCount, setOpenCount] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
+  const [controlsOpen, setControlsOpen] = useState(false);
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
   const [expanded, setExpanded] = useExpanded();
@@ -160,6 +162,12 @@ export function App() {
               {waitingWords(waiting, choosing)}
             </button>
           )}
+          {SERVED && (
+            <button onClick={() => setControlsOpen(true)} data-testid="controls-open"
+              title="Rules for your agents: what they must not do, and what you prefer (controls.md)"
+              className="mt-2 block w-full rounded border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
+              Controls
+            </button>)}
           <NotifyToggle />
         </header>
         <nav className="flex-1 overflow-y-auto" aria-label="Runs">
@@ -254,6 +262,7 @@ export function App() {
         </div>
         </div>
       </main>
+      {controlsOpen && <ControlsPanel onClose={() => setControlsOpen(false)} />}
     </div>
   );
 }

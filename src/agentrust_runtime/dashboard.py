@@ -38,6 +38,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -57,6 +58,7 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from agentrust_runtime import asks
+from agentrust_runtime import controls as rules
 
 #: Where ``npm run build`` in ``dashboard/`` puts the page.
 STATIC = pathlib.Path(__file__).parent / "dashboard_static"
@@ -592,8 +594,11 @@ def _sse(event: str, data: Any) -> bytes:
 
 
 def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
-               poll: float = POLL_SECONDS) -> Starlette:
+               poll: float = POLL_SECONDS, controls: pathlib.Path | None = None) -> Starlette:
+    """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
+    it shows and edits."""
     runs = Runs(runs_dir)
+    saving = threading.Lock()
 
     # File reads run in a thread, so a large bundle never stalls the live streams.
     async def list_runs(_request: Request) -> Response:
@@ -755,6 +760,89 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         return (JSONResponse(found) if found is not None
                 else JSONResponse({"error": "no such run"}, 404))
 
+    def controls_state() -> tuple[int, dict[str, Any]]:
+        """The rules file as the page shows it: its text (the starting template
+        when there is none yet), a version to save against, and its problems."""
+        assert controls is not None
+        try:
+            text, exists = rules.read(controls), True
+        except FileNotFoundError:
+            text, exists = rules.TEMPLATE, False
+        except rules.ControlsError as exc:
+            return 500, {"error": str(exc)}
+        except (OSError, UnicodeDecodeError) as exc:
+            return 500, {"error": f"{controls} could not be read: {exc}"}
+        sections, problems = rules.parse(text)
+        return 200, {
+            "path": str(controls), "exists": exists, "text": text,
+            "version": hashlib.sha256(text.encode()).hexdigest() if exists else None,
+            "problems": [{"line": p.line, "message": p.message} for p in problems],
+            "sections": [{"name": s.name, "restrict": len(s.restrict), "prefer": len(s.prefer),
+                          "limit": s.limit} for s in sections.values()],
+            "kinds": rules.KINDS, "shared": rules.SHARED, "default_limit": rules.DEFAULT_LIMIT,
+        }
+
+    def controls_save(body: Any) -> tuple[int, dict[str, Any]]:
+        assert controls is not None
+        with saving:
+            status, now = controls_state()
+            if status != 200:
+                return status, now
+            if isinstance(body, dict) and set(body) == {"text", "version"}:
+                text = body["text"]
+                if not isinstance(text, str) or (body["version"] is not None
+                                                 and not isinstance(body["version"], str)):
+                    return 400, {"error": 'send {"text": the file, "version": as read}'}
+                if body["version"] != now["version"]:
+                    return 409, {"error": "the file changed since it was read; reload it",
+                                 "controls": now}
+                if len(text.encode()) > rules.MAX_BYTES:
+                    return 400, {"error": f"the file is at most {rules.MAX_BYTES} bytes"}
+                _, problems = rules.parse(text)
+                if problems:
+                    return 400, {"error": "not saved: the rules have problems",
+                                 "problems": [{"line": p.line, "message": p.message}
+                                              for p in problems]}
+                added = None
+            elif isinstance(body, dict) and set(body) == {"section", "rule"}:
+                if not isinstance(body["section"], str) or not isinstance(body["rule"], str):
+                    return 400, {"error": 'send {"section": a name, "rule": one rule line}'}
+                try:
+                    text, added = rules.add(now["text"], body["section"], body["rule"])
+                except ValueError as exc:
+                    return 400, {"error": str(exc)}
+            else:
+                return 400, {"error": 'send {"text", "version"} to save the file, or '
+                                      '{"section", "rule"} to add a rule'}
+            try:
+                rules.write(controls, text)
+            except OSError as exc:
+                return 500, {"error": f"{controls} could not be written: {exc}"}
+            status, saved = controls_state()
+            if added is not None:
+                saved["added"] = added
+            return status, saved
+
+    async def controls_file(request: Request) -> Response:
+        """GET: the rules file (controls.md). POST ``{"text", "version"}``: save
+        it whole, if it has no problems and did not change since it was read;
+        ``{"section", "rule"}``: add one rule to a section. From the page only."""
+        if controls is None:
+            return JSONResponse({"error": "this dashboard has no rules file"}, 404)
+        if request.method == "GET":
+            status, state = await asyncio.to_thread(controls_state)
+            return JSONResponse(state, status)
+        origin = request.headers.get("origin")
+        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
+                or origin != f"{request.url.scheme}://{request.url.netloc}"):
+            return JSONResponse({"error": "only the dashboard page may change the rules"}, 403)
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        status, state = await asyncio.to_thread(controls_save, body)
+        return JSONResponse(state, status)
+
     async def page(_request: Request) -> Response:
         data = _read(static / "index.html")
         if data is None:
@@ -774,6 +862,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/asks", run_asks, methods=["GET", "POST"]),
         Route("/api/runs/{name}/authority", run_authority),
         Route("/api/events", list_events),
+        Route("/api/controls", controls_file, methods=["GET", "POST"]),
     ]
     hosts = ["127.0.0.1", "localhost"]
     middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=hosts)]

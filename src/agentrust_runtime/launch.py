@@ -49,6 +49,8 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from agentrust_runtime import controls as controls_file
+
 #: Where each provider's SDK sends requests unless told otherwise.
 PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
 #: The variable each provider's SDK reads its base URL from.
@@ -282,22 +284,25 @@ def _alive(pid: int) -> bool:
 
 def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
               start: Callable[[list[str], pathlib.Path], int] | None = None,
-              wait_seconds: float = 20.0) -> str:
-    """The URL of the dashboard for *runs_dir*: the one already running (as
-    *state* records it, and only if it still answers), or a new one started in
-    the background, which outlives this run."""
+              wait_seconds: float = 20.0, controls: pathlib.Path | None = None) -> str:
+    """The URL of the dashboard for *runs_dir* (and the rules file *controls*):
+    the one already running (as *state* records it, and only if it still
+    answers), or a new one started in the background, which outlives this run."""
     _private_dir(state.parent)
     try:
         known = json.loads(state.read_text(encoding="utf-8"))
         url = f"http://127.0.0.1:{int(known['port'])}"
-        if (known.get("runs_dir") == str(runs_dir) and _alive(int(known["pid"]))
+        if (known.get("runs_dir") == str(runs_dir)
+                and known.get("controls") == (str(controls) if controls else None)
+                and _alive(int(known["pid"]))
                 and _answers(url)):
             return url
     except (OSError, ValueError, KeyError, TypeError):
         pass
     port = DASHBOARD_PORT if _port_free(DASHBOARD_PORT) else _free_port()
     argv = [sys.executable, "-m", "agentrust_runtime.cli", "dashboard",
-            "--runs-dir", str(runs_dir), "--port", str(port)]
+            "--runs-dir", str(runs_dir), "--port", str(port),
+            *(["--controls", str(controls)] if controls else [])]
     pid = (start or _start_background)(argv, state.with_name("dashboard.log"))
     url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + wait_seconds
@@ -306,7 +311,8 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
             raise ValueError(f"the dashboard did not start; see {state.with_name('dashboard.log')}")
         time.sleep(0.1)
     temp = state.with_suffix(".tmp")
-    temp.write_text(json.dumps({"pid": pid, "port": port, "runs_dir": str(runs_dir)}),
+    temp.write_text(json.dumps({"pid": pid, "port": port, "runs_dir": str(runs_dir),
+                                "controls": str(controls) if controls else None}),
                     encoding="utf-8")
     os.chmod(temp, 0o600)
     temp.replace(state)
@@ -465,6 +471,11 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     except ValueError as exc:
         say(str(exc))
         return EXIT_SETUP
+    try:  # rules that may be wrong are not half applied: the run does not start
+        controls_file.load(config_dir(environ) / controls_file.FILE, program)
+    except (controls_file.ControlsError, OSError, UnicodeDecodeError) as exc:
+        say(f"{exc}; fix it (the dashboard's Controls shows each problem)")
+        return EXIT_SETUP
     routes = upstreams(profile, environ)
     unwatched = "--no-watch" if not options.watch else unavailable()
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
@@ -473,7 +484,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     try:
         key, made = requester_key(config_dir(environ) / "requester.pem")
         runs = _private_dir(data_dir(environ) / "runs")
-        url = dashboard(runs, state_dir(environ) / "dashboard.json")
+        url = dashboard(runs, state_dir(environ) / "dashboard.json",
+                        controls=config_dir(environ) / controls_file.FILE)
     except (OSError, ValueError) as exc:
         say(str(exc))
         return EXIT_SETUP

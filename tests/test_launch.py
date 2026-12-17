@@ -14,6 +14,7 @@ import sys
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 import pytest
 
 from agentrust_runtime import launch
@@ -206,6 +207,52 @@ def test_a_dead_dashboard_is_replaced(tmp_path):
     with pytest.raises(ValueError, match="did not start"):
         launch.dashboard(tmp_path / "runs", state, start=start, wait_seconds=0.3)
     assert started and started[0][-4:-2] == ["--runs-dir", str(tmp_path / "runs")]
+
+
+def test_the_dashboard_edits_this_machines_rules(home, upstream, monkeypatch):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    # Its own port: launches racing for 8700 in parallel tests could meet another's.
+    monkeypatch.setattr(launch, "DASHBOARD_PORT", launch._free_port())
+    _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    state = json.loads((launch.state_dir(home) / "dashboard.json").read_text())
+    assert state["controls"] == str(launch.config_dir(home) / "controls.md")
+    got = httpx.get(f"http://127.0.0.1:{state['port']}/api/controls", timeout=10).json()
+    assert got["path"] == state["controls"] and got["exists"] is False
+
+
+def test_a_rules_file_with_a_problem_stops_the_run_before_it_starts(home, upstream):
+    home["ANTHROPIC_BASE_URL"] = upstream
+    path = launch.config_dir(home) / "controls.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("## All agents\n- restirct tool WebSearch\n")
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == EXIT_SETUP and "line 2: not a rule" in said
+    assert not (launch.data_dir(home) / "runs").exists() or not any(
+        (launch.data_dir(home) / "runs").iterdir())
+    path.write_text("## All agents\n- restrict tool WebSearch\n")
+    assert _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])[0] == 0
+
+
+def test_a_dashboard_for_another_rules_file_is_not_reused(tmp_path, monkeypatch):
+    state = tmp_path / "state" / "dashboard.json"
+    state.parent.mkdir()
+    runs = tmp_path / "runs"
+    mine = tmp_path / "cfg" / "controls.md"
+    monkeypatch.setattr(launch, "_answers", lambda url: True)  # alive and answering
+    started: list[list[str]] = []
+
+    def start(argv: list[str], log: pathlib.Path) -> int:
+        started.append(argv)
+        return os.getpid()
+
+    for other in (None, str(tmp_path / "elsewhere.md")):
+        state.write_text(json.dumps({"pid": os.getpid(), "port": 1, "runs_dir": str(runs),
+                                     "controls": other}))
+        launch.dashboard(runs, state, start=start, controls=mine)
+        assert started.pop()[-2:] == ["--controls", str(mine)]
+        assert json.loads(state.read_text())["controls"] == str(mine)
+    launch.dashboard(runs, state, start=start, controls=mine)
+    assert started == []  # the same runs and rules: reused
 
 
 def test_unknown_first_words_go_to_the_launcher(monkeypatch):

@@ -1349,3 +1349,57 @@ def test_which_action_a_program_ran_for_is_shown(page: Any, setup: dict[str, Any
             "no approved action asked for this")
     finally:
         stop()
+
+
+def test_the_rules_file_is_edited_from_the_page(page: Any, tmp_path: pathlib.Path) -> None:
+    from agentrust_runtime import controls
+
+    (tmp_path / "runs").mkdir()
+    path = tmp_path / "cfg" / controls.FILE
+    url, stop = serve(create_app(tmp_path / "runs", controls=path))
+    try:
+        page.goto(url + "/")
+        page.get_by_test_id("controls-open").click()
+        panel = page.get_by_test_id("controls-panel")
+        sync_api.expect(panel.get_by_test_id("controls-path")).to_contain_text("not made yet")
+        text = panel.get_by_test_id("controls-text")
+        sync_api.expect(text).to_have_value(controls.TEMPLATE)
+        # A rule with a problem is shown, not saved; its line is selected on a click.
+        text.fill(controls.TEMPLATE + "- restirct tool WebSearch\n")
+        panel.get_by_test_id("controls-save").click()
+        problems = panel.get_by_test_id("controls-problems")
+        line = len(controls.TEMPLATE.splitlines()) + 1
+        sync_api.expect(problems).to_contain_text(f"line {line}: not a rule")
+        assert not path.exists()
+        problems.get_by_role("button", name=f"line {line}").click()
+        selected = page.evaluate("() => { const t = document.querySelector("
+                                 "'[data-testid=controls-text]');"
+                                 " return t.value.slice(t.selectionStart, t.selectionEnd); }")
+        assert selected == "- restirct tool WebSearch"
+        text.fill(controls.TEMPLATE + "- restrict tool WebSearch: no web\n")
+        panel.get_by_test_id("controls-save").click()
+        sync_api.expect(panel.get_by_test_id("controls-saved")).to_be_visible()
+        sync_api.expect(panel.get_by_test_id("controls-sections")).to_contain_text(
+            "All agents: 1 restrict, 0 prefer")
+        assert controls.for_agent(path.read_text(), "x").restrict[0].pattern == "WebSearch"
+        # Saved again, against the version the first save gave.
+        text.fill(controls.TEMPLATE + "- restrict tool WebSearch: no web\n- prefer: be brief\n")
+        panel.get_by_test_id("controls-save").click()
+        sync_api.expect(panel.get_by_test_id("controls-sections")).to_contain_text("1 prefer")
+        assert path.read_text().endswith("- prefer: be brief\n")
+        # Changed on disk meanwhile: the save is refused, the file kept.
+        path.write_text(path.read_text() + "- prefer: from elsewhere\n")
+        text.fill(controls.TEMPLATE)
+        panel.get_by_test_id("controls-save").click()
+        sync_api.expect(panel.get_by_test_id("controls-error")).to_contain_text("changed since")
+        assert path.read_text().endswith("- prefer: from elsewhere\n")
+        page.once("dialog", lambda d: d.accept())
+        panel.get_by_test_id("controls-reload").click()
+        sync_api.expect(text).to_have_value(re.compile("from elsewhere"))
+        panel.get_by_test_id("controls-close").click()
+        sync_api.expect(panel).to_be_hidden()
+        # Only the two refusals this test made, which the browser logs as such.
+        assert [p for p in page.problems if not re.search(r"status of (400|409)\b", p)] == []
+        assert len(page.problems) == 2
+    finally:
+        stop()
