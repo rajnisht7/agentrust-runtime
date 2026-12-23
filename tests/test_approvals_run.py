@@ -171,6 +171,44 @@ def test_a_stop_asked_for_just_before_the_agent_exits_still_blocks_the_run(setup
     assert any("stopped the run" in n for n in result.notes)
 
 
+STOPPED_PLAN = [["ignore-term"], ["model", "fake-tool"], ["model", "fake-tool"], ["sleep", 1.5],
+                ["tool", "weather.get", {"city": "Paris", "days": 3}]]
+
+
+def test_an_approved_call_runs_when_the_run_was_not_stopped(setup):
+    """The control for the next test: the same plan, both actions approved; the
+    agent's own call is covered by the first approval and runs."""
+    answer_in_run(setup["tmp"] / "runs", (True, None), (True, None))
+    result = _run(setup, STOPPED_PLAN, Approvals(timeout_seconds=30,
+                                                 aliases={"get_weather": "weather.get"}))
+    calls = _of(_bundle(result), "cmcp", "tool_call")
+    assert [c["body"]["decision"] for c in calls] == ["allow"]
+    assert _of(_bundle(result), "wrapper", "run_end")[0]["body"]["outcome"] == "completed"
+
+
+def test_after_a_stop_an_approved_call_is_refused(setup):
+    """The first action is approved and the agent keeps it; the second is
+    denied, which reaches the deny limit and stops the run. The agent ignores
+    SIGTERM and makes the approved call anyway: cMCP refuses it, as stopped."""
+    answer_in_run(setup["tmp"] / "runs", (True, None), (False, None))
+    result = _run(setup, STOPPED_PLAN, Approvals(timeout_seconds=30, deny_limit=1,
+                                                 aliases={"get_weather": "weather.get"}))
+    bundle = _bundle(result)
+    [call] = _of(bundle, "cmcp", "tool_call")
+    assert (call["body"]["decision"], call["body"]["rule"]) == ("deny", "agentrust:stopped")
+    assert _of(bundle, "cmcp", "tool_result") == []  # it never ran
+    [stop] = _of(bundle, "cmcp", "authority")
+    assert stop["body"] == {"change": "stop", "kind": "run", "by": "model-gateway"}
+    assert _of(bundle, "wrapper", "run_end")[0]["body"]["outcome"] == "blocked"
+    [said] = [e for e in asks.read(result.directory / asks.ASKS)[0] if "stopped" in e]
+    assert said["by"] == "model-gateway" and "deny limit" in said["stopped"]
+    log = _agent_log(setup)
+    assert log[-1]["step"] == "tool" and log[-1]["is_error"] is True
+    assert "this run was stopped" in log[-1]["text"][0]
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    assert _hard(result) == []
+
+
 def test_cmcp_is_told_the_runs_approvals(setup):
     """The wrapper gives cMCP the run's rules and answer file, and the rules
     carry the contract's aliases."""

@@ -547,8 +547,19 @@ class RecordedRun:
                     why = f"{entry['stop']}"
                 self.stopped = f"{entry.get('by', 'an edge')} stopped the run: {why}"
                 self.notes.append(self.stopped)
+                self.say_stopped(why, str(entry.get("by", "wrapper")))
                 self.stop_agent()
                 return
+
+    def say_stopped(self, why: str, by: str) -> None:
+        """Tell the run's edges, in its answers file, that the run is stopped,
+        before the agent is told: cMCP refuses every call from then on, whatever
+        was approved. Safe in a signal handler (no lock); said again, cMCP still
+        signs the stop once."""
+        try:
+            asks.append(self.directory / asks.ASKS, {"stopped": why, "by": by})
+        except OSError:
+            logger.exception("could not tell the run's edges it was stopped")
 
     def stop_agent(self) -> None:
         """Ask the agent to end (SIGTERM), and kill it if it has not within the grace."""
@@ -739,7 +750,8 @@ def run_agent(
                 argv, fds = recorded.watch.command(argv, env)
             exit_code, outcome, returned = _run_agent(
                 argv, env, started, pass_fds=fds,
-                wait=recorded.watch.wait if recorded.watch is not None else None)
+                wait=recorded.watch.wait if recorded.watch is not None else None,
+                on_stop=lambda: recorded.say_stopped("the wrapper was sent SIGTERM", "signal"))
             # An edge asks to stop before it answers the agent, so by now every
             # request is written; the watcher may not have read it yet.
             recorded._check_stop()
@@ -855,11 +867,13 @@ def _run_agent(
     started: Callable[[subprocess.Popen[bytes]], None] | None = None,
     pass_fds: Sequence[int] = (),
     wait: Callable[[], int] | None = None,
+    on_stop: Callable[[], None] | None = None,
 ) -> tuple[int, str, int | None]:
     """Run the agent, passing SIGTERM, and SIGINT not sent through the terminal,
-    on to it. Returns its exit code (128 + signal when a signal ended it), the
-    run's outcome (killed if a signal ended it or the wrapper was told to stop,
-    otherwise completed or failed by its exit code), and the process's own return
+    on to it; *on_stop* is called on SIGTERM first, as the run is then stopped.
+    Returns its exit code (128 + signal when a signal ended it), the run's outcome
+    (killed if a signal ended it or the wrapper was told to stop, otherwise
+    completed or failed by its exit code), and the process's own return
     code (negative for a signal; None if it never started), for run_end.
 
     A Ctrl-C at the terminal reaches the agent directly. Passing it on as well
@@ -879,6 +893,8 @@ def _run_agent(
 
     def forward(signum: int, _frame: FrameType | None) -> None:
         interrupted.append(signum)
+        if signum == signal.SIGTERM and on_stop is not None:
+            on_stop()
         if signum == signal.SIGINT and _in_terminal_foreground():
             return
         with contextlib.suppress(ProcessLookupError):

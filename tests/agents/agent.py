@@ -12,6 +12,7 @@ come from AGENT_PLAN (a JSON list):
     ["openai-loop", "<model>"]    the agent loop, over Chat Completions
     ["sleep", <seconds>]
     ["hang"]                      wait for a signal
+    ["ignore-term"]               ignore SIGTERM from now on (an agent that will not stop)
     ["hang-trap", <code>]         handle SIGINT and SIGTERM; after the first, wait a
                                   second, log how many SIGINTs came, exit with <code>
     ["shell", "<command>"]        run a shell command (with AGENTRUST_RUN_DIR set)
@@ -181,6 +182,9 @@ def main() -> int:
             log({"step": "loop", **asyncio.run(agent_loop(client, step[1]))})
         elif kind == "sleep":
             time.sleep(step[1])
+        elif kind == "ignore-term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            log({"step": "ignore-term"})
         elif kind == "hang":
             log({"step": "hang"})
             signal.pause()

@@ -261,6 +261,33 @@ def test_a_signal_to_the_wrapper_reaches_the_agent(setup: dict[str, Any], signum
         "outcome": "killed", "exit_signal": signal.Signals(signum).name}
     assert bundle["report"]["verification"]["classification"] == "verified"
     assert "run: verified" in err
+    # SIGTERM stops the run, and the edges are told so; a SIGINT not from the
+    # terminal is passed on and stops nothing by itself.
+    [answers] = (setup["tmp"] / "runs").glob("*/approvals.jsonl")
+    said = [json.loads(line) for line in answers.read_text().splitlines() if "stopped" in line]
+    assert said == ([{"stopped": "the wrapper was sent SIGTERM", "by": "signal"}]
+                    if signum == signal.SIGTERM else [])
+
+
+def test_after_sigterm_to_the_wrapper_cmcp_refuses_the_agents_calls(setup: dict[str, Any]) -> None:
+    """The agent ignores SIGTERM and calls a tool after it: cMCP refuses the
+    call, as the run was stopped."""
+    proc = _cli_run(setup, [["ignore-term"], ["sleep", 2], ["tool", "weather.get", WEATHER]],
+                    "--cmcp-config", str(setup["cmcp_config"]))
+    _wait_for(setup, "ignore-term")
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signal.SIGTERM
+    log = _agent_log(setup)
+    assert log[-1]["step"] == "tool" and log[-1]["is_error"] is True
+    assert "this run was stopped" in log[-1]["text"][0]
+    bundle = _only_bundle(setup)
+    [call] = _of(bundle, "cmcp", "tool_call")
+    assert (call["body"]["decision"], call["body"]["rule"]) == ("deny", "agentrust:stopped")
+    [stop] = _of(bundle, "cmcp", "authority")
+    assert stop["body"] == {"change": "stop", "kind": "run", "by": "signal"}
+    assert bundle["report"]["verification"]["classification"] == "verified"
+    assert not [s for s in bundle["report"]["signals"] if s["severity"] == "hard"]
 
 
 def test_an_agent_that_handles_sigint_and_carries_on_was_not_killed(
