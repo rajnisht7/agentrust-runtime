@@ -156,6 +156,25 @@ def test_the_sdk_gets_the_approved_tool_use(gated):
 # ── Denied ───────────────────────────────────────────────────────────────────
 
 
+def test_past_a_token_limit_the_gateway_does_not_ask_the_model_to_go_on(gated):
+    """The first call used 34 output tokens, past a limit of 30: after the
+    denial, the gateway makes no call of its own; the agent gets the denial."""
+    url, run, _, path = gated()
+    run.edge.limits = {"max_output_tokens": 30}
+    answering(path, (False, None))
+    before = len(fake_model.RECEIVED)
+    message = _sdk(url).messages.create(
+        model="fake-tool", max_tokens=64, messages=[{"role": "user", "content": "hi"}])
+    assert [b.type for b in message.content] == ["text", "text"]
+    assert message.content[1].text.startswith("Not approved: get_weather")
+    assert len(fake_model.RECEIVED) - before == 1
+    assert len(run.calls()) == 1
+    with pytest.raises(anthropic.PermissionDeniedError, match="limit of 30 output tokens"):
+        _sdk(url).messages.create(
+            model="fake-text", max_tokens=64, messages=[{"role": "user", "content": "hi"}])
+    assert len(fake_model.RECEIVED) - before == 1  # refused before the model
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_a_denied_action_is_handed_back_and_the_model_goes_on(gated, stream):
     url, run, _, path = gated(guidance={"get_weather": GUIDE})

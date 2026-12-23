@@ -439,6 +439,8 @@ class RecordedRun:
             # The quick tier attests nothing: its keys are made here, for this run.
             ext={ATTESTATION: "none"},
         )
+        self._began = time.monotonic()  # run_start is signed: the time limit runs from here
+        self._time_limit: threading.Timer | None = None
         self._wrapper = LiveEdge(
             chain, every_seconds=every_seconds, every_blocks=every_blocks, tips=self._tips
         )
@@ -475,9 +477,10 @@ class RecordedRun:
         """Start the edges. On failure the run is finished (outcome failed) and
         RunError says why; nothing should run as the agent."""
         try:
+            limits = self.contract.get("limits", {})
             if "model-gateway" in self.edges:
                 _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory,
-                                     approvals=self._gate_rules is not None)
+                                     approvals=self._gate_rules is not None, limits=limits)
             env: dict[str, str] = {}
             if "ca2a" in self.edges:
                 _start_delegation(self.edges["ca2a"], self.directory)
@@ -488,7 +491,8 @@ class RecordedRun:
             if "cmcp" in self.edges:
                 assert self.cmcp_config is not None
                 _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env,
-                            approvals=self._approval_rules is not None)
+                            approvals=self._approval_rules is not None,
+                            max_steps=limits.get("max_steps"))
         except RunError as exc:
             self.notes.append(f"setup failed: {exc}")
             self._record_stops()  # an edge that died while starting, signed
@@ -498,6 +502,23 @@ class RecordedRun:
             self._open_watch_edge(self.watch)
         self._watcher = threading.Thread(target=self._watch, name="edge-watcher", daemon=True)
         self._watcher.start()
+        seconds = self.contract.get("limits", {}).get("max_seconds")
+        if seconds is not None:
+            self._time_limit = threading.Timer(
+                max(0.0, seconds - (time.monotonic() - self._began)), self._time_up, (seconds,))
+            self._time_limit.daemon = True
+            self._time_limit.start()
+
+    def _time_up(self, seconds: int) -> None:
+        """The contract's max_seconds passed: stop the run, as an edge would ask."""
+        with self._stop_lock:
+            if self.stopped is not None or self._finished:
+                return
+            why = f"the run reached its time limit of {seconds} seconds"
+            self.stopped = f"the wrapper stopped the run: {why}"
+            self.notes.append(self.stopped)
+            self.say_stopped(why, "wrapper")
+            self.stop_agent()
 
     def _open_watch_edge(self, watch: Watch) -> None:
         """The watch edge's chain, in this process."""
@@ -530,7 +551,7 @@ class RecordedRun:
             self._check_stop_locked()
 
     def _check_stop_locked(self) -> None:
-        if self._gate_rules is None or self.stopped is not None:
+        if self.stopped is not None:
             return
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
         for entry in entries:
@@ -540,6 +561,11 @@ class RecordedRun:
                 elif entry["stop"] == "controls_limit":
                     why = (f"{entry.get('refused')} actions broke the agent's controls "
                            "(the controls' limit)")
+                elif entry["stop"] == "step_limit":
+                    why = f"the run reached its limit of {entry.get('limit')} tool calls"
+                elif entry["stop"] == "token_limit":
+                    kind = "input" if entry.get("limit") == "max_input_tokens" else "output"
+                    why = f"the run reached its limit of {entry.get('of')} {kind} tokens"
                 elif entry["stop"] == "not_approved":
                     why = (f"the agent ran {entry.get('tool')}, which no one approved; "
                            "it was refused")
@@ -656,6 +682,8 @@ class RecordedRun:
         if self._finished:
             return
         self._finished = True
+        if self._time_limit is not None:
+            self._time_limit.cancel()
         self._watching.set()
         if self._watcher is not None and self._watcher is not threading.current_thread():
             self._watcher.join()
@@ -914,7 +942,8 @@ def _run_agent(
 
 
 def _start_model_gateway(
-    edge: Edge, upstreams: dict[str, str], directory: pathlib.Path, *, approvals: bool = False
+    edge: Edge, upstreams: dict[str, str], directory: pathlib.Path, *, approvals: bool = False,
+    limits: Mapping[str, int] | None = None,
 ) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
@@ -928,6 +957,8 @@ def _start_model_gateway(
         "--run-file", str(edge.run_file), *flags, "--port", str(port),
         "--asks", str(directory / asks.ASKS),
         *(("--approvals", str(directory / APPROVALS_RULES)) if approvals else ()),
+        *(part for limit in ("max_input_tokens", "max_output_tokens") if limit in (limits or {})
+          for part in (f"--{limit.replace('_', '-')}", str((limits or {})[limit]))),
     ])
     _wait_until(edge, lambda: _accepts(port))
 
@@ -946,7 +977,7 @@ def _start_delegation(edge: Edge, directory: pathlib.Path) -> None:
 
 def _start_cmcp(
     edge: Edge, config: pathlib.Path, directory: pathlib.Path, env: Mapping[str, str],
-    *, approvals: bool = False,
+    *, approvals: bool = False, max_steps: int | None = None,
 ) -> None:
     import yaml
 
@@ -963,6 +994,11 @@ def _start_cmcp(
     # Every run: where a person revokes and restores cMCP's tools and exceptions.
     settings["behavior_trace"] = {"run_file": str(edge.run_file),
                                   "asks": str(directory / asks.ASKS)}
+    if max_steps is not None:  # cMCP refuses the first call past the contract's limit
+        settings["behavior_trace"]["max_steps"] = max_steps
+    # The run's contract limits its calls; cMCP's own cap per session stays only
+    # where the config sets one.
+    settings.setdefault("max_tool_calls_per_session", None)
     if approvals:
         # cMCP refuses, before it runs, a call no approval covers.
         settings["behavior_trace"]["approvals"] = {"rules": str(directory / APPROVALS_RULES),

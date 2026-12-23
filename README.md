@@ -420,6 +420,26 @@ the stop is not undone, and the model gateway still forwards model calls until
 the agent ends. trace-spec flags a call cMCP carried after its stop
 (`stopped_used`).
 
+## Limits
+
+A contract's `limits` are enforced, each where it is used; the first use past a
+limit is refused and the run is stopped, as above (it ends `blocked`):
+
+| Limit | Kept by | What counts |
+|---|---|---|
+| `max_steps` | cMCP | every tool call it signs, refused ones too (as trace-spec counts steps); the call past the limit is refused (`agentrust:step-limit`, the agent gets `RUN_LIMIT_REACHED`) |
+| `max_input_tokens`, `max_output_tokens` | model gateway | the usage of the model calls it signed; once a limit is reached, no more model calls go ahead, the gateway's own included |
+| `max_seconds` | wrapper | time from the run's start, edges starting included |
+
+A model call's use is known only when it ends, so a token limit can be passed by
+the calls under way when it is reached: by one call when the agent makes them one
+at a time. cMCP decides and signs each call in turn, so `max_steps` is never
+passed: trace-spec flags a call carried past it (`limit_exceeded`). Reaching a
+limit is reported as `budget` at 100 percent either way.
+
+cMCP's own cap of 10 calls per session (`max_tool_calls_per_session`) is off in a
+run unless your cMCP config sets it: the contract limits the run.
+
 ## Rules for your agents (controls.md)
 
 `controls.md` in the config directory (`~/.config/agentrust/`) holds rules you

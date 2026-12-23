@@ -185,6 +185,10 @@ def create_app(
         rewritten = resumed is not None
         if resumed is not None:  # goes on from a reply approvals changed: set straight
             body = sent = resumed
+        if adapter is not None:
+            held = _past_end(edge, authority)
+            if held is not None:
+                return _error(403, held, retry=False)
         if gate is not None and adapter is not None:
             if gate.stopped is not None:
                 return _error(403, f"this run was stopped: {gate.stopped}", retry=False)
@@ -342,7 +346,7 @@ async def _go_on(
         following = adapter.continuation(request, reply, denials.texts, note)
         if following is None:
             break
-        ahead, ticket = _own_call(gate, adapter, following)
+        ahead, ticket = _own_call(gate, adapter, edge, following)
         if not ahead:
             break  # the model was revoked: the agent gets the denial, and its turn ends
         started = time.monotonic()
@@ -399,9 +403,29 @@ Last = tuple[dict[str, Any], Mapping[int, str]] | None
 Keep = Callable[[Adapter, bytes, dict[str, Any], Last], None]
 
 
-def _own_call(gate: Gate, adapter: Adapter, request: bytes) -> tuple[bool, Ticket | None]:
+def _past_end(edge: ModelEdge, authority: Authority | None) -> str | None:
+    """Why no more model calls go ahead in this run, or None: the wrapper
+    stopped it, or a token limit was reached (then the wrapper is asked to stop
+    it). The call that reaches a limit has gone ahead, its use known only at its end."""
+    if authority is not None and authority.run_stopped():
+        return "this run was stopped; no more model calls in it"
+    reached = edge.reached()
+    if reached is None:
+        return None
+    limit, of = reached
+    if authority is not None:
+        authority.ask_stop({"stop": "token_limit", "limit": limit, "of": of})
+    kind = "input" if limit == "max_input_tokens" else "output"
+    return f"this run reached its limit of {of} {kind} tokens; no more model calls in it"
+
+
+def _own_call(gate: Gate, adapter: Adapter, edge: ModelEdge, request: bytes
+              ) -> tuple[bool, Ticket | None]:
     """For a call the gateway makes itself: whether it goes ahead (not when its
-    model is revoked), and its Ticket (none when nothing can be revoked)."""
+    model is revoked, the run is stopped or a token limit was reached), and its
+    Ticket (none when nothing can be revoked)."""
+    if _past_end(edge, gate.authority) is not None:
+        return False, None
     if gate.authority is None:
         return True, None
     ticket = gate.authority.try_begin(adapter.request_model(request) or "")
@@ -420,7 +444,7 @@ async def _explore(
     if asking is None:
         yield Done(None)
         return
-    ahead, ticket = _own_call(gate, adapter, asking)
+    ahead, ticket = _own_call(gate, adapter, edge, asking)
     if not ahead:
         yield Done(None)  # the model was revoked: going on is refused in turn
         return

@@ -39,11 +39,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--asks", type=pathlib.Path,
                         help="the run's approvals.jsonl, where actions are asked and answered")
+    for limit in ("max-input-tokens", "max-output-tokens"):
+        parser.add_argument(f"--{limit}", type=int, metavar="N",
+                            help=f"the contract's {limit.replace('-', '_')}: once the model "
+                                 "calls used that many, no more go ahead and the run is stopped")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8600)
     args = parser.parse_args(argv)
     try:
         edge = ModelEdge(load_run_file(args.run_file))
+        for limit in ("max_input_tokens", "max_output_tokens"):
+            given = getattr(args, limit)
+            if given is not None:
+                if given < 1:
+                    raise ValueError(f"--{limit.replace('_', '-')} must be 1 or more")
+                edge.limits[limit] = given
     except ValueError as exc:
         print(f"agentrust-model-gateway: {exc}", file=sys.stderr)
         return 2

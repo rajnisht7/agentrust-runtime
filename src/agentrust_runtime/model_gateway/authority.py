@@ -28,6 +28,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.edge import ModelEdge
@@ -88,6 +89,8 @@ class Authority:
         self._answers: dict[str, tuple[bool, bool]] = {}  # ask -> (allow, restore)
         self._flying: Counter[str] = Counter()  # model asked for -> calls not yet recorded
         self._resolves: defaultdict[str, set[str]] = defaultdict(set)  # recorded -> asked for
+        self._run_stopped = False  # the wrapper wrote that the run is stopped
+        self._asked_stop = False
 
     def sync(self) -> None:
         """Read what was written since; sign the person's changes in order. A
@@ -100,6 +103,8 @@ class Authority:
                 if how in ("revoke", "restore") and kind in self.KINDS and isinstance(key, str) \
                         and key:
                     self._queue.append((how, kind, key))
+                if isinstance(entry.get("stopped"), str):
+                    self._run_stopped = True
                 ask = entry.get("answer")
                 if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                         ask not in self._answers):
@@ -114,6 +119,23 @@ class Authority:
                 elif how == "restore" and (kind, key) in self._revoked:
                     self._sign("restore", kind, key, PERSON)
                 self._queue.pop(0)
+
+    def run_stopped(self) -> bool:
+        """Whether the wrapper stopped the run: no more model calls then."""
+        self.sync()
+        with self.lock:
+            return self._run_stopped
+
+    def ask_stop(self, entry: dict[str, Any]) -> None:
+        """Ask the wrapper, once, to stop the run (*entry*: ``{"stop": why, ...}``)."""
+        with self.lock:
+            if self._asked_stop:
+                return
+            self._asked_stop = True
+        try:
+            asks.append(self.asks_path, {**entry, "by": EDGE})
+        except OSError:
+            logger.exception("model gateway: could not ask the wrapper to stop the run")
 
     def revoked(self, kind: str, key: str) -> bool:
         self.sync()

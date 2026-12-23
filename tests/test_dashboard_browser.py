@@ -1556,7 +1556,9 @@ def test_a_browser_not_signed_in_is_read_only(browser: Any, tmp_path: pathlib.Pa
         sync_api.expect(page.get_by_test_id("signed-out")).to_contain_text("agentrust open")
         page.get_by_test_id("controls-open").click()
         panel = page.get_by_test_id("controls-panel")
-        panel.get_by_test_id("controls-text").fill("## All agents\n")
+        text = panel.get_by_test_id("controls-text")
+        sync_api.expect(text).to_have_value(controls.TEMPLATE)  # loaded before it is changed
+        text.fill(controls.TEMPLATE + "- restrict tool WebSearch\n")
         panel.get_by_test_id("controls-save").click()
         sync_api.expect(panel).to_contain_text("sign in first")
         assert not (tmp_path / "cfg" / controls.FILE).exists()

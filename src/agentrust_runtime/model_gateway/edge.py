@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +59,23 @@ class ModelEdge:
         #: controls.prefer), as JSON writes it: a call whose request carries it
         #: is signed ``preferred``.
         self._instructions: tuple[bytes, ...] = ()
+        #: The contract's token limits (max_input_tokens, max_output_tokens), and
+        #: the tokens the model calls signed so far used, as trace-spec adds them.
+        self.limits: dict[str, int] = {}
+        self._used = {"input_tokens": 0, "output_tokens": 0}
+        self._used_lock = threading.Lock()
+
+    def reached(self) -> tuple[str, int] | None:
+        """The first token limit the calls signed so far reached (its name and
+        size), or None. A call's use is known only when it ends, so a limit
+        can be passed by the calls under way when it is reached."""
+        with self._used_lock:
+            for limit, member in (("max_input_tokens", "input_tokens"),
+                                  ("max_output_tokens", "output_tokens")):
+                of = self.limits.get(limit)
+                if of is not None and self._used[member] >= of:
+                    return limit, of
+        return None
 
     def instruct(self, text: str) -> None:
         """Calls whose request carries *text* (as the adapters write JSON) are
@@ -131,6 +149,9 @@ class ModelEdge:
             "model_call", body, parents=after, provenance=provenance or None,
             duration_ms=duration_ms,
         )
+        with self._used_lock:
+            for member, count in usage.items():
+                self._used[member] += count
         return Recorded(block_digest(block), list(body.get("requested_tools", [])), block["seq"])
 
     def approve(
