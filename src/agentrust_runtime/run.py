@@ -495,7 +495,8 @@ class RecordedRun:
                 assert self.cmcp_config is not None
                 _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env,
                             approvals=self._approval_rules is not None,
-                            max_steps=limits.get("max_steps"))
+                            max_steps=limits.get("max_steps"),
+                            max_spend=limits.get("max_spend"))
         except RunError as exc:
             self.notes.append(f"setup failed: {exc}")
             self._record_stops()  # an edge that died while starting, signed
@@ -981,6 +982,7 @@ def _start_delegation(edge: Edge, directory: pathlib.Path) -> None:
 def _start_cmcp(
     edge: Edge, config: pathlib.Path, directory: pathlib.Path, env: Mapping[str, str],
     *, approvals: bool = False, max_steps: int | None = None,
+    max_spend: Mapping[str, Any] | None = None,
 ) -> None:
     import yaml
 
@@ -999,6 +1001,10 @@ def _start_cmcp(
                                   "asks": str(directory / asks.ASKS)}
     if max_steps is not None:  # cMCP refuses the first call past the contract's limit
         settings["behavior_trace"]["max_steps"] = max_steps
+    # Every call cMCP forwards carries a Commit Guard permit, with the contract's
+    # spending cap; a service with a guard holds to it, the others ignore it.
+    settings["behavior_trace"]["commit_guard"] = (
+        {"budget": dict(max_spend)} if max_spend is not None else {})
     # The run's contract limits its calls; cMCP's own cap per session stays only
     # where the config sets one.
     settings.setdefault("max_tool_calls_per_session", None)

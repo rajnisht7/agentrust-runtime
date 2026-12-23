@@ -38,6 +38,8 @@ TOOLS = [
 ]
 #: Tool calls that reached this server: (name, arguments).
 CALLS: list[tuple[str, dict[str, Any]]] = []
+#: The params._meta of each tools/call, beside CALLS (a Commit Guard permit is there).
+METAS: list[dict[str, Any]] = []
 
 
 def _reply(id_: Any, result: Any) -> JSONResponse:
@@ -61,6 +63,7 @@ async def handle(request: Request) -> JSONResponse:
     if method == "tools/call":
         name, arguments = params.get("name"), params.get("arguments") or {}
         CALLS.append((name, arguments))
+        METAS.append(params.get("_meta") or {})
         if name == "weather.get" and arguments.get("city") == NEVER:
             await asyncio.sleep(120)  # a tool that never answers in time
         if name == "weather.get":
@@ -80,7 +83,7 @@ permit (principal, action == Action::"Weather.get", resource);
 """
 
 
-def write_cmcp_setup(directory: pathlib.Path, tool_url: str) -> pathlib.Path:
+def write_cmcp_setup(directory: pathlib.Path, tool_url: str, policy: str = POLICY) -> pathlib.Path:
     """A cMCP config, catalog and policy bundle for the tool server at *tool_url*.
     The catalog is generated from the running tool server.
 
@@ -91,7 +94,7 @@ def write_cmcp_setup(directory: pathlib.Path, tool_url: str) -> pathlib.Path:
     demo = demos / "demo-10-model-gateway"
     policies = directory / "policies"
     policies.mkdir(parents=True)
-    (policies / "allow.cedar").write_text(POLICY)
+    (policies / "allow.cedar").write_text(policy)
     (policies / "manifest.json").write_text((demo / "policies" / "manifest.json").read_text())
     (policies / "schema.cedarschema").write_text(
         (demo / "policies" / "schema.cedarschema").read_text()

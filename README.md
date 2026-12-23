@@ -434,6 +434,28 @@ Allowing it again spends the warning. This warns of a possible duplicate; it
 cannot prevent one: that needs the tool's side to take part (Commit Guard,
 planned).
 
+## Commit Guard
+
+A warning about a possible duplicate (above) cannot stop one: only the service
+that performs an action can, in the same transaction as the action. Every call
+cMCP forwards in a run carries a Commit Guard permit in its MCP request's
+`_meta`, signed with cMCP's claim key: the operation (cMCP's `execution_id` for
+the call), the run, the tool, a digest of the arguments, and the contract's
+`limits.max_spend` if it has one. A service that installs the guard
+(`agentrust-trace[guard]`, PostgreSQL) commits each action with its permit:
+at most once per operation (a retry gets the first receipt), exactly as
+permitted, within the run's cap, and never after the run's stop was confirmed.
+Services without the guard ignore the permit.
+
+When the run stops, cMCP sends each service it gave permits a signed stop
+notice; the guard's stop receipt (or that the stop was not confirmed there) is
+noted in `approvals.jsonl`. The guard's receipt for each action comes back in
+the tool's result and is attached to the call's entry in cMCP's audit.
+
+A service pins cMCP's key, which cMCP publishes at `GET /commit-guard/issuer`;
+without a TPM it changes every time cMCP starts. See trace-spec
+`docs/rfcs/commit-guard.md`.
+
 ## Limits
 
 A contract's `limits` are enforced, each where it is used; the first use past a

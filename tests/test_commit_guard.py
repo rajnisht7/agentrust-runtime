@@ -1,0 +1,163 @@
+"""Commit Guard in a run (trace-spec docs/rfcs/commit-guard.md): every call
+cMCP forwards carries a permit signed with cMCP's claim key, with the contract's
+spending cap; the operation is the call's execution_id in cMCP's audit."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import socket
+import sqlite3
+import threading
+import time
+import uuid
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+import yaml
+from agentrust_trace import guard as cg
+from agentrust_trace.behavior import block_digest
+from agentrust_trace.sign import key_to_jwk
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agentrust_runtime import asks
+from agentrust_runtime.run import run_agent as run
+from tests import guarded_server, tool_server
+from tests.test_wrapper import AGENT, _agent_log, _go, _template
+
+CAP = {"unit": "usd_cents", "max": 8000}
+
+
+def _cmcp_key(result: Any) -> dict[str, Any]:
+    """cMCP's claim key, as its Trust Record for the run states it (cnf.jwk)."""
+    claim = json.loads((result.directory / "cmcp-trace-claim.json").read_text())
+    return claim["trace"]["cnf"]["jwk"]
+
+
+def test_a_call_through_cmcp_carries_a_permit_for_it(setup):
+    city = {"city": "Permitville", "days": 2}
+    result = _go(setup, [["tool", "weather.get", city]], limits={"max_spend": CAP})
+    config = yaml.safe_load((result.directory / "cmcp-config.yaml").read_text())
+    assert config["behavior_trace"]["commit_guard"] == {"budget": CAP}
+    [meta] = [m for (name, args), m in zip(tool_server.CALLS, tool_server.METAS, strict=True)
+              if args == city]
+    permit = meta[cg.PERMIT_META]
+    aud = permit["aud"]
+    assert aud.startswith("http://127.0.0.1:") and aud.endswith("/mcp")  # the tool server
+    # The service checks it against cMCP's key, which cMCP's own record states.
+    assert cg.check_permit(permit, [_cmcp_key(result)], aud=aud, tool="weather.get",
+                           arguments=city) == permit
+    assert permit["budget"] == CAP
+    blocks = json.loads(result.bundle.read_text())["blocks"]
+    start = next(b for b in blocks if b["kind"] == "run_start")
+    assert permit["run"] == block_digest(start)  # the run's id
+    # The operation is the call's execution_id in cMCP's audit.
+    with sqlite3.connect(result.directory / "cmcp-audit.db") as db:
+        payloads = [json.loads(p) for (p,) in db.execute(
+            "SELECT payload FROM audit_entries WHERE entry_type = 'tool_call'")]
+    assert [p.get("execution_id") for p in payloads] == [permit["op"]]
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_without_a_cap_the_permit_has_none(setup):
+    city = {"city": "Capless", "days": 1}
+    result = _go(setup, [["tool", "weather.get", city]])
+    config = yaml.safe_load((result.directory / "cmcp-config.yaml").read_text())
+    assert config["behavior_trace"]["commit_guard"] == {}
+    [meta] = [m for (name, args), m in zip(tool_server.CALLS, tool_server.METAS, strict=True)
+              if args == city]
+    assert "budget" not in meta[cg.PERMIT_META]
+
+
+# ── A guarded service, end to end (PostgreSQL) ───────────────────────────────
+
+DSN = os.environ.get("AGENTRUST_GUARD_PG_DSN")
+
+
+@pytest.fixture
+def pay_service(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
+    """The guarded payment service on its own schema, its guard, and a cMCP setup
+    in front of it."""
+    if not DSN:
+        pytest.skip("AGENTRUST_GUARD_PG_DSN is not set")
+    psycopg = pytest.importorskip("psycopg")
+    schema = "pay_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+
+    def connect() -> Any:
+        return psycopg.connect(DSN, options=f"-c search_path={schema}")
+
+    holder: dict[str, Any] = {}
+    key = Ed25519PrivateKey.generate()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    service = f"http://127.0.0.1:{port}/mcp"
+    holder["guard"] = cg.Guard(connect, service=service, key=key, issuers=[])
+    holder["guard"].install()
+    with connect() as conn:
+        conn.execute("CREATE TABLE payments (to_whom text, amount bigint)")
+    server = uvicorn.Server(uvicorn.Config(guarded_server.make_app(holder["guard"]),
+                                           host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        time.sleep(0.01)
+    holder.update(key=key, connect=connect, service=service,
+                  cmcp_config=tool_server.write_cmcp_setup(tmp_path / "pay-cmcp", service,
+                                                           guarded_server.POLICY))
+    yield holder
+    server.should_exit = True
+    thread.join(10)
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def test_a_guarded_service_pays_once_within_the_cap_and_confirms_the_stop(setup, pay_service):
+    guard = pay_service["guard"]
+
+    def pin_cmcp(directory: pathlib.Path) -> None:
+        """The service pins cMCP's issuer key, as it publishes it (fresh per start here)."""
+        listen = yaml.safe_load((directory / "cmcp-config.yaml").read_text())["listen_addr"]
+        jwk = httpx.get(f"http://{listen}/commit-guard/issuer", timeout=10).json()["jwk"]
+        guard.issuers = [jwk]
+
+    os.environ["AGENT_PLAN"] = json.dumps([
+        ["tool", "pay", {"to": "bob", "amount": 5000}],
+        ["tool", "pay", {"to": "eve", "amount": 5000}],  # past the cap of 8000
+        ["sleep", 30],  # the time limit stops the run here
+    ])
+    result = run(_template(limits={"max_spend": CAP, "max_seconds": 12}), setup["requester"],
+                 AGENT, runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
+                 cmcp_config=pay_service["cmcp_config"], on_start=pin_cmcp)
+    # One payment: the second would pass the cap.
+    with pay_service["connect"]() as conn:
+        assert conn.execute("SELECT to_whom, amount FROM payments").fetchall() == [("bob", 5000)]
+    paid, refused = [json.loads(e["text"][0]) for e in _agent_log(setup) if e["step"] == "tool"]
+    assert paid["paid"] == 5000 and refused["refused"] == "over_budget"
+    # The guard's log: the payment, the refusal, the stop; it verifies, and so does
+    # each receipt, under the guard's key.
+    log = guard.log()
+    assert [r["kind"] for r, _ in log] == ["effect", "refusal", "stop"]
+    assert cg.verify_log([r for r, _ in log]) == []
+    guard_jwk = key_to_jwk(pay_service["key"])
+    for record, receipt in log:
+        cg.verify_receipt(receipt, [guard_jwk], record)
+    # cMCP attached the payment's receipt to its audit entry, under the call's operation.
+    with sqlite3.connect(result.directory / "cmcp-audit.db") as db:
+        calls = [json.loads(p) for (p,) in db.execute(
+            "SELECT payload FROM audit_entries WHERE entry_type = 'tool_call' ORDER BY rowid")]
+    effect, effect_receipt = log[0]
+    assert calls[0]["external_execution_evidence"] == effect_receipt
+    assert calls[0]["execution_id"] == effect["op"]
+    # The stop reached the service, which confirmed it; cMCP noted the receipt.
+    [noted] = [e for e in asks.read(result.directory / asks.ASKS)[0] if "stop_receipt" in e]
+    assert noted["service"] == pay_service["service"]
+    cg.verify_receipt(noted["stop_receipt"], [guard_jwk], noted["record"])
+    assert noted["record"]["effects"] == 1
+    assert json.loads(result.bundle.read_text())["blocks"][-1]["body"]["outcome"] == "blocked"
