@@ -410,6 +410,16 @@ allow-once or restore since (`revoked_used`) and a change no person made, or on
 an edge that does not enforce it (`authority_invalid`). `approvals.jsonl`
 carries the requests and what each edge signed (`agentrust_runtime.asks`).
 
+**When a run is stopped** (an edge asks, such as the deny limit, or the wrapper
+gets SIGTERM), the wrapper writes the stop to `approvals.jsonl` before it signals
+the agent. cMCP signs it as an `authority` `stop` of the `run` before its next
+call, and from then on refuses every call, whatever was approved (signed as
+`agentrust:stopped`; the agent gets `RUN_STOPPED`). So an agent that ignores the
+signal cannot use an approval it had not used yet. A call already sent before
+the stop is not undone, and the model gateway still forwards model calls until
+the agent ends. trace-spec flags a call cMCP carried after its stop
+(`stopped_used`).
+
 ## Rules for your agents (controls.md)
 
 `controls.md` in the config directory (`~/.config/agentrust/`) holds rules you
