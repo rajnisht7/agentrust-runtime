@@ -13,7 +13,7 @@ import pytest
 
 from agentrust_runtime import controls
 from agentrust_runtime.dashboard import create_app
-from tests.conftest import serve
+from tests.conftest import serve, signed_in
 
 FILE = """\
 # Mine
@@ -258,7 +258,7 @@ def served(tmp_path: pathlib.Path) -> Iterator[tuple[str, pathlib.Path]]:
 
 
 def _post(url: str, body: Any, **headers: str) -> httpx.Response:
-    return httpx.post(url + "/api/controls", json=body,
+    return httpx.post(url + "/api/controls", json=body, cookies=signed_in(url),
                       headers={"content-type": "application/json", "origin": url, **headers})
 
 

@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import serialization
 
 from agentrust_runtime import asks
 from agentrust_runtime.dashboard import create_app
-from tests.conftest import serve
+from tests.conftest import serve, sign_in_pages
 from tests.test_dashboard_browser import _open_run, _status, sync_api
 from tests.test_e2e_agents import CLI
 from tests.test_wrapper import AGENT, _template
@@ -41,6 +41,7 @@ def browser() -> Iterator[Any]:
 def page(browser: Any) -> Iterator[Any]:
     context = browser.new_context()
     opened = context.new_page()
+    sign_in_pages(opened)
     opened.problems = []
     opened.on("console", lambda m: m.type == "error" and opened.problems.append(m.text))
     opened.on("pageerror", lambda e: opened.problems.append(str(e)))
@@ -85,7 +86,7 @@ def _held_run(setup: dict[str, Any], agent: list[str] | None = None,
     process = subprocess.Popen(
         [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
          "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
-         "--cmcp-config", str(setup["cmcp_config"]), "--approvals",
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--watch",
          "--approval-timeout", "120", "--deny-guidance", f"weather_get={GUIDE}",
          "--deny-guidance", f"mcp__cmcp__weather_get={GUIDE}", *options, "--",
          *(agent or AGENT)],
@@ -456,7 +457,8 @@ def test_two_agents_answered_in_the_parents_page(page, setup, hosted_worker):
         [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
          "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
          "--cmcp-config", str(delegation_cmcp_setup(tmp / "parent-cmcp")),
-         "--delegate", f"worker={hosted_worker['url']}", "--approvals", "--approval-timeout", "120",
+         "--delegate", f"worker={hosted_worker['url']}", "--approvals", "--watch",
+         "--approval-timeout", "120",
          "--", *AGENT],
         env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-delegator"]])},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -506,7 +508,8 @@ def test_the_steps_keep_to_the_latest_and_bring_a_question_into_view(page, setup
     process = subprocess.Popen(
         [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
          "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
-         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--approval-timeout", "120",
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--watch",
+         "--approval-timeout", "120",
          "--", *AGENT],
         env={**os.environ, "AGENT_PLAN": json.dumps(plan)},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

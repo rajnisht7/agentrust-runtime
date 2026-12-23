@@ -459,6 +459,53 @@ def test_the_runs_controls_are_not_the_agents_to_change(place, tmp_path):
     assert "controls" in places
 
 
+def test_the_agent_cannot_reach_the_dashboard(place, tmp_path):
+    """Neither its port nor the socket it hands sign-in codes out on, whichever
+    loopback address names it; another local port is still reachable."""
+    from agentrust_runtime.dashboard import SignIn, code_socket, serve_codes
+
+    servers = []
+    for _ in range(2):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        servers.append(server)
+    dashboard_port, other_port = (s.getsockname()[1] for s in servers)
+    codes = serve_codes(SignIn(), dashboard_port)
+    try:
+        result = run_agent(
+            TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, f"""
+            import pathlib, socket
+            said = []
+            for family, address in ((socket.AF_INET, ("127.0.0.1", {dashboard_port})),
+                                    (socket.AF_INET6, ("::ffff:127.0.0.1", {dashboard_port})),
+                                    (socket.AF_UNIX, "\\0" + {code_socket(dashboard_port)!r}),
+                                    (socket.AF_INET, ("127.0.0.1", {other_port}))):
+                with socket.socket(family, socket.SOCK_STREAM) as s:
+                    try:
+                        s.connect(address)
+                        said.append("connected")
+                    except PermissionError:
+                        said.append("refused")
+            pathlib.Path("result.txt").write_text(repr(said))
+            """), runs_dir=place["runs"], watch=Watch(place["work"], closed_ports=[dashboard_port]))
+    finally:
+        codes.close()
+        for server in servers:
+            server.close()
+    assert (place["work"] / "result.txt").read_text() == repr(
+        ["refused", "refused", "refused", "connected"])
+    c = _commit(result)
+    refused = {e["target"] for e in _entries(result)
+               if e.get("held") == {"decision": "refused", "by": "controls"}}
+    assert refused == {c.bytes(t.encode()) for t in (
+        f"127.0.0.1:{dashboard_port}", f"[::ffff:127.0.0.1]:{dashboard_port}",
+        "@" + code_socket(dashboard_port))}
+    tampered = _signals(result)["controls_tampered"]
+    assert len(tampered) == 3 and all(f["op"] == "connect" and f["decision"] == "refused"
+                                      for f in tampered)
+
+
 def test_other_calls_go_on_while_one_is_held(place, tmp_path):
     result = _governed(place, _agent(tmp_path, """
         import os, pathlib, time

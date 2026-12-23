@@ -381,7 +381,8 @@ def claude_code_run(setup: dict[str, Any], wait: float, extra_env: dict[str, str
     done = subprocess.run(
         [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
          "--runs-dir", str(tmp / "runs"), "--model-upstream", setup["upstream"],
-         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--approval-timeout", "900",
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--watch",
+         "--approval-timeout", "900",
          "--", "claude", "-p", "What is the weather in Paris?", "--model", "fake-agent",
          "--mcp-config", str(tmp / "mcp.json"), "--strict-mcp-config",
          "--allowedTools", "mcp__cmcp", "--output-format", "json"],

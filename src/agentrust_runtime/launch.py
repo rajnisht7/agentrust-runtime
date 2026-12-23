@@ -37,11 +37,13 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -292,11 +294,14 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
     try:
         known = json.loads(state.read_text(encoding="utf-8"))
         url = f"http://127.0.0.1:{int(known['port'])}"
-        if (known.get("runs_dir") == str(runs_dir)
-                and known.get("controls") == (str(controls) if controls else None)
-                and _alive(int(known["pid"]))
-                and _answers(url)):
-            return url
+        if _alive(int(known["pid"])) and _answers(url):
+            if known.get("sign_in") is not True:
+                # Started before sign-in: it takes answers from any program, so it
+                # may not stay up beside the runs.
+                _stop_dashboard(int(known["pid"]))
+            elif (known.get("runs_dir") == str(runs_dir)
+                    and known.get("controls") == (str(controls) if controls else None)):
+                return url
     except (OSError, ValueError, KeyError, TypeError):
         pass
     port = DASHBOARD_PORT if _port_free(DASHBOARD_PORT) else _free_port()
@@ -312,11 +317,23 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
         time.sleep(0.1)
     temp = state.with_suffix(".tmp")
     temp.write_text(json.dumps({"pid": pid, "port": port, "runs_dir": str(runs_dir),
-                                "controls": str(controls) if controls else None}),
+                                "controls": str(controls) if controls else None,
+                                "sign_in": True}),
                     encoding="utf-8")
     os.chmod(temp, 0o600)
     temp.replace(state)
     return url
+
+
+def _stop_dashboard(pid: int) -> None:
+    """Stop the dashboard process *pid* recorded in the state file, if it is one."""
+    try:
+        command = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return  # not here, or not a system with /proc: nothing is known to be ours
+    if b"agentrust_runtime.cli" in command and b"dashboard" in command:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
 
 
 def _start_background(argv: list[str], log: pathlib.Path) -> int:
@@ -337,6 +354,40 @@ def open_browser(url: str) -> bool:
     subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return True
+
+
+def signed_in_link(url: str, fragment: str = "") -> str:
+    """*url* (the dashboard's) as a link that signs the browser in, once, then
+    shows the page at *fragment*; the plain page if no code could be had."""
+    from agentrust_runtime.dashboard import fetch_code
+
+    code = fetch_code(int(urllib.parse.urlsplit(url).port or 0))
+    return f"{url}/login?code={code}{fragment}" if code else f"{url}/{fragment}"
+
+
+def open_dashboard(run: str | None, port: int | None,
+                   environ: Mapping[str, str] | None = None, out: Any = None) -> int:
+    """`agentrust open`: open the dashboard (on *port*, else the one runs use),
+    signed in, on *run* if given."""
+    environ = os.environ if environ is None else environ
+    out = sys.stderr if out is None else out
+    if port is None:
+        try:
+            port = int(json.loads((state_dir(environ) / "dashboard.json").read_text(
+                encoding="utf-8"))["port"])
+        except (OSError, ValueError, KeyError, TypeError):
+            print("agentrust: no dashboard has been started; a run starts one "
+                  "(agentrust <agent>), or `agentrust dashboard`", file=out)
+            return 1
+    url = f"http://127.0.0.1:{port}"
+    link = signed_in_link(url, f"#run={run}" if run else "")
+    if "/login?" not in link:
+        print(f"agentrust: no dashboard answers at {url}", file=out)
+        return 1
+    if not open_browser(link):
+        print("agentrust: no browser could be opened", file=out)
+        return 1
+    return 0
 
 
 # ── Running an agent ─────────────────────────────────────────────────────────
@@ -478,10 +529,10 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         return EXIT_SETUP
     routes = upstreams(profile, environ)
     unwatched = "--no-watch" if not options.watch else unavailable()
-    home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
-    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem"]
-    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard) \
-        if unwatched is None else None
+    if options.approvals and unwatched is not None:
+        say(f"--approvals needs the watch ({unwatched}): without it the agent could answer "
+            "its own approvals")
+        return EXIT_SETUP
     try:
         key, made = requester_key(config_dir(environ) / "requester.pem")
         runs = _private_dir(data_dir(environ) / "runs")
@@ -490,6 +541,12 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     except (OSError, ValueError) as exc:
         say(str(exc))
         return EXIT_SETUP
+    home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
+    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem"]
+    # The agent may not reach the dashboard, nor ask it for a sign-in code.
+    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
+                  closed_ports=[int(urllib.parse.urlsplit(url).port or 0)]) \
+        if unwatched is None else None
     if made:
         say(f"made this machine's requester key, {config_dir(environ) / 'requester.pem'}: it "
             "signs each run's contract; keep it private")
@@ -502,7 +559,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(f"dashboard: {link}")
         if options.open_browser:
             with contextlib.suppress(OSError):
-                open_browser(link)
+                open_browser(signed_in_link(url, f"#run={directory.name}"))
 
     try:
         result = run_agent(

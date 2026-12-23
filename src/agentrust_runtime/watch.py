@@ -36,6 +36,9 @@ from agentrust_runtime import watch_launcher
 
 #: What run_start names as the mechanism.
 MECHANISM = "linux-seccomp"
+#: The abstract socket names on which dashboards hand out sign-in codes start
+#: with this; the agent may connect to none of them.
+DASHBOARD_CODES = "agentrust-dashboard-codes"
 #: The most entries in one activity block.
 BATCH = 512
 #: How long a call that breaks a restriction waits for a person before it is refused.
@@ -106,15 +109,19 @@ class Watch:
     many calls there were; processes are numbered in the order first seen."""
 
     def __init__(self, area: pathlib.Path, own: Iterable[pathlib.Path] = (),
-                 guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS) -> None:
+                 guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS,
+                 closed_ports: Iterable[int] = ()) -> None:
         """*area*, the work folder; *own*, the agent's own files; *guard*, the
         run's controls (its rules file, the requester's key), which the agent may
         not change; *hold_seconds*, how long a call that breaks a restriction
-        waits for a person (govern)."""
+        waits for a person (govern); *closed_ports*, ports on this machine the
+        agent may not connect to (the dashboard's). It may never ask a dashboard
+        for a sign-in code (DASHBOARD_CODES)."""
         self.area = area.resolve()
         self.own = [p.expanduser().resolve() for p in own]
         self.guard = [p.expanduser().resolve() for p in guard]
         self.hold_seconds = hold_seconds
+        self.closed_ports = sorted({int(port) for port in closed_ports if port})
         self._rules: list[dict[str, Any]] = []
         self._asks: pathlib.Path | None = None
         self._edge: LiveEdge | None = None
@@ -177,6 +184,7 @@ class Watch:
                   "temp": [env["XDG_RUNTIME_DIR"]] if env.get("XDG_RUNTIME_DIR") else [],
                   "edges": edges,
                   "guard": [str(p) for p in (*self.guard, *([self._asks] if self._asks else []))],
+                  "closed": {"ports": self.closed_ports, "names": ["@" + DASHBOARD_CODES]},
                   "rules": self._rules, "hold_seconds": self.hold_seconds,
                   "asks": str(self._asks) if self._asks else None}
         launcher = pathlib.Path(watch_launcher.__file__).resolve()

@@ -14,7 +14,7 @@ import pytest
 
 from agentrust_runtime import asks
 from agentrust_runtime.dashboard import create_app
-from tests.conftest import serve
+from tests.conftest import serve, signed_in
 from tests.test_dashboard import NAME, _events, _live_run
 
 
@@ -41,6 +41,7 @@ def _holding(root: pathlib.Path, *held: tuple[str, float]) -> pathlib.Path:
 
 def _answer(url: str, body: Any, **headers: str) -> httpx.Response:
     return httpx.post(url + f"/api/runs/{NAME}/asks", content=json.dumps(body),
+                      cookies=signed_in(url),
                       headers={"content-type": "application/json", "origin": url, **headers})
 
 

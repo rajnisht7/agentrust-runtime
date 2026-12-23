@@ -208,9 +208,15 @@ holds each action the model asks for (an Anthropic `tool_use`, an OpenAI tool
 call) until a person answers it. The model call is signed first; the agent gets
 nothing of the action until then.
 
+Approvals need the watch: `agentrust --approvals` refuses to start with
+`--no-watch` (or where the watch cannot run), and `agentrust run --approvals` needs
+`--watch`. Without it the agent, which runs as you, could write its own answers
+into the run's `approvals.jsonl` or post them to the dashboard. `run_agent` from
+Python leaves this to the caller.
+
 ```sh
 agentrust run --contract task.json --requester-key requester.pem \
-    --model-upstream https://api.anthropic.com --approvals \
+    --model-upstream https://api.anthropic.com --approvals --watch \
     --approval-timeout 300 --approval-except Read --deny-limit 3 \
     --deny-guidance 'Bash=Do not run commands; describe the change instead.' -- claude
 agentrust approve agentrust-runs/<run>                # what waits for an answer
@@ -531,8 +537,27 @@ The service listens on 127.0.0.1 only, answers only loopback host names, and
 never follows symlinks. From a run directory it reads `contract.json`, the block
 files, `bundle.json`, and, for the run's owner, the kept content with the
 commitment key, `task.json`, the copies of what cMCP loaded, and cMCP's audit
-chain and claim; never an edge key. The only thing it writes is `label.json`, and only for a JSON request whose
-Origin is the page's own.
+chain and claim; never an edge key. It writes only an answer (to the run's
+`approvals.jsonl`), a label (`label.json`) and the rules file, and only for a JSON
+request whose Origin is the page's own **from a browser that is signed in**. Those
+headers alone are not enough: any program on this machine can send them, the agent
+included.
+
+A browser signs in with a one-time code: a run opens the dashboard with one
+(`/login?code=...`), and `agentrust open [RUN]` opens it signed in later. The code
+is good once, for two minutes, and buys an HttpOnly, SameSite=Strict cookie; a
+restart of the dashboard signs every browser out. Codes are made in the dashboard
+process only, never written to a file, and handed out on an abstract socket to
+programs of the same user. The watch refuses the agent that socket and the
+dashboard's port (signed as `controls_tampered`), so a watched agent can neither
+sign in nor answer. A browser that is not signed in shows the runs read-only.
+
+What this does not cover: a program that is not watched, running as you, can get a
+code, as it could open your browser. An agent that reaches such a program (an
+`ssh localhost`, `systemd-run --user`, a container daemon) leaves the watch with
+it. And it relies on other programs of yours not being able to read the
+dashboard's memory, which holds on kernels with Yama `ptrace_scope` 1 or more (the
+usual default).
 
 The page is one self-contained file, also usable with no service: open
 `src/agentrust_runtime/dashboard_static/index.html` in a browser and open a

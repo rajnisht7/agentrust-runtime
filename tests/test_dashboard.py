@@ -20,7 +20,7 @@ import pytest
 
 from agentrust_runtime import dashboard as dashboard_module
 from agentrust_runtime.dashboard import create_app
-from tests.conftest import serve
+from tests.conftest import serve, signed_in
 from tests.test_wrapper import WEATHER, _go
 
 NAME = "20261121T072441Z-d7978906"
@@ -204,6 +204,7 @@ def test_the_kept_task_is_served_only_in_its_shape(dashboard, kept: Any, served:
 
 def _label(url: str, body: Any, **headers: str) -> httpx.Response:
     return httpx.post(url + f"/api/runs/{NAME}/label", content=json.dumps(body),
+                      cookies=signed_in(url),
                       headers={"content-type": "application/json", "origin": url, **headers})
 
 
@@ -259,7 +260,7 @@ def test_a_label_replaces_a_planted_symlink_without_following_it(dashboard, tmp_
 def test_no_label_for_a_run_that_does_not_exist(dashboard) -> None:
     url, _ = dashboard
     got = httpx.post(url + "/api/runs/20991231T000000Z-00000000/label", json={"label": "x"},
-                     headers={"origin": url})
+                     headers={"origin": url}, cookies=signed_in(url))
     assert got.status_code == 404
 
 

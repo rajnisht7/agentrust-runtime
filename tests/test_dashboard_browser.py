@@ -22,7 +22,7 @@ import pytest
 
 from agentrust_runtime import dashboard as dashboard_module
 from agentrust_runtime.dashboard import STATIC, create_app
-from tests.conftest import serve
+from tests.conftest import serve, sign_in_pages
 from tests.test_wrapper import WEATHER, _go
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -48,6 +48,7 @@ def browser() -> Iterator[Any]:
 def page(browser: Any) -> Iterator[Any]:
     context = browser.new_context()
     opened = context.new_page()
+    sign_in_pages(opened)
     opened.problems = []
     opened.on("console", lambda m: m.type == "error" and opened.problems.append(m.text))
     opened.on("pageerror", lambda e: opened.problems.append(str(e)))
@@ -1538,3 +1539,30 @@ run_agent({TEMPLATE!r}, Ed25519PrivateKey.generate(),
         stop()
         if runner.poll() is None:
             runner.kill()
+
+
+def test_a_browser_not_signed_in_is_read_only(browser: Any, tmp_path: pathlib.Path) -> None:
+    """Without signing in the page shows the runs and says it is read only; a
+    save is refused with how to sign in; once signed in, the notice is gone."""
+    from agentrust_runtime import controls
+    from tests.conftest import SIGN_INS
+
+    (tmp_path / "runs").mkdir()
+    url, stop = serve(create_app(tmp_path / "runs", controls=tmp_path / "cfg" / controls.FILE))
+    context = browser.new_context()
+    try:
+        page = context.new_page()
+        page.goto(url + "/")
+        sync_api.expect(page.get_by_test_id("signed-out")).to_contain_text("agentrust open")
+        page.get_by_test_id("controls-open").click()
+        panel = page.get_by_test_id("controls-panel")
+        panel.get_by_test_id("controls-text").fill("## All agents\n")
+        panel.get_by_test_id("controls-save").click()
+        sync_api.expect(panel).to_contain_text("sign in first")
+        assert not (tmp_path / "cfg" / controls.FILE).exists()
+        page.goto(f"{url}/login?code={SIGN_INS[url].code()}")
+        sync_api.expect(page.get_by_role("navigation", name="Runs")).to_be_visible()
+        sync_api.expect(page.get_by_test_id("signed-out")).to_have_count(0)
+    finally:
+        context.close()
+        stop()

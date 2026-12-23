@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -600,3 +601,129 @@ def test_the_no_watch_option_is_typed_back():
 def test_known_agents_name_their_own_files():
     assert ".claude" in launch.PROFILES["claude"].own
     assert launch.PROFILES["codex"].own == (".codex",)
+
+
+# ── Only you may answer ──────────────────────────────────────────────────────
+
+
+def test_approvals_need_the_watch(home):
+    code, said = _run(home, "--no-open", "--no-watch", "--approvals", *AGENT)
+    assert code == EXIT_SETUP
+    assert "--approvals needs the watch (--no-watch)" in said
+    assert not (launch.data_dir(home) / "runs").exists()
+
+
+def test_agentrust_run_approvals_need_the_watch(tmp_path, capsys):
+    contract, key = tmp_path / "task.json", tmp_path / "requester.pem"
+    contract.write_text("{}")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    code = main(["run", "--contract", str(contract), "--requester-key", str(key),
+                 "--runs-dir", str(tmp_path / "runs"), "--model-upstream", "http://127.0.0.1:9",
+                 "--approvals", "--", "true"])
+    assert code == EXIT_SETUP
+    assert "--approvals needs --watch" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_dashboard_that_takes_answers_from_anyone_is_not_reused(tmp_path, monkeypatch):
+    state = tmp_path / "state" / "dashboard.json"
+    state.parent.mkdir()
+    runs = tmp_path / "runs"
+    monkeypatch.setattr(launch, "_answers", lambda url: True)  # alive and answering
+    stopped: list[int] = []
+    monkeypatch.setattr(launch, "_stop_dashboard", stopped.append)
+    state.write_text(json.dumps({"pid": os.getpid(), "port": 1, "runs_dir": str(runs),
+                                 "controls": None}))  # started before sign-in existed
+    started: list[list[str]] = []
+
+    def start(argv: list[str], log: pathlib.Path) -> int:
+        started.append(argv)
+        return os.getpid()
+
+    launch.dashboard(runs, state, start=start)
+    # It is stopped, not left taking answers beside the new one.
+    assert stopped == [os.getpid()]
+    assert len(started) == 1 and json.loads(state.read_text())["sign_in"] is True
+
+
+def test_only_a_dashboard_process_is_stopped(monkeypatch):
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(launch.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    launch._stop_dashboard(os.getpid())  # this test process: not a dashboard
+    launch._stop_dashboard(2**22 + 12345)  # no such process
+    assert sent == []
+    dashboard = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "agentrust_runtime.cli",
+         "dashboard"])
+    try:
+        deadline = time.monotonic() + 10
+        while b"dashboard" not in pathlib.Path(f"/proc/{dashboard.pid}/cmdline").read_bytes():
+            assert time.monotonic() < deadline, "the process did not start"
+            time.sleep(0.01)
+        launch._stop_dashboard(dashboard.pid)
+        assert sent == [(dashboard.pid, signal.SIGTERM)]
+    finally:
+        monkeypatch.undo()  # os.kill is real again, to end it
+        dashboard.kill()
+        dashboard.wait()
+
+
+def test_the_browser_opens_signed_in(home, upstream, monkeypatch):
+    import httpx
+
+    from agentrust_runtime.dashboard import COOKIE
+
+    home["ANTHROPIC_BASE_URL"] = upstream
+    monkeypatch.setattr(launch, "DASHBOARD_PORT", launch._free_port())
+    opened: list[str] = []
+    monkeypatch.setattr(launch, "open_browser", lambda url: opened.append(url) or True)
+    code, said = _run(home, *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, said
+    [run] = list((launch.data_dir(home) / "runs").iterdir())
+    [link] = opened
+    assert link.startswith(f"http://127.0.0.1:{launch.DASHBOARD_PORT}/login?code=")
+    assert link.endswith(f"#run={run.name}")
+    assert "/login?code=" not in said  # the code is never printed where the agent could see it
+    got = httpx.get(link.split("#")[0], follow_redirects=False)
+    assert got.status_code == 303 and COOKIE in got.cookies
+    url = f"http://127.0.0.1:{launch.DASHBOARD_PORT}"
+    assert httpx.get(url + "/api/session", cookies={COOKIE: got.cookies[COOKIE]}).json() == {
+        "signed_in": True}
+
+    # `agentrust open` signs another browser in, on the run asked for.
+    assert launch.open_dashboard(run.name, None, environ=home, out=io.StringIO()) == 0
+    assert opened[-1].startswith(url + "/login?code=") and opened[-1].endswith(f"#run={run.name}")
+
+
+def test_agentrust_open_with_no_dashboard(home, monkeypatch):
+    out = io.StringIO()
+    monkeypatch.setattr(launch, "open_browser", lambda url: pytest.fail("opened " + url))
+    assert launch.open_dashboard(None, None, environ=home, out=out) == 1
+    assert "no dashboard has been started" in out.getvalue()
+    port = launch._free_port()
+    assert launch.open_dashboard(None, port, environ=home, out=out) == 1
+    assert f"no dashboard answers at http://127.0.0.1:{port}" in out.getvalue()
+
+
+def test_the_watch_closes_the_dashboard_to_the_agent(home, upstream, monkeypatch):
+    from agentrust_runtime import watch as watch_module
+
+    home["ANTHROPIC_BASE_URL"] = upstream
+    monkeypatch.setattr(launch, "DASHBOARD_PORT", launch._free_port())
+    made: list[Any] = []
+
+    class Seen(watch_module.Watch):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(watch_module, "Watch", Seen)
+    code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
+    assert code == 0, said
+    [watch] = made
+    assert watch.closed_ports == [launch.DASHBOARD_PORT]

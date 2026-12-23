@@ -10,7 +10,9 @@ process reading another's memory (Yama ``ptrace_scope`` 1). It
    by where it is (``_Places``), and lets the call go on, but io_uring and a
    second ABI, through which calls would pass unwatched. A change to the run's
    controls (``guard``: the rules, the requester's key, the run's answers) is
-   refused at once (EACCES). A call that breaks one of the run's restrictions
+   refused at once (EACCES), and so is a connection to the dashboard (``closed``:
+   its ports on this machine, and the abstract sockets it hands sign-in codes
+   out on). A call that breaks one of the run's restrictions
    (``rules``) is held: asked in the run's answers file (``asks``), and let go on
    if a person allows it within ``hold_seconds``, refused otherwise; the other
    calls go on meanwhile;
@@ -573,6 +575,21 @@ class _Asks:
                 self.answers.setdefault(entry["answer"], entry["allow"])
 
 
+def _closed(closed: dict[str, Any], found: dict[str, Any]) -> bool:
+    """Whether *found* connects or sends to what the agent may not reach: a
+    port of this machine in ``closed["ports"]``, or an abstract socket whose
+    name starts with one in ``closed["names"]``."""
+    if found["op"] not in ("connect", "send") or found["place"] != "local":
+        return False
+    target = str(found["target"])
+    if target.startswith("@"):
+        return any(target.startswith(name) for name in closed.get("names", []))
+    if target.startswith("/"):
+        return False
+    port = target.rpartition(":")[2]
+    return port.isdigit() and int(port) in closed.get("ports", [])
+
+
 def _supervise(listener: int, arch: str, places: _Places, events: _Events,
                config: dict[str, Any] | None = None) -> None:
     """Answer every paused call, writing what it does to *events*, until no
@@ -587,6 +604,7 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events,
     rules: list[dict[str, Any]] = list(config.get("rules", []))
     hold = float(config.get("hold_seconds", 10))
     asks = _Asks(config.get("asks"))
+    closed = config.get("closed") or {}
     # Held calls by their ask: (notification id, the event, deadline).
     held: dict[str, tuple[int, dict[str, Any], float]] = {}
 
@@ -637,9 +655,10 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events,
         ident.value = nid
         if found and _libc.ioctl(listener, _NOTIF_ID_VALID, ctypes.byref(ident)) < 0:
             found = None  # the call was abandoned while it was read
-        if found and found["op"] in _CHANGES and "controls" in (
-                found["place"], found.get("to_place")):
-            answer(nid, False)  # the run's controls are not the agent's to change
+        if found and ((found["op"] in _CHANGES and "controls" in (
+                found["place"], found.get("to_place"))) or _closed(closed, found)):
+            # The run's controls are not the agent's to change, nor its answers to give.
+            answer(nid, False)
             events.put({**found, "pid": pid, "at": at,
                         "held": {"decision": "refused", "by": "controls"}})
             continue

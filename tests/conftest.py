@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 from agentrust_trace import behavior, key_to_jwk
@@ -16,6 +18,42 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentrust_runtime.model_gateway.app import create_app
 from agentrust_runtime.model_gateway.edge import ModelEdge
 from tests import fake_model, fake_openai, tool_server
+
+
+#: The sign-in of each dashboard serve() started, by its URL (signed_in).
+SIGN_INS: dict[str, Any] = {}
+
+
+def signed_in(url: str) -> dict[str, str]:
+    """The cookies of a browser signed in to the dashboard at *url*, as a person
+    signs in: a one-time code spent at /login."""
+    from agentrust_runtime.dashboard import COOKIE
+
+    got = httpx.get(f"{url}/login?code={SIGN_INS[url].code()}", follow_redirects=False)
+    assert got.status_code == 303, got.text
+    return {COOKIE: got.cookies[COOKIE]}
+
+
+def sign_in_pages(page: Any) -> None:
+    """Sign *page*'s browser in to each dashboard it first goes to, as a person
+    who opened it from agentrust is: a one-time code spent at /login. Dashboards
+    serve() started give their code; one started as a process hands one out on
+    its socket, to this user."""
+    from agentrust_runtime.dashboard import fetch_code
+
+    original, signed = page.goto, set()
+
+    def goto(target: str, *args: Any, **kwargs: Any) -> Any:
+        found = re.match(r"http://127\.0\.0\.1:(\d+)", target)
+        if found and found[0] not in signed:
+            signed.add(found[0])
+            sign_in = SIGN_INS.get(found[0])
+            code = sign_in.code() if sign_in is not None else fetch_code(int(found[1]))
+            if code is not None:
+                original(f"{found[0]}/login?code={code}")
+        return original(target, *args, **kwargs)
+
+    page.goto = goto
 
 
 def serve(app: Any) -> tuple[str, Callable[[], None]]:
@@ -36,7 +74,11 @@ def serve(app: Any) -> tuple[str, Callable[[], None]]:
         server.should_exit = True
         thread.join(10)
 
-    return f"http://127.0.0.1:{port}", stop
+    url = f"http://127.0.0.1:{port}"
+    sign_in = getattr(getattr(app, "state", None), "sign_in", None)
+    if sign_in is not None:
+        SIGN_INS[url] = sign_in
+    return url, stop
 
 
 class Run:

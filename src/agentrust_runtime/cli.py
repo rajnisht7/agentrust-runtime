@@ -100,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
                       help="the rules file to show and edit (default: controls.md in the config "
                            "directory)")
 
+    show = sub.add_parser("open", help="open the dashboard in the browser, signed in to "
+                          "answer (the agent cannot sign in)")
+    show.add_argument("run", nargs="?", help="the run to show")
+    show.add_argument("--port", type=int, help="the dashboard's port (default: the one runs use)")
+
     rule = sub.add_parser("controls", help="where the rules file (controls.md) is, and whether "
                           "its rules are valid")
     rule.add_argument("--agent", help="also list the rules a run of this agent gets")
@@ -155,6 +160,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run(args)
         if args.command == "dashboard":
             return _dashboard(args)
+        if args.command == "open":
+            from agentrust_runtime import launch as launcher
+
+            return launcher.open_dashboard(args.run, args.port)
         if args.command == "host":
             return _host(args)
         if args.command == "approve":
@@ -173,15 +182,25 @@ def main(argv: list[str] | None = None) -> int:
 def _dashboard(args: argparse.Namespace) -> int:
     import uvicorn
 
-    from agentrust_runtime.dashboard import create_app
+    from agentrust_runtime.dashboard import CODE_SECONDS, SignIn, create_app, serve_codes
 
-    print(f"agentrust: dashboard for {args.runs_dir} at http://127.0.0.1:{args.port}",
+    sign_in = SignIn()
+    try:
+        serve_codes(sign_in, args.port)
+    except OSError as exc:
+        print(f"agentrust: the dashboard could not hand out sign-in codes: {exc}",
+              file=sys.stderr)
+        return EXIT_SETUP
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"agentrust: dashboard for {args.runs_dir} at {url}\n"
+          f"agentrust: sign in to answer (good once, for {CODE_SECONDS} s): "
+          f"{url}/login?code={sign_in.code()}; later, `agentrust open --port {args.port}`",
           file=sys.stderr)
     from agentrust_runtime import controls, launch
 
     path = args.controls or launch.config_dir(os.environ) / controls.FILE
-    uvicorn.run(create_app(args.runs_dir, controls=path), host="127.0.0.1", port=args.port,
-                log_level="warning")
+    uvicorn.run(create_app(args.runs_dir, controls=path, sign_in=sign_in), host="127.0.0.1",
+                port=args.port, log_level="warning")
     return 0
 
 
@@ -225,7 +244,7 @@ def _run(args: argparse.Namespace) -> int:
                            keep_content=not args.no_content,
                            task=args.task, name=args.name,
                            delegate=_peers(args.delegate), approvals=_approvals(args),
-                           watch=Watch(pathlib.Path.cwd()) if args.watch else None)
+                           watch=_watch(args))
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
@@ -234,6 +253,25 @@ def _run(args: argparse.Namespace) -> int:
     if result.report is not None:
         _summary(result.report, result.bundle)
     return result.exit_code
+
+
+def _watch(args: argparse.Namespace) -> Watch | None:
+    """The watch for `agentrust run --watch`, refusing the agent the dashboard
+    runs use (if one was started) and its sign-in codes."""
+    if not args.watch:
+        if args.approvals:
+            raise ValueError("--approvals needs --watch: without it the agent could answer its "
+                             "own approvals")
+        return None
+    from agentrust_runtime import launch
+
+    try:
+        known = json.loads((launch.state_dir(os.environ) / "dashboard.json").read_text(
+            encoding="utf-8"))
+        ports = [int(known["port"])]
+    except (OSError, ValueError, KeyError, TypeError):
+        ports = []
+    return Watch(pathlib.Path.cwd(), closed_ports=ports)
 
 
 def _approvals(args: argparse.Namespace) -> Approvals | None:

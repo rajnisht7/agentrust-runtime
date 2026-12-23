@@ -20,15 +20,22 @@ The page verifies every run itself, in the browser, so it does not have to
 trust this service. Live runs are pushed as server-sent events.
 
 It listens on 127.0.0.1 only, and answers only requests addressed to a loopback
-name, so a web page elsewhere cannot reach it by DNS rebinding. A label is
-written only for a JSON request whose Origin is the page's own: a page elsewhere
-can send neither (a cross-site JSON request is preflighted, and refused).
+name, so a web page elsewhere cannot reach it by DNS rebinding. Anything that
+changes something (an answer, a label, the rules) is taken only from a JSON
+request whose Origin is the page's own, which a page elsewhere can send neither
+of (a cross-site JSON request is preflighted, and refused), and only from a
+browser signed in: a program on this machine can send those headers, the agent
+included. A browser signs in with a one-time code (``/login?code=``), spent on
+use, which buys an HttpOnly, SameSite=Strict cookie. Codes are made in this
+process only and handed out on an abstract socket (``serve_codes``) to programs
+of this user; the watch refuses the agent that socket and this port.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -36,8 +43,10 @@ import os
 import pathlib
 import re
 import secrets
+import socket
 import sqlite3
 import stat
+import struct
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -52,6 +61,7 @@ from starlette.requests import Request
 from starlette.responses import (
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -59,6 +69,7 @@ from starlette.routing import Route
 
 from agentrust_runtime import asks
 from agentrust_runtime import controls as rules
+from agentrust_runtime.watch import DASHBOARD_CODES
 
 #: Where ``npm run build`` in ``dashboard/`` puts the page.
 STATIC = pathlib.Path(__file__).parent / "dashboard_static"
@@ -67,6 +78,15 @@ POLL_SECONDS = 0.5
 #: The largest file read, as a bound before parsing (a bundle of 100,000 blocks
 #: is well under this).
 MAX_BYTES = 512 * 1024 * 1024
+
+#: How long a sign-in code is good for, in seconds; it is good once.
+CODE_SECONDS = 120
+#: The most codes not yet spent or expired.
+MAX_CODES = 64
+#: The cookie a signed-in browser holds.
+COOKIE = "agentrust_session"
+_SIGN_IN_FIRST = ("sign in first: open the dashboard from agentrust "
+                  "(`agentrust open`, or the link a run opens)")
 
 _RUN_NAME = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 _BLOCK_FILE = re.compile(r"^[a-z][a-z0-9-]{0,63}\.jsonl$")
@@ -608,16 +628,126 @@ def _controls(kept: Any) -> dict[str, Any] | None:
     }
 
 
+class SignIn:
+    """The sign-in codes not yet spent, and the sessions they bought (as
+    digests), for one dashboard process: a restart signs every browser out."""
+
+    def __init__(self) -> None:
+        self._codes: dict[str, float] = {}  # code: when it expires
+        self._sessions: set[str] = set()
+        self._lock = threading.Lock()
+
+    def code(self) -> str:
+        """A new code, good once within CODE_SECONDS."""
+        now = time.time()
+        with self._lock:
+            self._codes = {c: e for c, e in self._codes.items() if e > now}
+            while len(self._codes) >= MAX_CODES:
+                del self._codes[min(self._codes, key=self._codes.__getitem__)]
+            code = secrets.token_urlsafe(32)
+            self._codes[code] = now + CODE_SECONDS
+        return code
+
+    def redeem(self, code: str) -> str | None:
+        """A new session's token for a good, unspent *code*, or None."""
+        with self._lock:
+            expires = self._codes.pop(code, None)
+            if expires is None or expires <= time.time():
+                return None
+            token = secrets.token_urlsafe(32)
+            self._sessions.add(hashlib.sha256(token.encode()).hexdigest())
+        return token
+
+    def signed_in(self, request: Request) -> bool:
+        token = request.cookies.get(COOKIE)
+        return token is not None and hashlib.sha256(token.encode()).hexdigest() in self._sessions
+
+
+def code_socket(port: int) -> str:
+    """The abstract socket name the dashboard on *port* hands out codes on."""
+    return f"{DASHBOARD_CODES}-{os.getuid()}-{port}"
+
+
+def serve_codes(sign_in: SignIn, port: int) -> socket.socket:
+    """Hand a sign-in code to each program of this user that connects to
+    ``code_socket(port)``, from a daemon thread. Returns the listening socket."""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind("\0" + code_socket(port))
+    listener.listen(8)
+
+    def answer() -> None:
+        while True:
+            try:
+                peer, _ = listener.accept()
+            except OSError:
+                return  # closed
+            with peer:
+                # An abstract socket is open to every user on the machine.
+                creds = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                        struct.calcsize("3i"))
+                if struct.unpack("3i", creds)[1] != os.getuid():
+                    continue
+                with contextlib.suppress(OSError):
+                    peer.sendall(sign_in.code().encode() + b"\n")
+
+    threading.Thread(target=answer, name="dashboard-codes", daemon=True).start()
+    return listener
+
+
+def fetch_code(port: int, timeout: float = 2.0) -> str | None:
+    """A sign-in code from the dashboard on *port*, or None if none answers."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect("\0" + code_socket(port))
+            data = b""
+            while not data.endswith(b"\n") and len(data) < 256:
+                chunk = client.recv(256)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return None
+    code = data.decode("ascii", "replace").strip()
+    return code if re.fullmatch(r"[A-Za-z0-9_-]{16,128}", code) else None
+
+
 def _sse(event: str, data: Any) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
 
 
 def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
-               poll: float = POLL_SECONDS, controls: pathlib.Path | None = None) -> Starlette:
+               poll: float = POLL_SECONDS, controls: pathlib.Path | None = None,
+               sign_in: SignIn | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
-    it shows and edits."""
+    it shows and edits. A browser signs in with a code from *sign_in*
+    (``app.state.sign_in``)."""
     runs = Runs(runs_dir)
     saving = threading.Lock()
+    sign_in = sign_in if sign_in is not None else SignIn()
+
+    def refused(request: Request, what: str) -> Response | None:
+        """Why a change is not taken from *request*, or None: it must come from
+        the page (JSON, its own Origin) and from a browser signed in."""
+        origin = request.headers.get("origin")
+        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
+                or origin != f"{request.url.scheme}://{request.url.netloc}"):
+            return JSONResponse({"error": f"only the dashboard page may {what}"}, 403)
+        if not sign_in.signed_in(request):
+            return JSONResponse({"error": _SIGN_IN_FIRST}, 401)
+        return None
+
+    async def login(request: Request) -> Response:
+        """Spend a sign-in code for a session cookie, then show the page."""
+        token = sign_in.redeem(request.query_params.get("code", ""))
+        response = RedirectResponse("/", status_code=303, headers={"cache-control": "no-store"})
+        if token is not None:
+            response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/")
+        return response
+
+    async def session(request: Request) -> Response:
+        return JSONResponse({"signed_in": sign_in.signed_in(request)},
+                            headers={"cache-control": "no-store"})
 
     # File reads run in a thread, so a large bundle never stalls the live streams.
     async def list_runs(_request: Request) -> Response:
@@ -723,10 +853,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
     async def run_label(request: Request) -> Response:
         """Set a run's label from ``{"label": text}``; null or "" removes it."""
-        origin = request.headers.get("origin")
-        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
-                or origin != f"{request.url.scheme}://{request.url.netloc}"):
-            return JSONResponse({"error": "only the dashboard page may set a label"}, 403)
+        if (no := refused(request, "set a label")) is not None:
+            return no
         try:
             body = json.loads(await request.body())
         except ValueError:
@@ -758,10 +886,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             ways = await asyncio.to_thread(runs.ways, name)
             return (JSONResponse({"asks": waiting, "ways": ways}) if waiting is not None
                     else JSONResponse({"error": "no such run"}, 404))
-        origin = request.headers.get("origin")
-        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
-                or origin != f"{request.url.scheme}://{request.url.netloc}"):
-            return JSONResponse({"error": "only the dashboard page may answer"}, 403)
+        if (no := refused(request, "answer")) is not None:
+            return no
         try:
             body = json.loads(await request.body())
         except ValueError:
@@ -851,10 +977,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         if request.method == "GET":
             status, state = await asyncio.to_thread(controls_state)
             return JSONResponse(state, status)
-        origin = request.headers.get("origin")
-        if (request.headers.get("content-type", "").split(";")[0].strip() != "application/json"
-                or origin != f"{request.url.scheme}://{request.url.netloc}"):
-            return JSONResponse({"error": "only the dashboard page may change the rules"}, 403)
+        if (no := refused(request, "change the rules")) is not None:
+            return no
         try:
             body = json.loads(await request.body())
         except ValueError:
@@ -870,6 +994,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
     routes = [
         Route("/", page),
+        Route("/login", login),
+        Route("/api/session", session),
         Route("/api/runs", list_runs),
         Route("/api/runs/{name}", one_run),
         Route("/api/runs/{name}/events", run_events),
@@ -885,7 +1011,9 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
     ]
     hosts = ["127.0.0.1", "localhost"]
     middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=hosts)]
-    return Starlette(routes=routes, middleware=middleware)
+    app = Starlette(routes=routes, middleware=middleware)
+    app.state.sign_in = sign_in
+    return app
 
 
 _SCRIPT = re.compile(rb"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)

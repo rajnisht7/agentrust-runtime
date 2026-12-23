@@ -39,6 +39,22 @@ interface Summary {
 /** Served by `agentrust dashboard`, or opened from disk with no service. */
 const SERVED = location.protocol === "http:" || location.protocol === "https:";
 
+/** Whether this browser is signed in to the dashboard (null until known, or
+ * opened from disk): only a signed-in browser may answer or change anything. */
+function useSignedIn(): boolean | null {
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!SERVED) return;
+    fetch("api/session", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((got: { signed_in?: unknown } | null) => {
+        if (typeof got?.signed_in === "boolean") setSignedIn(got.signed_in);
+      })
+      .catch(() => {});
+  }, []);
+  return signedIn;
+}
+
 export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
@@ -49,6 +65,7 @@ export function App() {
   // last run's status is never shown for it.
   const [openCount, setOpenCount] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
+  const signedIn = useSignedIn();
   const [controlsOpen, setControlsOpen] = useState(false);
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
@@ -153,6 +170,10 @@ export function App() {
             />
           </label>
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
+          {signedIn === false && (
+            <p data-testid="signed-out" className="mt-2 rounded bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+              Read only. To answer or change rules, sign in: run <code>agentrust open</code> in a terminal.
+            </p>)}
           {waiting + choosing > 0 && (
             <button data-testid="waiting-all" onClick={() => {
               setOpened(null);
