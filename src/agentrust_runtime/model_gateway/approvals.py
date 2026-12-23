@@ -39,6 +39,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from agentrust_trace.signals import same_tool
+
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
 from agentrust_runtime.model_gateway.observe import RequestedTool
@@ -172,6 +174,12 @@ class Gate:
         self.stopped: str | None = None
         # Answers are settled on worker threads, concurrent calls at once.
         self._lock = threading.Lock()
+        #: Calls cMCP made whose outcome is unknown (the reply was lost): the
+        #: tool as it carried it, the arguments' commitment, and the call's digest.
+        self._unknown: list[tuple[str, str, str]] = []
+        #: Of those, the ones a person has since allowed again, knowing.
+        self._retried: set[str] = set()
+        self._maybe: dict[str, str] = {}  # ask -> the unknown call it warns of
 
     def needs(self, call: Recorded, tools: list[RequestedTool]) -> bool:
         """Whether any of these actions (asked for by *call*) is held for an
@@ -305,15 +313,21 @@ class Gate:
                     continue
                 # A hand-off is always asked (it is never remembered: see _settle).
                 handoff = self.hands_off(tool.name)
-                if await asyncio.to_thread(self._repeat, call, i, tool.name):
+                # The same action may have taken effect already: asked, even when
+                # allowed for the run, with the warning.
+                maybe = self._maybe_done(call, i)
+                if maybe is None and await asyncio.to_thread(self._repeat, call, i, tool.name):
                     continue
                 ask = secrets.token_hex(8)
                 until = self._clock() + self.rules.timeout_seconds
                 pending[ask] = (i, tool, until)
+                if maybe is not None:
+                    self._maybe[ask] = maybe
                 asks.append(self.asks_path, {
                     "ask": ask, "edge": "model-gateway", "call": call.digest, "index": i,
                     "tool": tool.name, "input": _shown(tool.args), "until": round(until, 3),
                     **({"handover": {"all": self.handed("all")}} if handoff else {}),
+                    **({"maybe_done": maybe} if maybe is not None else {}),
                 })
             while pending:
                 self._read()
@@ -330,6 +344,9 @@ class Gate:
                     # Out of pending first: once its answer is being signed, a
                     # cancellation must not sign a second one.
                     del pending[ask]
+                    warned = self._maybe.pop(ask, None)
+                    if allow and warned is not None:  # allowed again, knowing
+                        self._retried.add(warned)
                     await asyncio.to_thread(
                         self._settle, call, ask, i, tool, allow, by, remember, denied, explore,
                         handing)
@@ -445,9 +462,23 @@ class Gate:
             **({"handover": handover} if handover is not None else {}),
             **({"handed": handed} if handed is not None else {})})
 
+    def _maybe_done(self, call: Recorded, index: int) -> str | None:
+        """The digest of a call cMCP made of the same action as action *index* of
+        *call* (the same tool, by the naming rule, and equal arguments) whose
+        outcome is unknown and that no one has allowed again since; or None."""
+        self._read()
+        asked = call.requested[index]
+        for tool, args, digest in self._unknown:
+            if (digest not in self._retried and args == asked["args"]
+                    and same_tool(asked["tool"], tool, dict(self.rules.aliases))):
+                return digest
+        return None
+
     def _read(self) -> None:
         entries, self._offset = asks.read(self.asks_path, self._offset)
         for entry in entries:
+            if all(isinstance(entry.get(k), str) for k in ("unknown", "tool", "args")):
+                self._unknown.append((entry["tool"], entry["args"], entry["unknown"]))
             ask = entry.get("answer")
             if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                     ask not in self._answers):

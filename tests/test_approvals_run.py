@@ -305,6 +305,25 @@ def test_agentrust_approve_lists_and_answers(tmp_path, capsys):
     assert cli(["approve", str(tmp_path / "nowhere")]) == 2
 
 
+def test_an_action_that_may_have_happened_is_listed_with_the_warning(tmp_path, capsys):
+    from agentrust_runtime.dashboard import Runs
+
+    run = tmp_path / "20261224T000000Z-00000000"
+    run.mkdir()
+    path = run / asks.ASKS
+    asks.create(path)
+    asks.append(path, {"ask": "a1", "tool": "pay", "input": {"to": "bob"},
+                       "until": time.time() + 60, "maybe_done": "sha256:" + "9" * 64})
+    asks.append(path, {"ask": "a2", "tool": "pay", "input": {"to": "eve"},
+                       "until": time.time() + 60})
+    assert cli(["approve", str(run)]) == 0
+    listed = capsys.readouterr().out.splitlines()
+    assert listed[1].strip().startswith("may have happened already")
+    assert len(listed) == 3  # the other action carries no warning
+    [warned, plain] = Runs(tmp_path).waiting(run.name)
+    assert warned["maybe_done"] == "sha256:" + "9" * 64 and "maybe_done" not in plain
+
+
 def test_agentrust_approve_explores_and_chooses(tmp_path, capsys):
     path = tmp_path / asks.ASKS
     asks.create(path)

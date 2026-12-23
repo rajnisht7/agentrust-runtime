@@ -5,6 +5,7 @@ run is stopped, ending blocked."""
 
 from __future__ import annotations
 
+import signal
 import time
 from typing import Any
 
@@ -12,7 +13,16 @@ import pytest
 import yaml
 
 from agentrust_runtime import asks
-from tests.test_wrapper import WEATHER, _agent_log, _bundle, _go, _of
+from tests.test_wrapper import (
+    WEATHER,
+    _agent_log,
+    _bundle,
+    _cli_run,
+    _go,
+    _of,
+    _only_bundle,
+    _wait_for,
+)
 
 
 def _stops(result: Any) -> list[dict[str, Any]]:
@@ -91,20 +101,57 @@ def test_the_time_limit_stops_the_run(setup):
                                "by": "wrapper"}]
 
 
-def test_after_the_time_limit_neither_tools_nor_models_run(setup):
-    """The agent ignores SIGTERM and goes on: cMCP refuses its tool call and the
-    gateway its model call, as the run was stopped."""
-    # The limit runs from the run's start, edges starting included: long enough
-    # for the agent to start and ignore SIGTERM.
-    result = _go(setup, [["ignore-term"], ["sleep", 6], ["tool", "weather.get", WEATHER],
-                         ["model", "fake-text"]], limits={"max_seconds": 5})
+def test_after_a_stop_neither_tools_nor_models_run(setup):
+    """The run is stopped (here by SIGTERM to the wrapper, once the agent ignores
+    it) and the agent goes on: cMCP refuses its tool call and the gateway its
+    model call, as the run was stopped."""
+    proc = _cli_run(setup, [["ignore-term"], ["sleep", 2], ["tool", "weather.get", WEATHER],
+                            ["model", "fake-text"]],
+                    "--cmcp-config", str(setup["cmcp_config"]),
+                    "--model-upstream", setup["upstream"])
+    _wait_for(setup, "ignore-term")
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=120)
     tool, model = [e for e in _agent_log(setup) if e["step"] in ("tool", "model")]
     assert tool["is_error"] is True and "this run was stopped" in tool["text"][0]
     assert model["error"] == "PermissionDeniedError"
-    bundle = _bundle(result)
+    bundle = _only_bundle(setup)
     [call] = _of(bundle, "cmcp", "tool_call")
     assert call["body"]["rule"] == "agentrust:stopped"
     assert _of(bundle, "model-gateway", "model_call") == []
-    assert result.report["verification"]["classification"] == "verified"
-    assert not [f for f in result.report["signals"] if f["signal"] in (
+    assert bundle["report"]["verification"]["classification"] == "verified"
+    assert not [f for f in bundle["report"]["signals"] if f["signal"] in (
         "stopped_used", "limit_exceeded")]
+
+
+def test_a_call_still_running_when_the_run_stops_is_recorded_unknown(setup):
+    """The tool never answers; the run is stopped while the call runs. cMCP
+    gives it its drain, then records it as unknown (it may have reached the
+    tool), says so in the answer file, and the signals report it."""
+    from agentrust_trace.behavior import block_digest
+
+    from tests.tool_server import NEVER
+
+    proc = _cli_run(setup, [["tool", "weather.get", {"city": NEVER}]],
+                    "--cmcp-config", str(setup["cmcp_config"]))
+    deadline = time.monotonic() + 60
+    while not any('"tool_call"' in p.read_text()
+                  for p in (setup["tmp"] / "runs").glob("*/blocks/cmcp.jsonl")):
+        assert time.monotonic() < deadline, "cMCP never signed the call"
+        time.sleep(0.05)
+    stopped = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=120)
+    # Cut off at cMCP's drain (10 s), not at its 30 s upstream timeout.
+    assert time.monotonic() - stopped < 25
+    bundle = _only_bundle(setup)
+    [call] = _of(bundle, "cmcp", "tool_call")
+    [outcome] = _of(bundle, "cmcp", "tool_result")
+    assert outcome["body"] == {"tool": "weather.get", "status": "unknown"}
+    [directory] = (setup["tmp"] / "runs").iterdir()
+    [said] = [e for e in asks.read(directory / asks.ASKS)[0] if "unknown" in e]
+    assert said == {"unknown": block_digest(call), "edge": "cmcp", "tool": "weather.get",
+                    "args": call["body"]["args"]}
+    assert [f["tool"] for f in bundle["report"]["signals"]
+            if f["signal"] == "outcome_unknown"] == ["weather.get"]
+    assert bundle["report"]["verification"]["classification"] == "verified"

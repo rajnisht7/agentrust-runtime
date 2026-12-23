@@ -156,6 +156,36 @@ def test_the_sdk_gets_the_approved_tool_use(gated):
 # ── Denied ───────────────────────────────────────────────────────────────────
 
 
+def test_an_action_that_may_have_happened_is_asked_again_with_a_warning(gated):
+    """The person allowed this action for the run; then cMCP lost the reply of
+    the call it made for it. The same action again is asked, with the warning,
+    not approved as remembered; once allowed again, the warning is spent."""
+    url, run, _, path = gated()
+    params = {"model": "fake-tool", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    held = lambda: [e for e in asks.read(path)[0] if "ask" in e]  # noqa: E731
+    answering(path, (True, "action")).join(0)
+    _sdk(url).messages.create(**params)
+    args = run.calls()[0]["body"]["requested_tools"][0]["args"]
+    lost = "sha256:" + "9" * 64
+    # A lost reply of another action, or of another tool, changes nothing here.
+    asks.append(path, {"unknown": "sha256:" + "8" * 64, "edge": "cmcp", "tool": "get_weather",
+                       "args": "sha256:" + "7" * 64})
+    asks.append(path, {"unknown": "sha256:" + "6" * 64, "edge": "cmcp", "tool": "get_time",
+                       "args": args})
+    _sdk(url).messages.create(**params)
+    assert len(held()) == 1
+    asks.append(path, {"unknown": lost, "edge": "cmcp", "tool": "get_weather", "args": args})
+    answering(path, (True, None))
+    _sdk(url).messages.create(**params)
+    assert len(held()) == 2 and held()[1]["maybe_done"] == lost
+    assert "maybe_done" not in held()[0]
+    _sdk(url).messages.create(**params)  # allowed again knowing: remembered once more
+    assert len(held()) == 2
+    assert [a["body"]["approver"] for a in _approvals(run)] == [
+        "local-user", "remembered", "local-user", "remembered"]
+
+
 def test_past_a_token_limit_the_gateway_does_not_ask_the_model_to_go_on(gated):
     """The first call used 34 output tokens, past a limit of 30: after the
     denial, the gateway makes no call of its own; the agent gets the denial."""

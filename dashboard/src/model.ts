@@ -241,7 +241,7 @@ function neverRan(end: Block, run: readonly Block[] | undefined): string | null 
 /** A block that says something failed or ended badly: drawn with a red border. */
 export function failedBlock(b: Block): boolean {
   const body = b.body ?? {};
-  return (b.kind === "tool_result" && body.status === "error")
+  return (b.kind === "tool_result" && (body.status === "error" || body.status === "unknown"))
     || (b.kind === "model_call" && body.error === true)
     || (b.kind === "delegation" && typeof body.child_run !== "string")
     || b.kind === "edge_stopped"
@@ -813,7 +813,9 @@ export function describe(block: Block, run?: readonly Block[]): string {
     case "tool_call":
       return `${str(body.tool)}: ${str(body.decision)}`;
     case "tool_result":
-      return `result: ${str(body.status)}`;
+      return body.status === "unknown"
+        ? "result unknown: the reply was lost, it may have taken effect"
+        : `result: ${str(body.status)}`;
     case "policy_decision":
       return `${str(body.tool)}: ${str(body.decision)}`;
     case "approval": {

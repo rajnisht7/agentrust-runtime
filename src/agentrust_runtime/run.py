@@ -86,6 +86,9 @@ CONTRACT = "agentrust-task-contract/experimental-v1"
 EXIT_SETUP = 70
 _START_TIMEOUT = 30.0
 _STOP_TIMEOUT = 30.0
+#: How long cMCP waits, as the run ends, for a call still running (it then has
+#: 5 s more to record the calls it cancels).
+CMCP_DRAIN_SECONDS = 10
 #: How long an agent told to stop (an edge asked for it) has before it is killed.
 _AGENT_GRACE = 10.0
 #: The gateway's approvals rules, with the guidance texts (0600; the agent may
@@ -1014,7 +1017,11 @@ def _start_cmcp(
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
         "start", "--config", str(derived),
-    ], cwd=config.resolve().parent, env={**os.environ, **env})
+    ], cwd=config.resolve().parent, env={
+        # When the run ends, a call still running gets this long to finish with
+        # its real outcome; then cMCP cancels it and records it as unknown. Well
+        # within _STOP_TIMEOUT, so cMCP is never killed with calls unrecorded.
+        "CMCP_SESSION_CLOSE_DRAIN_SECONDS": str(CMCP_DRAIN_SECONDS), **os.environ, **env})
     _wait_until(edge, lambda: _healthy(f"{edge.url}/health"))
 
 

@@ -614,3 +614,26 @@ def test_a_model_revoked_from_the_agents_panel_is_asked_for_in_the_steps(page, s
     assert changes == [("revoke", "local-user"), ("restore", "local-user"),
                        ("revoke", "local-user"), ("restore", "local-user")]
     assert [f for f in bundle["report"]["signals"] if f["severity"] == "hard"] == []
+
+
+def test_an_action_that_may_have_happened_is_shown_with_the_warning(page, tmp_path):
+    from tests.test_dashboard import NAME
+
+    plain = {"ask": "a1", "edge": "model-gateway", "call": None, "index": 0, "tool": "pay",
+             "input": {"to": "bob", "amount": 50}}
+    root, path = _waiting(tmp_path, {**plain, "maybe_done": "sha256:" + "9" * 64})
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        row = page.get_by_test_id("ask")
+        sync_api.expect(row).to_contain_text("pay", timeout=10000)
+        row.click()
+        detail = page.get_by_test_id("ask-detail")
+        sync_api.expect(detail).to_be_visible()
+        sync_api.expect(page.get_by_test_id("ask-maybe-done")).to_contain_text(
+            "may have happened already")
+        page.get_by_test_id("detail-allow").click()
+        sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
+        assert _last(path) == {"answer": "a1", "allow": True}
+    finally:
+        stop()

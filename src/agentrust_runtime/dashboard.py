@@ -339,8 +339,8 @@ class Runs:
         return [{"id": e["ask"], "call": e.get("call"), "index": e.get("index"),
                  "tool": e.get("tool"), "input": e.get("input"),
                  "seconds_left": max(0, round(float(e["until"]) - now)),
-                 **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge", "held")
-                    if k in e}}
+                 **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge", "held",
+                                      "maybe_done") if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 
     def authority(self, name: str) -> dict[str, Any] | None:

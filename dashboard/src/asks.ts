@@ -27,6 +27,9 @@ export interface Ask {
   edge?: string;
   /** A call the watch holds because it breaks a rule of the run's controls. */
   held?: { rule: number; words: string; op: string; target: string };
+  /** The same action ran before and its reply was lost (cMCP's tool_call block):
+   * it may have taken effect already. */
+  maybe_done?: string;
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */

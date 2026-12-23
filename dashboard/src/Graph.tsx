@@ -466,6 +466,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
             <div className="text-left text-[11px] leading-tight" data-testid="graph-ask">
               <div className="font-semibold text-amber-700 dark:text-amber-400">{a.handover ? "Hand off?" : "Approve?"}</div>
               <div className="truncate">{a.tool}</div>
+              {a.maybe_done && <div className="text-amber-700 dark:text-amber-400" data-testid="graph-ask-maybe-done">may have happened already</div>}
               {a.handover ? (
               <div className="mt-1 flex gap-1">
                 <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"

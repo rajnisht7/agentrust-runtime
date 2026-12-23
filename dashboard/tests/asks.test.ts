@@ -194,3 +194,19 @@ group("what waits, counted once", () => {
     expect(waitingTotals([parent], [{ run_id: "p" }])).toEqual({ waiting: 2, choosing: 1 });
   });
 });
+
+group("a call whose reply was lost", () => {
+  const result = (status: string) =>
+    ({ kind: "tool_result", edge: "cmcp", seq: 1, body: { tool: "pay", status } }) as unknown as Block;
+
+  it("is said to be unknown, and that it may have taken effect", () => {
+    expect(describe(result("unknown"))).toBe("result unknown: the reply was lost, it may have taken effect");
+    expect(describe(result("error"))).toBe("result: error");
+  });
+
+  it("is drawn as an outcome to look at, like a failure", async () => {
+    const { failedBlock } = await import("../src/model");
+    expect(failedBlock(result("unknown"))).toBe(true);
+    expect(failedBlock(result("ok"))).toBe(false);
+  });
+});

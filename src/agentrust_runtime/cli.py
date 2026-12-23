@@ -320,6 +320,9 @@ def _approve(args: argparse.Namespace) -> int:
             who = f"[{entry['agent']}] " if entry.get("agent") else ""
             print(f"{entry['ask']}  {who}{entry.get('tool')}  {shown}  "
                   f"({round(entry['until'] - now)} s left)")
+            if entry.get("maybe_done"):
+                print("  may have happened already: the same action ran before and its reply "
+                      "was lost, so it may have taken effect")
             handing = entry.get("handover")
             if isinstance(handing, dict):
                 print("  a hand-off: --handover all|none|selected; handing over all gives "

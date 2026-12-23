@@ -1450,6 +1450,11 @@ function AskDetail({ ask, left, busy, onAnswer }: {
       <p className="mb-2 text-neutral-600 dark:text-neutral-400">
         Held until you answer: the agent has not received it. Not answered in {left} s, it is denied.
       </p>
+      {ask.maybe_done && (
+        <p className="mb-2 rounded bg-amber-50 p-2 text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="ask-maybe-done">
+          This may have happened already: the same action ran before and its reply was lost, so it
+          may have taken effect. Allowing it again may do it twice.
+        </p>)}
       <pre className="mb-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-neutral-100 p-2 font-mono dark:bg-neutral-900"
            data-testid="ask-input">{shown}</pre>
       <div className="flex flex-wrap gap-2">

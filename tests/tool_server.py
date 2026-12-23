@@ -8,6 +8,7 @@ policy permits, and ``admin.delete``, which it does not (Cedar denies by default
 from __future__ import annotations
 
 import base64
+import asyncio
 import json
 import pathlib
 import subprocess
@@ -43,6 +44,10 @@ def _reply(id_: Any, result: Any) -> JSONResponse:
     return JSONResponse({"jsonrpc": "2.0", "id": id_, "result": result})
 
 
+#: A city whose weather the server never answers in time.
+NEVER = "Atlantis"
+
+
 async def handle(request: Request) -> JSONResponse:
     if request.method == "GET":
         return JSONResponse({"status": "ok"})
@@ -56,6 +61,8 @@ async def handle(request: Request) -> JSONResponse:
     if method == "tools/call":
         name, arguments = params.get("name"), params.get("arguments") or {}
         CALLS.append((name, arguments))
+        if name == "weather.get" and arguments.get("city") == NEVER:
+            await asyncio.sleep(120)  # a tool that never answers in time
         if name == "weather.get":
             payload = {"forecast": f"sunny in {arguments.get('city')}"}
         else:
