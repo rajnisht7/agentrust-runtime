@@ -72,6 +72,8 @@ def answering(path: pathlib.Path, *answers: tuple[Any, Any],
                         asks.choose(path, open_[0], second)
                     elif second == "explore":
                         asks.answer(path, open_[0], False, explore=True)
+                    elif second == "again":
+                        asks.answer(path, open_[0], True, again=True)
                     else:
                         asks.answer(path, open_[0], first, second)
                     done.add(open_[0])
@@ -180,10 +182,43 @@ def test_an_action_that_may_have_happened_is_asked_again_with_a_warning(gated):
     _sdk(url).messages.create(**params)
     assert len(held()) == 2 and held()[1]["maybe_done"] == lost
     assert "maybe_done" not in held()[0]
+    # Allowed, it is retried as the same operation: cMCP is told which call's.
+    assert [e for e in asks.read(path)[0] if "retry" in e] == [{"retry": lost}]
     _sdk(url).messages.create(**params)  # allowed again knowing: remembered once more
     assert len(held()) == 2
     assert [a["body"]["approver"] for a in _approvals(run)] == [
         "local-user", "remembered", "local-user", "remembered"]
+
+
+def test_done_again_an_action_that_may_have_happened_is_a_new_operation(gated):
+    url, run, _, path = gated()
+    params = {"model": "fake-tool", "max_tokens": 64,
+              "messages": [{"role": "user", "content": "hi"}]}
+    answering(path, (True, None)).join(0)
+    _sdk(url).messages.create(**params)
+    args = run.calls()[0]["body"]["requested_tools"][0]["args"]
+    asks.append(path, {"unknown": "sha256:" + "9" * 64, "edge": "cmcp", "tool": "get_weather",
+                       "args": args})
+    answering(path, (True, "again"))
+    _sdk(url).messages.create(**params)
+    entries = asks.read(path)[0]
+    assert [e.get("again") for e in entries if "answer" in e] == [None, True]
+    assert [e for e in entries if "retry" in e] == []  # no retry: a new operation
+    assert [a["body"]["decision"] for a in _approvals(run)] == ["approved", "approved"]
+
+
+def test_only_an_allowed_action_that_may_have_happened_is_done_again(tmp_path):
+    path = tmp_path / asks.ASKS
+    asks.create(path)
+    asks.append(path, {"ask": "a1", "tool": "pay", "input": {}, "until": time.time() + 60,
+                       "maybe_done": "sha256:" + "9" * 64})
+    asks.append(path, {"ask": "a2", "tool": "pay", "input": {}, "until": time.time() + 60})
+    assert asks.reply(path, {"id": "a2", "allow": True, "again": True})[0] == 400  # no warning
+    assert asks.reply(path, {"id": "a1", "allow": False, "again": True})[0] == 400  # denied
+    assert asks.reply(path, {"id": "a1", "allow": True, "again": "yes"})[0] == 400
+    assert asks.reply(path, {"id": "a1", "allow": True, "again": True}) == (
+        200, {"answered": "a1"})
+    assert asks.read(path)[0][-1] == {"answer": "a1", "allow": True, "again": True}
 
 
 def test_past_a_token_limit_the_gateway_does_not_ask_the_model_to_go_on(gated):

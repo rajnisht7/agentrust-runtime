@@ -420,8 +420,8 @@ the stop is not undone, and the model gateway still forwards model calls until
 the agent ends. trace-spec flags a call cMCP carried after its stop
 (`stopped_used`).
 
-**A call whose reply was lost** (cMCP sent it, and no answer came back) may
-have taken effect: cMCP records its result as `unknown`, not an error, and says
+**A call whose reply was lost** (cMCP sent it, and no answer came back, or the
+answer broke off or could not be read) may have taken effect: cMCP records its result as `unknown`, not an error, and says
 so in `approvals.jsonl`. A call that never connected is an error: it did not
 reach the tool. When the run ends with a call still running, cMCP gives it 10
 seconds to finish with its real outcome, then cancels it and records it as
@@ -430,9 +430,13 @@ seconds to finish with its real outcome, then cancels it and records it as
 With `--approvals`, the next time the model asks for the same action (the same
 tool and arguments), it is held with a warning that it may have happened already,
 in the dashboard and `agentrust approve`, even if you allowed it for the run.
-Allowing it again spends the warning. This warns of a possible duplicate; it
-cannot prevent one: that needs the tool's side to take part (Commit Guard,
-planned).
+You choose **Retry the same operation** (the default; `agentrust approve RUN ASK`)
+or **Do it again** (`--again`). A retry gives the call the lost call's
+operation id, so a service with a Commit Guard (below) does it at most once and
+returns its first receipt if it already happened; doing it again is a new
+operation, which may happen twice. A service without a guard sees no
+difference: there, the warning is all there is. Either answer spends the
+warning.
 
 ## Commit Guard
 

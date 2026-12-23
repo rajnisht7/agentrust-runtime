@@ -20,6 +20,8 @@ no provider is called. Scripts:
                         shaped like a reply (a broken upstream)
     fake-delegator      a tool-use loop: asks the request's hand-off tool to give the
                         worker a task, then, given its result, answers quoting it
+    fake-pay            a tool-use loop: asks to pay PAY until a tool result says
+                        it was paid, then answers quoting it
     fake-agent          a tool-use loop: asks for the request's weather tool, then,
                         given its tool_result, answers quoting it
     fake-bash           a Bash tool_use (Claude Code's shell tool) running BASH; given
@@ -49,6 +51,19 @@ WAYS = [{"title": "Use the forecast", "plan": "1. Call get_forecast for Paris.\n
 CHOSE = "The person approving this run's actions chose this way: "
 #: Requests the fake received, newest last: (path, headers, body).
 RECEIVED: list[tuple[str, dict[str, str], bytes]] = []
+
+
+#: What fake-pay asks the pay tool to pay.
+PAY = {"to": "bob", "amount": 5000}
+
+
+def _pay_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
+    said = [str(b.get("content")) for m in params.get("messages") or [] if isinstance(m, dict)
+            and isinstance(m.get("content"), list) for b in m["content"]
+            if isinstance(b, dict) and b.get("type") == "tool_result"]
+    if any('"paid"' in s for s in said):
+        return _answered(params) or []
+    return [{"type": "tool_use", "id": f"toolu_pay{len(said)}", "name": "pay", "input": PAY}]
 
 
 def _agent_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -121,6 +136,8 @@ def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str,
         return [{"type": "text", "text": f"Taking the way: {chosen}"}]
     if model == "fake-agent":
         return _agent_turn(params or {})
+    if model == "fake-pay":
+        return _pay_turn(params or {})
     if model == "fake-delegator":
         return _delegator_turn(params)
     if model == "fake-bash":

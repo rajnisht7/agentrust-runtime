@@ -14,7 +14,7 @@ from typing import Any
 from agentrust_trace import guard as cg
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 TOOLS = [{
@@ -30,8 +30,18 @@ permit (principal, action == Action::"Pay", resource);
 """
 
 
-def make_app(guard: cg.Guard) -> Starlette:
-    """The service, its guard *guard* (whose issuers the test sets once cMCP runs)."""
+def make_app(guard: cg.Guard, lose: set[str] | None = None) -> Starlette:
+    """The service, its guard *guard* (whose issuers the test sets once cMCP runs).
+    A payment to someone in *lose* is committed and then its reply is lost (the
+    connection drops mid-reply), once each."""
+    lose = lose if lose is not None else set()
+
+    def lost() -> StreamingResponse:
+        async def cut() -> Any:
+            yield b'{"jsonrpc": "2.0", '
+            raise ConnectionAbortedError("the reply is lost")  # the server drops the connection
+        return StreamingResponse(cut(), media_type="application/json",
+                                 headers={"content-length": "4096"})
 
     def reply(id_: Any, result: Any) -> JSONResponse:
         return JSONResponse({"jsonrpc": "2.0", "id": id_, "result": result})
@@ -47,7 +57,7 @@ def make_app(guard: cg.Guard) -> Starlette:
             return "paid"
         return action
 
-    async def handle(request: Request) -> JSONResponse:
+    async def handle(request: Request) -> JSONResponse | StreamingResponse:
         if request.method == "GET":
             return JSONResponse({"status": "ok"})
         body = await request.json()
@@ -70,6 +80,9 @@ def make_app(guard: cg.Guard) -> Starlette:
                 return text(id_, {"refused": refused.reason,
                                   **({"external_execution_evidence": refused.receipt}
                                      if refused.receipt else {})}, error=True)
+            if arguments.get("to") in lose:
+                lose.discard(arguments["to"])
+                return lost()
             return text(id_, {"paid": arguments.get("amount"), "replayed": done.replayed,
                               "external_execution_evidence": done.receipt})
         if method == cg.STOP_METHOD:

@@ -322,6 +322,9 @@ def test_an_action_that_may_have_happened_is_listed_with_the_warning(tmp_path, c
     assert len(listed) == 3  # the other action carries no warning
     [warned, plain] = Runs(tmp_path).waiting(run.name)
     assert warned["maybe_done"] == "sha256:" + "9" * 64 and "maybe_done" not in plain
+    assert cli(["approve", str(run), "a2", "--again"]) == 2  # no warning: nothing to do again
+    assert cli(["approve", str(run), "a1", "--again"]) == 0
+    assert asks.read(path)[0][-1] == {"answer": "a1", "allow": True, "again": True}
 
 
 def test_agentrust_approve_explores_and_chooses(tmp_path, capsys):

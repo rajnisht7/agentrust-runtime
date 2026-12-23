@@ -25,6 +25,7 @@ from agentrust_trace.sign import key_to_jwk
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks
+from agentrust_runtime.run import Approvals
 from agentrust_runtime.run import run_agent as run
 from tests import guarded_server, tool_server
 from tests.test_wrapper import AGENT, _agent_log, _go, _template
@@ -102,7 +103,9 @@ def pay_service(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
     holder["guard"].install()
     with connect() as conn:
         conn.execute("CREATE TABLE payments (to_whom text, amount bigint)")
-    server = uvicorn.Server(uvicorn.Config(guarded_server.make_app(holder["guard"]),
+    holder["lose"] = set()
+    server = uvicorn.Server(uvicorn.Config(guarded_server.make_app(holder["guard"],
+                                                                   holder["lose"]),
                                            host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -161,3 +164,64 @@ def test_a_guarded_service_pays_once_within_the_cap_and_confirms_the_stop(setup,
     cg.verify_receipt(noted["stop_receipt"], [guard_jwk], noted["record"])
     assert noted["record"]["effects"] == 1
     assert json.loads(result.bundle.read_text())["blocks"][-1]["body"]["outcome"] == "blocked"
+
+
+def _pay_twice(setup: dict[str, Any], pay_service: dict[str, Any], again: bool) -> Any:
+    """A run under approvals whose model pays bob 5000; the first payment's reply
+    is lost after it was made, so the model asks again and that ask warns it may
+    have happened already; the person answers retry (or, *again*, do it again)."""
+    guard = pay_service["guard"]
+    pay_service["lose"].add("bob")
+    runs = setup["tmp"] / "runs"
+
+    def pin_cmcp(directory: pathlib.Path) -> None:
+        listen = yaml.safe_load((directory / "cmcp-config.yaml").read_text())["listen_addr"]
+        issuer = httpx.get(f"http://{listen}/commit-guard/issuer", timeout=10).json()
+        guard.issuers = [issuer["jwk"]]
+
+    warned: list[bool] = []
+
+    def answer() -> None:
+        deadline = time.monotonic() + 90
+        path, done = None, set()
+        while time.monotonic() < deadline and len(done) < 2:
+            found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
+            path = found[-1] if found else None
+            for entry in asks.waiting(path) if path else []:
+                if entry["ask"] not in done:
+                    maybe = "maybe_done" in entry
+                    warned.append(maybe)
+                    asks.answer(path, entry["ask"], True, again=again and maybe)
+                    done.add(entry["ask"])
+            time.sleep(0.05)
+
+    threading.Thread(target=answer, daemon=True).start()
+    os.environ["AGENT_PLAN"] = json.dumps([["loop", "fake-pay"]])
+    result = run(_template(limits={"max_spend": {"unit": "usd_cents", "max": 20000}}),
+                 setup["requester"], AGENT, runs_dir=runs, model_upstream=setup["upstream"],
+                 cmcp_config=pay_service["cmcp_config"], on_start=pin_cmcp,
+                 approvals=Approvals(timeout_seconds=60))
+    assert warned == [False, True]  # the second ask carried the warning
+    return result
+
+
+def test_retrying_the_same_operation_pays_once(setup, pay_service):
+    result = _pay_twice(setup, pay_service, again=False)
+    with pay_service["connect"]() as conn:
+        assert conn.execute("SELECT to_whom, amount FROM payments").fetchall() == [("bob", 5000)]
+    # The retry got the first payment's receipt back, not a second payment.
+    [loop] = [e for e in _agent_log(setup) if e["step"] == "loop"]
+    assert '\\"replayed\\": true' in loop["answer"] or '"replayed": true' in loop["answer"]
+    with sqlite3.connect(result.directory / "cmcp-audit.db") as db:
+        ops = [json.loads(p).get("execution_id") for (p,) in db.execute(
+            "SELECT payload FROM audit_entries WHERE entry_type = 'tool_call' ORDER BY rowid")]
+    [(effect, _)] = [(r, s) for r, s in pay_service["guard"].log() if r["kind"] == "effect"]
+    assert ops[-1] == effect["op"]  # the retry carried the lost call's operation
+    assert result.report["verification"]["classification"] == "verified"
+
+
+def test_doing_it_again_pays_twice(setup, pay_service):
+    _pay_twice(setup, pay_service, again=True)
+    with pay_service["connect"]() as conn:
+        assert conn.execute("SELECT to_whom, amount FROM payments").fetchall() == [
+            ("bob", 5000), ("bob", 5000)]

@@ -120,8 +120,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     }
   };
   const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false, handover?: Handover,
-                  keep?: string[], restore = false) =>
-    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep, restore));
+                  keep?: string[], restore = false, again = false) =>
+    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep, restore, again));
   const choose = (listed: Ways, path: number | null) => answering(listed.id, chooseWay(run.name, listed.id, path));
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
@@ -475,7 +475,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             : selectedAsk?.handover ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
-                                    onAnswer={(allow, remember, explore) => void answer(selectedAsk, allow, remember, explore)} />
+                                    onAnswer={(allow, remember, explore, again) =>
+                                      void answer(selectedAsk, allow, remember, explore, undefined, undefined, false, again)} />
             : node ? <>
                 {nodeItems.length > 0 && (
                   <button onClick={() => setRulesOpen(nodeItems)} data-testid="rule-open"
@@ -1439,7 +1440,8 @@ function UseDetail({ ask, left, busy, onAnswer }: {
 }
 
 function AskDetail({ ask, left, busy, onAnswer }: {
-  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean, remember?: Remember, explore?: boolean) => void;
+  ask: Ask; left: number; busy: boolean;
+  onAnswer: (allow: boolean, remember?: Remember, explore?: boolean, again?: boolean) => void;
 }) {
   const shown = typeof ask.input === "string" ? ask.input : JSON.stringify(ask.input, null, 2);
   const button = "rounded px-2 py-1 text-white disabled:opacity-50";
@@ -1453,13 +1455,20 @@ function AskDetail({ ask, left, busy, onAnswer }: {
       {ask.maybe_done && (
         <p className="mb-2 rounded bg-amber-50 p-2 text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="ask-maybe-done">
           This may have happened already: the same action ran before and its reply was lost, so it
-          may have taken effect. Allowing it again may do it twice.
+          may have taken effect. <b>Retry the same operation</b> sends it as that same operation: a service with a
+          Commit Guard then does it at most once, and returns its receipt if it already happened. <b>Do it again</b> sends
+          it as a new operation, which may do it twice.
         </p>)}
       <pre className="mb-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-neutral-100 p-2 font-mono dark:bg-neutral-900"
            data-testid="ask-input">{shown}</pre>
       <div className="flex flex-wrap gap-2">
         <button disabled={busy} onClick={() => onAnswer(true)} className={`${button} bg-emerald-600 hover:bg-emerald-700`}
-                data-testid="detail-allow">Allow</button>
+                data-testid="detail-allow">{ask.maybe_done ? "Retry the same operation" : "Allow"}</button>
+        {ask.maybe_done && (
+          <button disabled={busy} onClick={() => onAnswer(true, undefined, false, true)} data-testid="detail-again"
+                  className={`${button} bg-amber-600 hover:bg-amber-700`}
+                  title="Do it again as a new operation: it may happen twice">
+            Do it again</button>)}
         <button disabled={busy} onClick={() => onAnswer(true, "action")} data-testid="detail-allow-action"
                 className={`${button} bg-emerald-700 hover:bg-emerald-800`}
                 title="Allow this same action (tool and input) again for the rest of the run, without asking">

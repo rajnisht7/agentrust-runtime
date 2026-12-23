@@ -108,13 +108,15 @@ export interface Ways {
 
 /** Answer *id*; with *remember*, allow that action (or tool) again for the rest
  * of the run; with *explore*, deny it and have the model propose other ways;
- * allowing a hand-off, *handover* (with *keep*, the items a selection keeps). */
+ * allowing a hand-off, *handover* (with *keep*, the items a selection keeps);
+ * with *again*, allow an action that may have happened already as a new
+ * operation (allowing it otherwise retries the same operation). */
 export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
                                 explore = false, handover?: Handover, keep?: string[],
-                                restore = false): Promise<string | null> {
+                                restore = false, again = false): Promise<string | null> {
   return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}),
                      ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}),
-                     ...(restore ? { restore } : {}) });
+                     ...(restore ? { restore } : {}), ...(again ? { again } : {}) });
 }
 
 /** The items of a hand-off's approvals a person may keep or leave out, in two

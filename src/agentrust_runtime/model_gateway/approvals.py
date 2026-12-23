@@ -337,8 +337,10 @@ class Gate:
                     if given is not None:
                         allow, by, remember = given["allow"] is True, PERSON, given["remember"]
                         explore, handing = given["explore"], given["handover"]
+                        again = given["again"]
                     elif now >= until:
                         allow, by, remember, explore, handing = False, TIMEOUT, None, False, None
+                        again = False
                     else:
                         continue
                     # Out of pending first: once its answer is being signed, a
@@ -347,6 +349,11 @@ class Gate:
                     warned = self._maybe.pop(ask, None)
                     if allow and warned is not None:  # allowed again, knowing
                         self._retried.add(warned)
+                        if not again:
+                            # The same operation: cMCP gives the next call of this
+                            # action the lost call's operation id, so a service with
+                            # a Commit Guard returns its receipt if it took effect.
+                            asks.append(self.asks_path, {"retry": warned})
                     await asyncio.to_thread(
                         self._settle, call, ask, i, tool, allow, by, remember, denied, explore,
                         handing)
@@ -490,6 +497,7 @@ class Gate:
                     "explore": entry.get("explore") is True and not entry["allow"],
                     "handover": (handover, entry.get("keep")) if (
                         handover in asks.HANDOVER and entry["allow"]) else None,
+                    "again": entry.get("again") is True,  # used only when allowed
                 }
             ways = entry.get("choose")
             path = entry.get("path")

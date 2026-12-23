@@ -117,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     answer.add_argument("--deny", action="store_true", help="deny it (the default is to allow)")
     answer.add_argument("--remember", choices=asks.REMEMBER,
                         help="allow this same action, or this tool, again for the rest of the run")
+    answer.add_argument("--again", action="store_true",
+                        help="allowing an action that may have happened already: do it again as "
+                             "a new operation (the default retries the same operation, which a "
+                             "service with a Commit Guard does at most once)")
     answer.add_argument("--explore", action="store_true",
                         help="deny it and have the model propose other ways to choose from")
     answer.add_argument("--choose", metavar="N",
@@ -322,7 +326,8 @@ def _approve(args: argparse.Namespace) -> int:
                   f"({round(entry['until'] - now)} s left)")
             if entry.get("maybe_done"):
                 print("  may have happened already: the same action ran before and its reply "
-                      "was lost, so it may have taken effect")
+                      "was lost, so it may have taken effect. Allowing retries the same "
+                      "operation; --again does it again")
             handing = entry.get("handover")
             if isinstance(handing, dict):
                 print("  a hand-off: --handover all|none|selected; handing over all gives "
@@ -336,7 +341,7 @@ def _approve(args: argparse.Namespace) -> int:
                     print(f"       {line}")
         return 0
     if args.choose is not None:
-        if args.deny or args.remember or args.explore:
+        if args.deny or args.remember or args.explore or args.again:
             print("agentrust: --choose answers a list of ways on its own", file=sys.stderr)
             return 2
         try:
@@ -354,7 +359,7 @@ def _approve(args: argparse.Namespace) -> int:
     allow = not (args.deny or args.explore)
     try:
         done = asks.answer(path, args.ask, allow, args.remember, explore=args.explore,
-                           handover=args.handover, keep=args.keep)
+                           handover=args.handover, keep=args.keep, again=args.again)
     except (OSError, ValueError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return 2

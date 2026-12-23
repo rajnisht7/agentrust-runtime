@@ -126,8 +126,11 @@ HANDOVER = ("all", "none", "selected")
 
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
            explore: bool = False, handover: str | None = None,
-           keep: list[str] | None = None, restore: bool = False) -> bool:
+           keep: list[str] | None = None, restore: bool = False, again: bool = False) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
+    Allowing an action that may have happened already (``maybe_done``), it is
+    retried as the same operation, which a service with a Commit Guard does at
+    most once; *again*: do it again, as a new operation.
     *explore*, on a denial: ask the model for other ways. *handover*, allowing a
     hand-off: what of the approvals the child run gets; *keep* with "selected".
     *restore*, allowing a use of what was revoked: give it back for the run."""
@@ -149,6 +152,8 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         return False
     if restore and "authority" not in open_[ask]:
         raise ValueError("only a use of what was revoked can be restored")
+    if again and (not allow or "maybe_done" not in open_[ask]):
+        raise ValueError("only an allowed action that may have happened already is done again")
     entry: dict[str, Any] = {"answer": ask, "allow": allow}
     if remember is not None:
         entry["remember"] = remember
@@ -160,6 +165,8 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["keep"] = keep
     if restore:
         entry["restore"] = True
+    if again:
+        entry["again"] = True
     append(path, entry)
     return True
 
@@ -236,7 +243,9 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     """Take a person's reply from a page or a relay, as (HTTP status, JSON body):
     ``{"id", "allow"}``, optionally ``"remember": "action"`` or ``"tool"``
     (allowing) or ``"explore": true`` (denying), or ``"restore": true``
-    (allowing a held use of what was revoked), answers a held action;
+    (allowing a held use of what was revoked), or ``"again": true`` (allowing,
+    as a new operation, an action that may have happened already), answers a
+    held action;
     ``{"ways", "path"}`` (a path's number, or null for none) chooses a way;
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
@@ -268,8 +277,9 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
             409, {"error": "nothing is waiting for that choice"})
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
-                                                    "handover", "keep", "restore"}
+                                                    "handover", "keep", "restore", "again"}
             or body.get("restore") not in (None, True)
+            or body.get("again") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
             or body.get("remember") not in (None, *REMEMBER)
             or (body.get("remember") is not None and not body["allow"])
@@ -280,7 +290,8 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     try:
         done = answer(path, body["id"], body["allow"], body.get("remember"),
                       explore=body.get("explore") is True, handover=body.get("handover"),
-                      keep=body.get("keep"), restore=body.get("restore") is True)
+                      keep=body.get("keep"), restore=body.get("restore") is True,
+                      again=body.get("again") is True)
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

@@ -632,8 +632,42 @@ def test_an_action_that_may_have_happened_is_shown_with_the_warning(page, tmp_pa
         sync_api.expect(detail).to_be_visible()
         sync_api.expect(page.get_by_test_id("ask-maybe-done")).to_contain_text(
             "may have happened already")
+        sync_api.expect(page.get_by_test_id("detail-allow")).to_have_text(
+            "Retry the same operation")
         page.get_by_test_id("detail-allow").click()
         sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
         assert _last(path) == {"answer": "a1", "allow": True}
+    finally:
+        stop()
+
+
+def test_an_action_that_may_have_happened_can_be_done_again(page, tmp_path):
+    from tests.test_dashboard import NAME
+
+    plain = {"ask": "a1", "edge": "model-gateway", "call": None, "index": 0, "tool": "pay",
+             "input": {"to": "bob", "amount": 50}}
+    root, path = _waiting(tmp_path, {**plain, "maybe_done": "sha256:" + "9" * 64})
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        page.get_by_test_id("ask").click()
+        page.get_by_test_id("detail-again").click()
+        sync_api.expect(page.get_by_test_id("ask")).to_have_count(0, timeout=10000)
+        assert _last(path) == {"answer": "a1", "allow": True, "again": True}
+    finally:
+        stop()
+
+
+def test_an_action_with_no_warning_has_no_do_it_again(page, tmp_path):
+    from tests.test_dashboard import NAME
+
+    root, _ = _waiting(tmp_path, {"ask": "a1", "edge": "model-gateway", "call": None,
+                                  "index": 0, "tool": "pay", "input": {}})
+    url, stop = serve(create_app(root, poll=0.1))
+    try:
+        _open_run(page, url, NAME)
+        page.get_by_test_id("ask").click()
+        sync_api.expect(page.get_by_test_id("detail-allow")).to_have_text("Allow")
+        sync_api.expect(page.get_by_test_id("detail-again")).to_have_count(0)
     finally:
         stop()
