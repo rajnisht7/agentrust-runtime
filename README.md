@@ -456,6 +456,12 @@ notice; the guard's stop receipt (or that the stop was not confirmed there) is
 noted in `approvals.jsonl`. The guard's receipt for each action comes back in
 the tool's result and is attached to the call's entry in cMCP's audit.
 
+The dashboard's audit tab shows each call a service's guard answered (done,
+replayed: a retry given the first call's receipt, or refused) and each
+service's answer to the stop (confirmed, with the actions committed before it,
+or not confirmed). It checks a stop receipt against its record, but not the
+receipts' signatures: it does not hold the services' keys.
+
 A service pins cMCP's key, which cMCP publishes at `GET /commit-guard/issuer`;
 without a TPM it changes every time cMCP starts. See trace-spec
 `docs/rfcs/commit-guard.md`.

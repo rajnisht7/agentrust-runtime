@@ -4,7 +4,8 @@ import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from ".
 import { contractSections } from "./contract";
 import { clock } from "./time";
 import { Graph } from "./Graph";
-import { claimChecks, claimFacts, claimSignature, pairEntries, readChain, type Check, type Session } from "./audit";
+import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
+         type Session, type Stop } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
 import { manifestView, type ManifestView } from "./manifest";
 import { policiesFor, policyView, type PolicyView } from "./policy";
@@ -183,13 +184,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     let current = true;
     void fetch(`api/runs/${encodeURIComponent(run.name)}/audit`)
       .then((r) => (r.ok ? r.json() : { entries: [], claim: null }))
-      .then(async (a: { entries: string[]; claim: unknown }) => {
+      .then(async (a: { entries: string[]; claim: unknown; stops?: unknown }) => {
         const sessions = await readChain(a.entries ?? []);
+        const stops = await readStops(a.stops);
         const claim = a.claim ?? null;
         const signature = claim ? await claimSignature(claim) : null;
         const checks = claim ? claimChecks(claim, sessions, verified.blocks) : [];
         const pairs = pairEntries(sessions, verified.digests, verified.blocks);
-        if (current) setAudit({ sessions, claim, signature, checks, pairs });
+        if (current) setAudit({ sessions, stops, claim, signature, checks, pairs });
       })
       .catch(() => current && setAudit(null));
     return () => {
@@ -795,6 +797,7 @@ function ManifestPanel({ view, served }: { view: ManifestView | null; served: bo
 
 interface AuditView {
   sessions: Session[];
+  stops: Stop[];
   claim: any;
   signature: "valid" | "invalid" | "unsupported" | null;
   checks: Check[];
@@ -810,6 +813,7 @@ function AuditPanel({ view, served, finished, onSelect }: {
   if (!view) return <p className="p-3 text-xs text-neutral-500">Reading cMCP's audit chain…</p>;
   const last = view.sessions.at(-1);
   const claimed = view.claim ? view.sessions.find((s) => s.id === view.claim?.gateway?.session_id) : undefined;
+  const guarded = guardLines(view.sessions, view.stops);
   const lines: Line[] = [];
   if (!view.sessions.length) {
     lines.push({ label: "audit chain", value: "none kept for this run", source: null });
@@ -834,6 +838,11 @@ function AuditPanel({ view, served, finished, onSelect }: {
         <h4 className="mb-1 font-semibold">cMCP's own record</h4>
         {lines.map((l, i) => <LineRow key={i} line={l} />)}
       </section>
+      {guarded.length > 0 && (
+        <section className="mb-3" data-testid="audit-guard">
+          <h4 className="mb-1 font-semibold">Commit Guard</h4>
+          {guarded.map((l, i) => <LineRow key={i} line={l} />)}
+        </section>)}
       {view.claim && claimFacts(view.claim).map((section) => (
         <section key={section.title} className="mb-3" data-testid={`claim-${section.title}`}>
           <h4 className="mb-1 font-semibold">
@@ -855,12 +864,16 @@ function AuditPanel({ view, served, finished, onSelect }: {
             {s.entries.map((e) => {
               const v = e.value;
               const block = view.pairs.get(String(v.entry_hash));
+              const mark = guardMark(v);
               return (
                 <li key={String(v.entry_hash)} className="flex gap-2 py-0.5">
                   <span className="w-6 text-right text-neutral-500">{String(v.sequence_number)}</span>
                   <span className={e.hashOk ? "" : "text-red-700"}>{String(v.entry_type)}</span>
                   {v.tool_name && <span>{String(v.tool_name)}: {String(v.policy_decision)}</span>}
                   {v.entry_type === "tool_call" && <span className="text-neutral-500">policy {String(v.policy_rule_matched ?? "none")}</span>}
+                  {mark && (
+                    <span className={mark.kind === "refused" ? "text-red-700 dark:text-red-400" : "text-emerald-700 dark:text-emerald-400"}
+                          title={`Commit Guard receipt from ${mark.issuer}`} data-testid="audit-guard-mark">guard: {mark.kind}</span>)}
                   <span className="text-neutral-500">{v.timestamp_utc ? clock(v.timestamp_utc) : ""}</span>
                   {block && (
                     <button className="text-violet-700 underline dark:text-violet-300" onClick={() => onSelect(block)}

@@ -1,6 +1,7 @@
-import { blockDigest } from "@agentrust-io/trust-record-verify";
+import { blockDigest, guardRecordDigest } from "@agentrust-io/trust-record-verify";
 import { describe as group, expect, it } from "vitest";
-import { canonicalBody, claimChecks, claimFacts, claimSignature, pairEntries, readChain } from "../src/audit";
+import { canonicalBody, claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain,
+         readStops } from "../src/audit";
 import type { Block } from "../src/model";
 import { clock } from "../src/time";
 import auditRun from "./fixtures/audit-run.json";
@@ -153,5 +154,53 @@ group("what the claim states", () => {
     expect(f["Calls/call 1"]).toBeUndefined();
     delete c.gateway.kill_switch;
     expect(facts(c)["Protection/kill switch"]).toBe("not enabled on this gateway; yet the claim says it tripped");
+  });
+});
+
+group("Commit Guard receipts", () => {
+  const receipt = (type: string, linked: string) => ({ evidence_type: type, issuer: "http://pay/mcp", linked_call_id: linked,
+                                                       issuer_key_id: "k", evidence_hash: "sha256:00", signature: "s" });
+  const entry = (value: Record<string, unknown>) => ({ raw: "", value, hashOk: true });
+
+  it("marks a call done, replayed (a receipt linked to another call) or refused", () => {
+    expect(guardMark({ call_id: "c1", external_execution_evidence: receipt("commit-guard/effect", "c1") }))
+      .toEqual({ kind: "done", issuer: "http://pay/mcp" });
+    expect(guardMark({ call_id: "c2", external_execution_evidence: receipt("commit-guard/effect", "c1") })?.kind)
+      .toBe("replayed");
+    expect(guardMark({ call_id: "c3", external_execution_evidence: receipt("commit-guard/refusal", "c3") })?.kind)
+      .toBe("refused");
+    expect(guardMark({ call_id: "c4", external_execution_evidence: receipt("other/thing", "c4") })).toBeNull();
+    expect(guardMark({ call_id: "c5" })).toBeNull();
+  });
+
+  it("checks a stop receipt against its record's digest", async () => {
+    const record = { kind: "stop", run: "r", seq: 3, prev: "sha256:" + "1".repeat(64), at: 5, effects: 2, last: null };
+    const good = { evidence_type: "commit-guard/stop", evidence_hash: await guardRecordDigest(record) };
+    expect(await readStops([{ service: "s", receipt: good, record }])).toEqual([{ service: "s", matches: true, effects: 2 }]);
+    expect(await readStops([{ service: "s", receipt: good, record: { ...record, effects: 1 } }]))
+      .toEqual([{ service: "s", matches: false }]);
+    expect(await readStops([{ service: "s", receipt: { ...good, evidence_type: "commit-guard/effect" }, record }]))
+      .toEqual([{ service: "s", matches: false }]);
+    expect(await readStops([{ service: "s", why: "HTTPStatusError" }])).toEqual([{ service: "s", why: "HTTPStatusError" }]);
+    expect(await readStops([{ receipt: good, record }, "x", null])).toEqual([]);
+    expect(await readStops(undefined)).toEqual([]);
+  });
+
+  it("says nothing for a run with no guarded service, and counts the rest", () => {
+    const plain = [{ id: "s", entries: [entry({ entry_type: "tool_call", call_id: "c" })], linked: true, closed: true }];
+    expect(guardLines(plain, [])).toEqual([]);
+    const sessions = [{ id: "s", linked: true, closed: true, entries: [
+      entry({ entry_type: "tool_call", call_id: "c1", external_execution_evidence: receipt("commit-guard/effect", "c1") }),
+      entry({ entry_type: "tool_call", call_id: "c2", external_execution_evidence: receipt("commit-guard/effect", "c1") }),
+      entry({ entry_type: "tool_call", call_id: "c3", external_execution_evidence: receipt("commit-guard/refusal", "c3") }),
+    ] }];
+    const lines = guardLines(sessions, [{ service: "a", matches: true, effects: 1 }, { service: "b", why: "" },
+                                        { service: "c", matches: false }]);
+    expect(lines.map((l) => l.label)).toEqual(["receipts", "signatures", "stop", "stop", "stop"]);
+    expect(lines[0]?.value).toBe("3 calls with a service's receipt: 1 done, 1 replayed (a retry given the first call's receipt), 1 refused");
+    expect(lines[1]?.source).toBeNull(); // the signatures are not checked here
+    expect(lines[2]?.value).toMatch(/^confirmed at a: 1 action committed before it/);
+    expect(lines[3]?.value).toMatch(/^NOT confirmed at b \(no answer\)/);
+    expect(lines[4]?.value).toMatch(/not a stop receipt for its record: not established$/);
   });
 });

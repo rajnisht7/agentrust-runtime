@@ -547,7 +547,8 @@ class Runs:
                 entries = [row[0] for row in rows if isinstance(row[0], str)]
         except (OSError, sqlite3.Error):  # missing or unreadable: shown as no chain
             entries = []
-        return {"entries": entries, "claim": _json(directory / "cmcp-trace-claim.json")}
+        return {"entries": entries, "claim": _json(directory / "cmcp-trace-claim.json"),
+                "stops": _stops(directory)}
 
     def log(self, name: str, edge: str) -> dict[str, Any] | None:
         """The end of an edge's log (logs/<edge>.log), as text: what the process
@@ -611,6 +612,25 @@ def _guidance(rules: Any) -> dict[str, Any] | None:
     return {"guidance": {tool: g for tool, v in given.items() if (g := kept(v))}
             if isinstance(given, dict) else {},
             "default_guidance": kept(rules.get("default_guidance"))}
+
+
+def _stops(directory: pathlib.Path) -> list[dict[str, Any]]:
+    """What cMCP noted of each Commit Guard service's answer to the run's stop
+    notice (in approvals.jsonl): its stop receipt and record, or that the stop
+    was not confirmed there."""
+    try:
+        entries, _ = asks.read(directory / asks.ASKS)
+    except OSError:
+        return []
+    stops: list[dict[str, Any]] = []
+    for e in entries:
+        if (isinstance(e.get("stop_receipt"), dict) and isinstance(e.get("record"), dict)
+                and isinstance(e.get("service"), str)):
+            stops.append({"service": e["service"], "receipt": e["stop_receipt"],
+                          "record": e["record"]})
+        elif isinstance(e.get("stop_unconfirmed"), str):
+            stops.append({"service": e["stop_unconfirmed"], "why": str(e.get("why") or "")[:100]})
+    return stops[:100]
 
 
 def _controls(kept: Any) -> dict[str, Any] | None:
@@ -783,9 +803,10 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
     async def run_audit(request: Request) -> Response:
-        """{"entries": [stored entry JSON, as text], "claim": <JSON> or null}:
-        cMCP's audit chain for the run, as written so far, and its signed TRACE
-        claim once the session closed. Entries are passed as the exact text
+        """{"entries": [stored entry JSON, as text], "claim": <JSON> or null,
+        "stops": [...]}: cMCP's audit chain for the run, as written so far, its
+        signed TRACE claim once the session closed, and what each Commit Guard
+        service said to the run's stop. Entries are passed as the exact text
         cMCP stored, since the page hashes those bytes."""
         found = await asyncio.to_thread(runs.audit, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)

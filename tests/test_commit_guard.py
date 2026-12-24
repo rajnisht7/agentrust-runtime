@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+from playwright import sync_api
 import uvicorn
 import yaml
 from agentrust_trace import guard as cg
@@ -27,7 +28,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentrust_runtime import asks
 from agentrust_runtime.run import Approvals
 from agentrust_runtime.run import run_agent as run
+from agentrust_runtime.dashboard import create_app
 from tests import guarded_server, tool_server
+from tests.conftest import serve, sign_in_pages
+from tests.test_dashboard_browser import _open_run, _status
 from tests.test_wrapper import AGENT, _agent_log, _go, _template
 
 CAP = {"unit": "usd_cents", "max": 8000}
@@ -72,6 +76,29 @@ def test_without_a_cap_the_permit_has_none(setup):
     [meta] = [m for (name, args), m in zip(tool_server.CALLS, tool_server.METAS, strict=True)
               if args == city]
     assert "budget" not in meta[cg.PERMIT_META]
+
+
+@pytest.fixture(scope="module")
+def browser() -> Iterator[Any]:
+    with sync_api.sync_playwright() as p:
+        try:
+            launched = p.chromium.launch(executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM"))
+        except Exception as exc:  # noqa: BLE001 - no browser here
+            pytest.skip(f"no Chromium for Playwright: {exc}")
+        yield launched
+        launched.close()
+
+
+@pytest.fixture
+def page(browser: Any) -> Iterator[Any]:
+    context = browser.new_context()
+    opened = context.new_page()
+    sign_in_pages(opened)
+    opened.problems = []
+    opened.on("console", lambda m: m.type == "error" and opened.problems.append(m.text))
+    opened.on("pageerror", lambda e: opened.problems.append(str(e)))
+    yield opened
+    context.close()
 
 
 # ── A guarded service, end to end (PostgreSQL) ───────────────────────────────
@@ -121,7 +148,8 @@ def pay_service(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
         conn.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
-def test_a_guarded_service_pays_once_within_the_cap_and_confirms_the_stop(setup, pay_service):
+def _capped(setup: dict[str, Any], pay_service: dict[str, Any]) -> Any:
+    """Pay bob 5000 then eve 5000 under a cap of 8000; the time limit stops the run."""
     guard = pay_service["guard"]
 
     def pin_cmcp(directory: pathlib.Path) -> None:
@@ -135,9 +163,14 @@ def test_a_guarded_service_pays_once_within_the_cap_and_confirms_the_stop(setup,
         ["tool", "pay", {"to": "eve", "amount": 5000}],  # past the cap of 8000
         ["sleep", 30],  # the time limit stops the run here
     ])
-    result = run(_template(limits={"max_spend": CAP, "max_seconds": 12}), setup["requester"],
-                 AGENT, runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
-                 cmcp_config=pay_service["cmcp_config"], on_start=pin_cmcp)
+    return run(_template(limits={"max_spend": CAP, "max_seconds": 12}), setup["requester"],
+               AGENT, runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
+               cmcp_config=pay_service["cmcp_config"], on_start=pin_cmcp)
+
+
+def test_a_guarded_service_pays_once_within_the_cap_and_confirms_the_stop(setup, pay_service):
+    guard = pay_service["guard"]
+    result = _capped(setup, pay_service)
     # One payment: the second would pass the cap.
     with pay_service["connect"]() as conn:
         assert conn.execute("SELECT to_whom, amount FROM payments").fetchall() == [("bob", 5000)]
@@ -225,3 +258,65 @@ def test_doing_it_again_pays_twice(setup, pay_service):
     with pay_service["connect"]() as conn:
         assert conn.execute("SELECT to_whom, amount FROM payments").fetchall() == [
             ("bob", 5000), ("bob", 5000)]
+
+
+def test_the_dashboard_shows_the_guards_receipts_and_the_stop(page, setup, pay_service):
+
+    result = _capped(setup, pay_service)
+    url, stop = serve(create_app(result.directory.parent))
+    try:
+        _open_run(page, url, result.directory.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        guard = page.get_by_test_id("audit-guard")
+        sync_api.expect(guard).to_contain_text("2 calls with a service's receipt: 1 done, "
+                                               "0 replayed", timeout=10000)
+        text = guard.inner_text()
+        assert "1 refused" in text
+        assert f"confirmed at {pay_service['service']}: 1 action committed before it" in text
+        assert "does not check the signatures" in text
+        marks = page.get_by_test_id("audit-guard-mark").all_inner_texts()
+        assert marks == ["guard: done", "guard: refused"]
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_the_dashboard_shows_a_retry_as_replayed(page, setup, pay_service):
+
+    result = _pay_twice(setup, pay_service, again=False)
+    url, stop = serve(create_app(result.directory.parent))
+    try:
+        _open_run(page, url, result.directory.name)
+        _status(page)
+        page.get_by_test_id("tab-audit").click()
+        sync_api.expect(page.get_by_test_id("audit-guard")).to_contain_text(
+            "1 call with a service's receipt: 0 done, 1 replayed", timeout=10000)
+        assert page.get_by_test_id("audit-guard-mark").all_inner_texts() == ["guard: replayed"]
+    finally:
+        stop()
+
+
+def test_the_audit_endpoint_returns_what_each_service_said_to_the_stop(tmp_path):
+    from tests.test_dashboard import _live_run
+
+    root = tmp_path / "runs"
+    root.mkdir()
+    run_dir = _live_run(root)
+    path = run_dir / asks.ASKS
+    asks.create(path)
+    receipt, record = {"evidence_type": "commit-guard/stop"}, {"kind": "stop", "effects": 1}
+    for entry in [{"stop_receipt": receipt, "record": record, "service": "http://a/mcp",
+                   "request": "r1"},
+                  {"stop_unconfirmed": "http://b/mcp", "request": "r2", "why": "x" * 300},
+                  {"stop_receipt": "not a receipt", "record": record, "service": "http://c/mcp"},
+                  {"stop_receipt": receipt, "service": "http://d/mcp"},  # no record
+                  {"answer": "a1", "allow": True}]:
+        asks.append(path, entry)
+    from agentrust_runtime.dashboard import Runs
+
+    assert Runs(root).audit(run_dir.name)["stops"] == [
+        {"service": "http://a/mcp", "receipt": receipt, "record": record},
+        {"service": "http://b/mcp", "why": "x" * 100}]
+    path.unlink()
+    assert Runs(root).audit(run_dir.name)["stops"] == []  # no answer file: none

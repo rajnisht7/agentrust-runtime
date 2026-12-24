@@ -3,7 +3,8 @@
 // page: each entry's hash from the bytes cMCP stored, each link, the claim's
 // signature, and the claim against the chain and against the signed blocks.
 
-import { canonicalize } from "@agentrust-io/trust-record-verify";
+import { canonicalize, guardRecordDigest } from "@agentrust-io/trust-record-verify";
+import type { Line } from "./content";
 import type { Block } from "./model";
 import { clock } from "./time";
 
@@ -277,4 +278,87 @@ export function claimFacts(claim: any): FactSection[] {
     { label: "enforcement", value: a.enforcement_mode ? String(a.enforcement_mode) : "not stated" },
   ] : [{ label: "manifest", value: "none bound" }] });
   return sections;
+}
+
+// ── Commit Guard (trace-spec docs/rfcs/commit-guard.md) ─────────────────────
+
+/** What a service with a Commit Guard said of an audited tool call, from the
+ * receipt cMCP attached to its entry: done; replayed (a retry of an operation
+ * already done, given that call's receipt, so linked to another call); or
+ * refused. Null when the entry carries no Commit Guard receipt. */
+export interface GuardMark {
+  kind: "done" | "replayed" | "refused";
+  issuer: string;
+}
+
+export function guardMark(v: Record<string, any>): GuardMark | null {
+  const r = v.external_execution_evidence;
+  if (!r || typeof r !== "object" || typeof r.evidence_type !== "string") return null;
+  const issuer = String(r.issuer ?? "");
+  if (r.evidence_type === "commit-guard/effect") {
+    return { kind: r.linked_call_id === v.call_id ? "done" : "replayed", issuer };
+  }
+  if (r.evidence_type === "commit-guard/refusal") return { kind: "refused", issuer };
+  return null;
+}
+
+/** A service's answer to the run's stop notice, as cMCP noted it: a stop
+ * receipt (whether it is a stop receipt for its record, by the record's
+ * digest, and how many actions the service committed before the stop), or
+ * that the stop was not confirmed there. */
+export interface Stop {
+  service: string;
+  matches?: boolean;
+  effects?: number;
+  why?: string;
+}
+
+export async function readStops(raw: unknown): Promise<Stop[]> {
+  const stops: Stop[] = [];
+  for (const s of Array.isArray(raw) ? raw : []) {
+    if (!s || typeof s !== "object" || typeof s.service !== "string") continue;
+    if (s.receipt && typeof s.receipt === "object" && s.record && typeof s.record === "object") {
+      let matches = false;
+      try {
+        matches = s.receipt.evidence_type === "commit-guard/stop" && s.record.kind === "stop"
+          && s.receipt.evidence_hash === await guardRecordDigest(s.record);
+      } catch {
+        matches = false;
+      }
+      stops.push({ service: s.service, matches,
+        ...(matches && Number.isSafeInteger(s.record.effects) ? { effects: s.record.effects } : {}) });
+    } else {
+      stops.push({ service: s.service, why: typeof s.why === "string" ? s.why : "" });
+    }
+  }
+  return stops;
+}
+
+/** The Commit Guard lines for cMCP's record: its tool calls' receipts and the
+ * services' answers to the stop. Empty when the run used no guarded service. */
+export function guardLines(sessions: Session[], stops: Stop[]): Line[] {
+  const marks = sessions.flatMap((s) => s.entries).filter((e) => e.value.entry_type === "tool_call")
+    .map((e) => guardMark(e.value)).filter((m): m is GuardMark => m !== null);
+  if (!marks.length && !stops.length) return [];
+  const count = (k: GuardMark["kind"]) => marks.filter((m) => m.kind === k).length;
+  const lines: Line[] = [];
+  if (marks.length) {
+    const parts = [`${count("done")} done`, `${count("replayed")} replayed (a retry given the first call's receipt)`,
+                   `${count("refused")} refused`];
+    lines.push({ label: "receipts", source: "derived",
+      value: `${marks.length} call${marks.length === 1 ? "" : "s"} with a service's receipt: ${parts.join(", ")}` });
+  }
+  lines.push({ label: "signatures", source: null,
+    value: "each receipt is signed by its service's key, named by its key id; this page does not hold those keys, so it does not check the signatures" });
+  for (const s of stops) {
+    lines.push(s.why !== undefined
+      ? { label: "stop", source: "derived",
+          value: `NOT confirmed at ${s.service} (${s.why || "no answer"}): a permit it already holds can still be used until it expires` }
+      : s.matches
+      ? { label: "stop", source: "derived",
+          value: `confirmed at ${s.service}: ${s.effects ?? "?"} action${s.effects === 1 ? "" : "s"} committed before it, and this run's permits refused from then on; the receipt matches its record` }
+      : { label: "stop", source: "derived",
+          value: `a receipt from ${s.service} that is not a stop receipt for its record: not established` });
+  }
+  return lines;
 }
