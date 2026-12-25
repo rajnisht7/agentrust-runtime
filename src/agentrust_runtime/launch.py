@@ -455,13 +455,16 @@ class Options:
     from_shim: bool = False
     #: This run's own rules (--rule), on top of controls.md's.
     rules: list[str] = dataclasses.field(default_factory=list)
+    #: No rule may be added while the run goes on (--lock-rules).
+    lock_rules: bool = False
 
     def words(self) -> list[str]:
         """These options as they are typed."""
         out = [flag for flag, on in (("--approvals", self.approvals),
                                      ("--no-watch", not self.watch),
                                      ("--no-open", not self.open_browser),
-                                     ("--no-content", not self.keep_content)) if on]
+                                     ("--no-content", not self.keep_content),
+                                     ("--lock-rules", self.lock_rules)) if on]
         for flag, value in (("--name", self.name), ("--task", self.task)):
             if value is not None:
                 out += [flag, value]
@@ -471,13 +474,15 @@ class Options:
 
 
 USAGE = """usage: agentrust [--approvals] [--no-watch] [--no-open] [--no-content] [--name NAME]
-                 [--task TEXT] [--rule RULE]... <agent> [the agent's own arguments]
+                 [--task TEXT] [--rule RULE]... [--lock-rules] <agent> [the agent's own arguments]
 
 Record an agent as one run, with the dashboard open on it, watching what it does
 on this machine (Linux; --no-watch to leave that out). Known agents: {known}.
 Any other program runs with its model SDKs pointed at AgenTrust's gateway.
 --rule adds a rule for this run alone, as a controls.md line: for example
 --rule "restrict tool admin.*: not in this run" or --rule "prefer: be brief".
+Rules may also be added from the dashboard while the run goes on; --lock-rules
+keeps the run to the rules it starts with.
 `agentrust -- <program> ...` runs a program whose name is also an agentrust command."""
 
 
@@ -501,6 +506,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
             options.open_browser = False
         elif word == "--no-content":
             options.keep_content = False
+        elif word == "--lock-rules":
+            options.lock_rules = True
         elif word == "--from-shim":
             options.from_shim = True
         elif word in ("--name", "--task"):
@@ -583,6 +590,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     try:  # rules that may be wrong are not half applied: the run does not start
         rules = controls_file.with_run(
             controls_file.load(config_dir(environ) / controls_file.FILE, program), options.rules)
+        if options.lock_rules:
+            rules = dataclasses.replace(rules, locked=True)
     except (controls_file.ControlsError, OSError, UnicodeDecodeError) as exc:
         say(f"{exc}; fix it (the dashboard's Controls shows each problem)")
         return EXIT_SETUP

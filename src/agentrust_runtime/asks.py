@@ -48,6 +48,12 @@ line, only ever appended to:
 - ``{"signed": change, "edge", "kind", "name" | "approval", "by", "block"}``: an
   edge signed an ``authority`` block (``revoke``, ``restore``, ``allow_once``,
   ``keep``).
+- ``{"rule": line, "salt"?, "nonce"?, "passkey"?}``: a person adds a rule to
+  the run while it goes on, *line* as in controls.md (restrict or prefer); the
+  model gateway signs it and applies it from the next model call, writing
+  ``{"rule_added": block, "line", "nonce"}``, or ``{"rule_refused": nonce,
+  "why", "line"}`` for one it does not take. *salt* (base64url) is what its commitments
+  are made with, so the person can sign them.
 - ``{"held_target": id, "commitment"}``: beside a call the watch held (an ask
   with ``"edge": "watch"``), in a run that pins a person's passkeys, the
   commitment the record makes to its target, which the person's answer signs.
@@ -237,6 +243,38 @@ def _passkey(given: Any) -> dict[str, str]:
     return {k: given[k] for k in _PASSKEY}
 
 
+def add_rule(path: pathlib.Path, line: str, salt: str | None = None, nonce: str | None = None,
+             passkey: dict[str, str] | None = None) -> None:
+    """A person adds a rule to the run while it goes on (the model gateway checks
+    and applies it): *line* as in controls.md; *salt*, base64url, for its
+    commitments; with *nonce* and *passkey*, signed."""
+    if not isinstance(line, str) or not line.strip() or len(line) > 1024 or "\n" in line:
+        raise ValueError("a rule is one line of at most 1024 characters")
+    if salt is not None and not (isinstance(salt, str)
+                                 and re.fullmatch(r"[A-Za-z0-9_-]{22,88}", salt)):
+        raise ValueError("a salt is 16 to 64 bytes, base64url")
+    if (nonce is None) != (passkey is None):
+        raise ValueError("a signed rule has both a nonce and a passkey signature")
+    append(path, {"rule": line.strip(), **({"salt": salt} if salt is not None else {}),
+                  **({"nonce": _nonce(nonce), "passkey": _passkey(passkey)}
+                     if nonce is not None else {})})
+
+
+def rule_results(path: pathlib.Path) -> list[dict[str, Any]]:
+    """What became of each rule a person added during the run, in order:
+    ``{"line", "nonce", "added": block digest or None, "why": reason or None}``."""
+    entries, _ = read(path)
+    out: list[dict[str, Any]] = []
+    for entry in entries:
+        if isinstance(entry.get("rule_added"), str):
+            out.append({"line": entry.get("line"), "nonce": entry.get("nonce"),
+                        "added": entry["rule_added"], "why": None})
+        elif "rule_refused" in entry and isinstance(entry.get("why"), str):
+            out.append({"line": entry.get("line"), "nonce": entry.get("rule_refused"),
+                        "added": None, "why": entry["why"]})
+    return out[-50:]
+
+
 def change(path: pathlib.Path, how: str, kind: str, name: str | None = None,
            approval: str | None = None, nonce: str | None = None,
            passkey: dict[str, str] | None = None) -> None:
@@ -333,6 +371,17 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     ``{"ways", "path"}`` (a path's number, or null for none) chooses a way;
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
+    if isinstance(body, dict) and "rule" in body:
+        if not set(body) <= {"rule", "salt", "nonce", "passkey"}:
+            return 400, {"error": 'send {"rule": a controls.md rule line, and optionally "salt", '
+                                  '"nonce", "passkey"}'}
+        try:
+            add_rule(path, body["rule"], body.get("salt"), body.get("nonce"), body.get("passkey"))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        except OSError:
+            return 500, {"error": "the rule could not be written"}
+        return 200, {"rule": body["rule"]}
     if isinstance(body, dict) and "authority" in body:
         if not set(body) <= {"authority", "kind", "name", "approval", "nonce",
                              "passkey"} or not all(

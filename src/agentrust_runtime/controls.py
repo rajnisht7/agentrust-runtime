@@ -125,9 +125,11 @@ class Controls:
     #: This run's own preferences (with_run); its own restrictions are in restrict,
     #: their section RUN.
     run_prefer: tuple[str, ...] = ()
+    #: No rule may be added while the run goes on (agentrust --lock-rules).
+    locked: bool = False
 
     def __bool__(self) -> bool:
-        return bool(self.restrict or self.prefer or self.run_prefer)
+        return bool(self.restrict or self.prefer or self.run_prefer or self.locked)
 
 
 class ControlsError(ValueError):
@@ -297,6 +299,16 @@ def with_run(controls: Controls, rules: list[str]) -> Controls:
     restrict = tuple(dataclasses.replace(r, line=r.line - 1) for r in own.restrict)
     return dataclasses.replace(controls, restrict=controls.restrict + restrict,
                                run_prefer=controls.run_prefer + tuple(own.prefer))
+
+
+def one_rule(line: str) -> Restriction | str:
+    """One rule line a person adds while a run goes on (as in the file, with or
+    without its leading "- "): a Restriction, or a preference's text. Raises
+    ControlsError for anything else (the limit and explore are set in the file)."""
+    found = with_run(Controls(), [line])
+    if len(found.restrict) + len(found.run_prefer) != 1:
+        raise ControlsError(None, [Problem(1, "give one rule")], what="the rule")
+    return found.restrict[0] if found.restrict else found.run_prefer[0]
 
 
 def load(path: pathlib.Path, agent: str) -> Controls:

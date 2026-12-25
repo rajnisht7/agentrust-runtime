@@ -24,7 +24,7 @@ import { RulePicker } from "./RulePicker";
 import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
-import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
+import { addRule, answerAsk, checkedGuidance, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -55,6 +55,7 @@ import { useReplay } from "./replay";
 import { answersOf } from "./answers";
 import { figuresOf } from "./compare";
 import { useDismiss } from "./dismiss";
+import { checkedAdded, ruleLine, type RuleMode } from "./added";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 /** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
@@ -127,7 +128,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // hash cMCP signed, before any policy text is shown.
   const [inputs, setInputs] = useState<{ policies: Record<string, string>; catalog: unknown;
                                           manifest?: string | null; trust_anchor?: unknown;
-                                          approvals?: unknown; controls?: unknown } | null>(null);
+                                          approvals?: unknown; controls?: unknown;
+                                          rules_added?: unknown } | null>(null);
   // Approvals' guidance texts, each checked against the contract's commitment.
   const [guidance, setGuidance] = useState<ReadonlyMap<string, string>>(new Map());
   useEffect(() => {
@@ -137,6 +139,16 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       current = false;
     };
   }, [inputs, run.contract]);
+  // Rules a person added during the run: each block's text, checked against it.
+  const [added, setAdded] = useState<ReadonlyMap<string, string>>(new Map());
+  useEffect(() => {
+    let current = true;
+    const blocks = new Map((verified?.blocks ?? []).map((b, i) => [verified?.digests[i] ?? "", b]));
+    void checkedAdded(inputs?.rules_added ?? null, blocks).then((m) => current && setAdded(m));
+    return () => {
+      current = false;
+    };
+  }, [inputs, verified]);
   // The contract's controls, with the patterns and text kept for them checked.
   const [ruled, setRuled] = useState<ControlsView | null>(null);
   useEffect(() => {
@@ -384,8 +396,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       logs: details ? logs : undefined,
       guidance,
       rules: ruled?.rules,
+      added,
     };
-  }, [verified, kept, details, available, names.task, named, logs, guidance, ruled]);
+  }, [verified, kept, details, available, names.task, named, logs, guidance, ruled, added]);
   // The step list with each held action right after the model call that asked
   // for it: where the action's own block comes once it is approved.
   const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
@@ -495,6 +508,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 title="Replay the run step by step, as the edges' clocks put them: the steps still to come faint">
                 {replaying ? "Stop replay" : "▶ Replay"}
               </HeaderButton>)}
+            {served && !run.finished && <AddRuleMenu run={run.name} />}
             {served && <ExportMenu run={run} verified={analysis} />}
             {onCompare && (
               <HeaderButton onClick={onCompare} testId="compare-open"
@@ -1996,6 +2010,87 @@ function ReasonBadge({ group, code = false }: { group: PlainGroup; code?: boolea
 /** Each of *reasons* once, as a badge. */
 function ReasonBadges({ reasons, code = false }: { reasons: readonly Reason[]; code?: boolean }) {
   return <>{plainGroups(reasons).map((g) => <ReasonBadge key={g.title} group={g} code={code} />)}</>;
+}
+
+const RULE_MODES: [RuleMode, string, string][] = [
+  ["prefer", "Tell the agent", "e.g. also give the chance of rain"],
+  ["tool", "Restrict a tool", "e.g. admin.delete or search.*"],
+  ["model", "Restrict a model", "e.g. claude-opus-*"],
+  ["agent", "Restrict an agent", "e.g. worker"],
+  ["command", "Restrict a command", "e.g. git push --force*"],
+];
+
+/** Add a rule to a run while it goes on: told to the model from its next call,
+ * or a restriction enforced from then on; signed and drawn in the record. */
+function AddRuleMenu({ run }: { run: string }) {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<RuleMode>("prefer");
+  const [text, setText] = useState("");
+  const [reason, setReason] = useState("");
+  const [state, setState] = useState<{ busy: boolean; said: string | null; good: boolean }>(
+    { busy: false, said: null, good: false });
+  const box = useRef<HTMLSpanElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), box);
+  const line = ruleLine(mode, text, reason);
+  const send = async () => {
+    if (!line) return;
+    setState({ busy: true, said: null, good: false });
+    const before = (await ruleResults(run)).length;
+    const problem = await addRule(run, line);
+    if (problem) {
+      setState({ busy: false, said: problem, good: false });
+      return;
+    }
+    // The gateway takes it within a moment: say what became of it.
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      const now = (await ruleResults(run)).slice(before).find((x) => x.line === line);
+      if (now) {
+        setState({ busy: false, good: now.added !== null,
+                   said: now.added !== null ? "Added: it holds from the agent's next model call." : `Not taken: ${now.why}` });
+        if (now.added !== null) { setText(""); setReason(""); }
+        return;
+      }
+    }
+    setState({ busy: false, good: false, said: "Sent; the run has not taken it yet (is its model gateway running?)" });
+  };
+  const [, word, hint] = RULE_MODES.find(([m]) => m === mode) ?? RULE_MODES[0]!;
+  return (
+    <span className="relative" ref={box}>
+      <HeaderButton onClick={() => setOpen((v) => !v)} testId="rule-open" label="Add a rule to this run"
+        title="Tell the agent something, or restrict what it may do, from its next model call on (signed into the record)">
+        Add a rule
+      </HeaderButton>
+      {open && (
+        <div role="dialog" aria-label="Add a rule to this run" data-testid="rule-menu"
+             className="absolute right-0 z-30 mt-1 w-96 rounded-md border border-neutral-200 bg-white p-3 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
+          <p className="mb-2 text-neutral-600 dark:text-neutral-400">
+            For this run only, from the agent's next model call on. It adds to your controls and cannot lift one.
+          </p>
+          <select value={mode} onChange={(e) => setMode(e.target.value as RuleMode)} data-testid="rule-mode"
+                  aria-label="What kind of rule"
+                  className="mb-2 w-full rounded border border-neutral-300 bg-transparent px-1.5 py-1 dark:border-neutral-700">
+            {RULE_MODES.map(([m, w]) => <option key={m} value={m}>{w}</option>)}
+          </select>
+          <input value={text} onChange={(e) => setText(e.target.value)} placeholder={hint} aria-label={word}
+                 data-testid="rule-text" onKeyDown={(e) => e.key === "Enter" && !state.busy && void send()}
+                 className="mb-2 w-full rounded border border-neutral-300 bg-transparent px-1.5 py-1 dark:border-neutral-700" />
+          {mode !== "prefer" && (
+            <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="why (optional, told to the agent)"
+                   aria-label="Why" data-testid="rule-reason"
+                   className="mb-2 w-full rounded border border-neutral-300 bg-transparent px-1.5 py-1 dark:border-neutral-700" />)}
+          <div className="flex items-center gap-2">
+            <button type="button" disabled={!line || state.busy} onClick={() => void send()} data-testid="rule-add"
+                    className="rounded bg-violet-600 px-3 py-1 font-semibold text-white hover:bg-violet-700 disabled:opacity-40">
+              {state.busy ? "Adding…" : "Add"}</button>
+            {line && <code className="min-w-0 truncate text-neutral-500" title={line}>{line}</code>}
+          </div>
+          {state.said && (
+            <p className={`mt-2 ${state.good ? "text-emerald-700 dark:text-emerald-400" : "text-red-700 dark:text-red-400"}`}
+               data-testid="rule-result">{state.said}</p>)}
+        </div>)}
+    </span>
+  );
 }
 
 /** Save the run as evidence: a page anyone can open offline, which verifies it

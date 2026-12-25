@@ -175,7 +175,9 @@ def test_no_rules_change_nothing(setup):
     bundle = _bundle(result)
     assert "controls" not in bundle["contract"]
     assert not (result.directory / CONTROLS_FILE).exists()
-    assert not (result.directory / APPROVALS_RULES).exists()
+    # The gateway still takes rules a person adds while the run goes on: none here.
+    assert json.loads((result.directory / APPROVALS_RULES).read_text()) == {
+        "timeout_seconds": 300, "ask": False}
     [call] = _of(bundle, "model-gateway", "model_call")
     assert "preferred" not in call["body"]
 

@@ -278,6 +278,7 @@ export const KIND_COLOUR: Record<string, string> = {
   delegation: "#c2410c",
   delegation_result: "#c2410c",
   edge_stopped: "#dc2626",
+  rule: "#0891b2",
 };
 
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured

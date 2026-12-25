@@ -28,15 +28,18 @@ other ways). After ``limit`` refusals the run is stopped. Without approvals
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import json
 import logging
+import os
 import pathlib
 import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from agentrust_trace.answers import check_signed
@@ -54,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 #: Who answered, as an approval's ``approver`` names it.
 PERSON = "local-user"
+#: Beside the run: each rule a person added during it, with its text and the
+#: salt its commitments are made with (for the run's owner; never signed).
+RULES_KEPT = "rules-added.jsonl"
 TIMEOUT = "timeout"
 REMEMBERED = "remembered"
 SHUTDOWN = "shutdown"
@@ -113,6 +119,8 @@ class Rules:
     #: The person's passkeys (the contract's approvers): with them, an answer a
     #: person gives counts only signed by one (docs/rfcs/signed-answers.md).
     approvers: tuple[dict[str, Any], ...] = ()
+    #: The contract's controls are locked: no rule may be added during the run.
+    locked: bool = False
 
     @classmethod
     def load(cls, path: pathlib.Path) -> Rules:
@@ -141,6 +149,7 @@ class Rules:
             aliases=dict(data.get("aliases", {})),
             handoff=data.get("handoff"),
             approvers=tuple(data.get("approvers", [])),
+            locked=controls.get("locked") is True,
         )
 
     def guide(self, tool: str) -> Guidance | None:
@@ -166,6 +175,8 @@ class Gate:
         self.asks_path = asks_path
         self.edge = edge
         self.authority = authority
+        if authority is not None:
+            authority.on_rule = self.add_rule  # rules a person adds while the run goes on
         self._clock = clock
         self._offset = 0
         self._answers: dict[str, dict[str, Any]] = {}
@@ -180,6 +191,7 @@ class Gate:
         self.stopped: str | None = None
         # Answers are settled on worker threads, concurrent calls at once.
         self._lock = threading.Lock()
+        self._rule_nonces: set[str] = set()
         #: Calls cMCP made whose outcome is unknown (the reply was lost): the
         #: tool as it carried it, the arguments' commitment, and the call's digest.
         self._unknown: list[tuple[str, str, str]] = []
@@ -197,6 +209,83 @@ class Gate:
         """The rule (a restriction's position) that refuses action *tool*, or None."""
         return action_rule(self.rules.restrict, tool.name, tool.args, self.rules.aliases,
                            self.rules.cwd)
+
+    #: Kinds of restriction the gateway applies; a path, host or program one is the watch's.
+    _ADDED_KINDS = ("tool", "model", "agent", "command")
+
+    def add_rule(self, entry: dict[str, Any]) -> str | None:
+        """A rule a person added during the run (an answers-file line ``{"rule":
+        line, "salt", "nonce", "passkey"}``, *line* as in controls.md): signed as
+        a ``rule`` block and applied from the next model call, a restriction
+        numbered after the contract's, a preference added to the instructions.
+        Its text and salt are kept beside the run. Returns the block's digest, or
+        None when it is not taken (said in the answers file: ``rule_refused``)."""
+        from agentrust_runtime import controls as rules_file
+
+        nonce = entry.get("nonce") if isinstance(entry.get("nonce"), str) else None
+
+        def refuse(why: str) -> None:
+            line = entry.get("rule")
+            asks.append(self.asks_path, {"rule_refused": nonce, "why": why,
+                                         **({"line": line} if isinstance(line, str) else {})})
+
+        if self.rules.locked:
+            refuse("this run keeps the rules it was started with (its controls are locked)")
+            return None
+        try:
+            found = rules_file.one_rule(str(entry.get("rule", "")))
+        except rules_file.ControlsError as exc:
+            refuse(str(exc))
+            return None
+        if isinstance(found, rules_file.Restriction) and found.kind not in self._ADDED_KINDS:
+            refuse(f"a {found.kind} rule is kept by the watch, from the run's start: add it to "
+                   "controls.md or give it with --rule")
+            return None
+        try:
+            salt = (_unb64(entry["salt"]) if isinstance(entry.get("salt"), str)
+                    else secrets.token_bytes(32))
+        except ValueError:
+            refuse("the salt is not base64url")
+            return None
+        if len(salt) < 16:
+            refuse("the salt is too short")
+            return None
+        body: dict[str, Any] = {"by": PERSON}
+        if isinstance(found, rules_file.Restriction):
+            body["restrict"] = ({"kind": found.kind, "pattern": found.pattern}
+                                if found.kind != "command"
+                                else {"kind": "command",
+                                      "commitment": _commit(found.pattern, salt)})
+        else:
+            body["prefer"] = _commit(found, salt)
+        signature: dict[str, Any] = {}
+        if self.rules.approvers:
+            if nonce is None or not isinstance(entry.get("passkey"), dict):
+                refuse("missing")
+                return None
+            signature = {"nonce": nonce, "signed": entry["passkey"]}
+            why = ("invalid" if nonce in self._rule_nonces else check_signed(
+                {"run_id": self.edge.run_id, "kind": "rule", "body": {**body, **signature}},
+                list(self.rules.approvers)))
+            if why is not None:
+                refuse(why)
+                return None
+            self._rule_nonces.add(nonce)
+        with self._lock:
+            digest = self.edge.rule({**body, **signature})
+            if isinstance(found, rules_file.Restriction):
+                added = Restriction(found.kind, found.pattern, found.reason)
+                said = f"Also, for this run, do not use: {added.words()}."
+                self.rules = replace(self.rules, restrict=(*self.rules.restrict, added))
+            else:
+                said = f"Also, for this run: {found}"
+            self.rules = replace(self.rules, instructions="\n".join(
+                x for x in (self.rules.instructions, said) if x))
+        keep = self.asks_path.parent / RULES_KEPT
+        _append_private(keep, {"block": digest, "salt": _b64(salt), "rule": entry.get("rule")})
+        asks.append(self.asks_path, {"rule_added": digest, "line": entry.get("rule"),
+                                     "nonce": nonce})
+        return digest
 
     def model_rule(self, model: str) -> Restriction | None:
         """The restriction a call to *model* breaks, or None."""
@@ -575,3 +664,25 @@ def _shown(args: Any) -> Any:
     if isinstance(args, (bytes, bytearray)):
         return bytes(args).decode("utf-8", "replace")
     return args
+
+
+def _commit(text: str, salt: bytes) -> str:
+    """A commitment as the contract's controls make one: SHA-256 of salt and text."""
+    return "sha256:" + hashlib.sha256(salt + text.encode("utf-8")).hexdigest()
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    if not text or not text.replace("-", "").replace("_", "").isalnum() or not text.isascii():
+        raise ValueError("not base64url")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _append_private(path: pathlib.Path, entry: dict[str, Any]) -> None:
+    """One JSON line at the end of *path*, a file only its owner can read."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as out:
+        out.write(json.dumps(entry, ensure_ascii=False) + "\n")

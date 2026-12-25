@@ -148,7 +148,7 @@ export type Category = "model" | "tool" | "approval" | "handoff" | "machine" | "
 const CATEGORY: Record<string, Category> = {
   model_call: "model", alternatives: "model", path_choice: "model",
   tool_call: "tool", tool_result: "tool", policy_decision: "tool",
-  approval: "approval", authority: "approval",
+  approval: "approval", authority: "approval", rule: "approval",
   delegation: "handoff", delegation_result: "handoff",
   activity: "machine",
   run_start: "run", run_end: "run", edge_stopped: "run", heartbeat: "run",

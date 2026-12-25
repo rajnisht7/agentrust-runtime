@@ -127,6 +127,11 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
       case "activity":
         spans.push({ ...base, start: t, end: t, kind: "machine", label: "on the machine", short: "machine" });
         break;
+      case "rule":  // a rule you added: on your row, where you added it
+        spans.push({ ...base, lane: YOU, start: t, end: t, kind: "point", short: "rule",
+                     label: "restrict" in body ? `you added a rule: restrict ${String((body.restrict as Record<string, unknown>).kind)}`
+                       : "you told the agent something" });
+        break;
       default:
         spans.push({ ...base, start: t, end: t, kind: "point", label: n.block.kind.replaceAll("_", " "),
                      short: n.block.kind.replaceAll("_", " ") });

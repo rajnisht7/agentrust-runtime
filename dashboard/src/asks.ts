@@ -8,6 +8,7 @@
 import { checkedTask } from "./naming";
 import { encodeBase64url } from "@agentrust-io/trust-record-verify";
 import { signAnswer, type Approver, type PasskeySignature } from "./passkeys";
+import { freshSalt, ruleMembers } from "./added";
 
 export interface Ask {
   id: string;
@@ -78,6 +79,37 @@ export async function changeAuthority(run: string, how: "revoke" | "restore", ki
   if (typeof passkey === "string") return passkey;
   return post(run, { authority: how, kind, ...(kind === "allowance" ? { approval: key } : { name: key }),
                      ...(passkey ? { nonce, passkey } : {}) });
+}
+
+/** What became of a rule a person added during the run, as the gateway wrote it. */
+export interface RuleResult {
+  line: string | null;
+  nonce: string | null;
+  added: string | null;
+  why: string | null;
+}
+
+/** The results the run has for rules added so far (the service's view of them). */
+export async function ruleResults(run: string): Promise<RuleResult[]> {
+  try {
+    const r = await fetch(`api/runs/${encodeURIComponent(run)}/asks`);
+    return r.ok ? (((await r.json()) as { rules?: RuleResult[] }).rules ?? []) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Add *line* (a controls.md rule) to *run* while it goes on: signed with your
+ * passkey when the run pins one, over what the gateway will record (its
+ * commitments made with a salt chosen here). Null, or what went wrong. */
+export async function addRule(run: string, line: string): Promise<string | null> {
+  const salt = freshSalt();
+  const members = await ruleMembers(line, salt.bytes);
+  if (members === null) return "a rule is a restriction (tool, model, agent, command) or a preference";
+  const nonce = freshNonce();
+  const passkey = await signed(run, () => ["rule", { ...members, nonce }]);
+  if (typeof passkey === "string") return passkey;
+  return post(run, { rule: line, salt: salt.text, ...(passkey ? { nonce, passkey } : {}) });
 }
 
 /** A value fresh for each change a person signs (docs/rfcs/signed-answers.md). */
@@ -166,7 +198,7 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
-type Signed = [kind: "approval" | "path_choice" | "authority" | "held", members: Record<string, unknown>] | null;
+type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule", members: Record<string, unknown>] | null;
 
 /** What the watch records of a person's answer to a call it held, as they sign it. */
 export function heldMembers(ask: Ask, allow: boolean, nonce: string): Record<string, unknown> {

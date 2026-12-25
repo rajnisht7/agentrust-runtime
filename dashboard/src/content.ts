@@ -11,7 +11,7 @@
 
 import { approverWords } from "./asks";
 import { ruleWords, type RuleView } from "./rules";
-import { howEnded, type Block } from "./model";
+import { howEnded, ruleLabel, type Block } from "./model";
 import { clock } from "./time";
 
 export type Source = "signed" | "kept" | "derived" | "claim" | "local";
@@ -267,6 +267,9 @@ export interface Context {
   guidance?: ReadonlyMap<string, string>;
   /** The contract's restrictions, by position, patterns kept checked (rules.ts). */
   rules?: readonly RuleView[];
+  /** Rules a person added during the run: each block's text (a preference, or a
+   * command's pattern), kept and checked against its commitment (added.ts). */
+  added?: ReadonlyMap<string, string>;
 }
 
 function seconds(ms: number): string {
@@ -468,6 +471,25 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       });
       break;
     }
+    case "rule": {
+      const restrict = body.restrict as Record<string, unknown> | undefined;
+      const text = ctx.added?.get(digest);
+      if (restrict) {
+        signed("restricts", `${String(restrict.kind)} ${typeof restrict.pattern === "string" ? restrict.pattern : "(committed)"}`);
+        if (typeof restrict.commitment === "string") {
+          if (text) out.push({ label: "pattern", value: clip(text, max), source: "kept" });
+          else signed("pattern", "a commitment; the run keeps its pattern");
+        }
+        signed("number", "after the contract's rules, in the order added; enforced from here on");
+      } else if (text) {
+        out.push({ label: "told the agent", value: clip(text, max), source: "kept" });
+      } else {
+        signed("told the agent", "a preference this commits to; the run keeps its text");
+      }
+      signed("by", approverWords(body.by));
+      if (body.signed) signed("signed", "with the person's passkey");
+      break;
+    }
     case "authority": {
       const said: Record<string, string> = {
         revoke: "revoked: its next use waits for a person", restore: "restored for the rest of the run",
@@ -568,6 +590,11 @@ export function summary(block: Block, ctx: Context): string | null {
       : body.decision === "approved" ? "approved" : body.explore === true ? "denied, exploring other ways"
       : "denied";
     if (args) return `${verb}: ${body.tool}(${compact(parse(args) ?? text(args))})`;
+  }
+  if (block.kind === "rule") {
+    const digest = [...ctx.byDigest].find(([, b]) => b === block)?.[0];
+    const text = digest ? ctx.added?.get(digest) : undefined;
+    if (text) return ruleLabel(body, text);
   }
   if (block.kind === "tool_result") {
     const result = value(body.result);

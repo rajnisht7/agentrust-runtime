@@ -877,6 +877,8 @@ export function describe(block: Block, run?: readonly Block[]): string {
     }
     case "authority":
       return authorityLabel(body);
+    case "rule":
+      return ruleLabel(body);
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":
@@ -965,6 +967,16 @@ export function span(seconds: number): string {
 
 
 /** A change to what the agent may do, as its step reads. */
+/** A rule a person added during the run, in a few words. */
+export function ruleLabel(body: Record<string, unknown>, text?: string): string {
+  const restrict = body.restrict as { kind?: unknown; pattern?: unknown } | undefined;
+  if (restrict) {
+    const what = typeof restrict.pattern === "string" ? restrict.pattern : text ?? "(its pattern is committed)";
+    return `you added a rule: restrict ${String(restrict.kind)} ${what}`;
+  }
+  return text ? `you told the agent: ${text}` : "you told the agent something (its text is committed)";
+}
+
 export function authorityLabel(body: Record<string, unknown>): string {
   const what: Record<string, string> = {
     model: "model", tool: "tool", agent: "hand-offs to", exception: "running without asking:",

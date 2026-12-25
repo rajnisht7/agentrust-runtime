@@ -62,7 +62,7 @@ def test_a_run_without_approvals_has_no_waiting_count(dashboard):
     _live_run(root)
     [listed] = httpx.get(url + "/api/runs").json()
     assert "waiting" not in listed
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": [], "rules": []}
 
 
 @pytest.mark.parametrize("remember", [None, "action", "tool"])
@@ -73,7 +73,7 @@ def test_the_page_answers_and_the_answer_reaches_the_file(dashboard, remember):
     assert _answer(url, body).json() == {"answered": "a1"}
     sent = {"answer": "a1", "allow": True, **({"remember": remember} if remember else {})}
     assert asks.read(directory / asks.ASKS)[0][-1] == sent
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": [], "rules": []}
     assert _answer(url, {"id": "a1", "allow": False}).status_code == 409  # answered already
 
 
@@ -105,7 +105,7 @@ def test_a_finished_run_takes_no_answer(dashboard):
     url, root = dashboard
     directory = _holding(root, ("a1", 60))
     (directory / "bundle.json").write_text(json.dumps({"blocks": [], "contract": None}))
-    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": []}
+    assert httpx.get(url + f"/api/runs/{NAME}/asks").json() == {"asks": [], "ways": [], "rules": []}
     assert _answer(url, {"id": "a1", "allow": True}).status_code == 409
 
 

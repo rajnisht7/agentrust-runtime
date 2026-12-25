@@ -98,6 +98,8 @@ class Authority:
         self._resolves: defaultdict[str, set[str]] = defaultdict(set)  # recorded -> asked for
         self._run_stopped = False  # the wrapper wrote that the run is stopped
         self._asked_stop = False
+        #: Takes a rule a person added during the run (approvals.Gate.add_rule).
+        self.on_rule: Callable[[dict[str, Any]], Any] | None = None
 
     def sync(self) -> None:
         """Read what was written since; sign the person's changes in order. A
@@ -112,6 +114,11 @@ class Authority:
                     self._queue.append((how, kind, key, entry))
                 if isinstance(entry.get("stopped"), str):
                     self._run_stopped = True
+                if isinstance(entry.get("rule"), str) and self.on_rule is not None:
+                    try:
+                        self.on_rule(entry)
+                    except Exception:  # noqa: BLE001 - one bad rule must not stop the others
+                        logger.exception("authority: could not add a rule")
                 ask = entry.get("answer")
                 if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                         ask not in self._answers):

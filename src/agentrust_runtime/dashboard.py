@@ -70,6 +70,7 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from agentrust_runtime import asks
+from agentrust_runtime.model_gateway.approvals import RULES_KEPT
 from agentrust_runtime import controls as rules
 from agentrust_runtime import approvers as passkeys
 from agentrust_runtime import hosts as servers
@@ -649,7 +650,11 @@ class Runs:
                 # The controls' patterns, reasons and text, for the page to check
                 # against the contract's commitments.
                 **({"controls": _controls(_json(directory / "controls.json"))}
-                   if (directory / "controls.json").exists() else {})}
+                   if (directory / "controls.json").exists() else {}),
+                # Rules a person added during the run: each block, its line and salt,
+                # for the page to check against the block's commitments.
+                **({"rules_added": _rules_added(directory / RULES_KEPT)}
+                   if (directory / RULES_KEPT).exists() else {})}
 
     def audit(self, name: str) -> dict[str, Any] | None:
         directory = self.directory(name)
@@ -752,6 +757,22 @@ def _stops(directory: pathlib.Path) -> list[dict[str, Any]]:
         elif isinstance(e.get("stop_unconfirmed"), str):
             stops.append({"service": e["stop_unconfirmed"], "why": str(e.get("why") or "")[:100]})
     return stops[:100]
+
+
+def _rules_added(path: pathlib.Path) -> list[dict[str, str]]:
+    """The rules a person added during a run, as kept (model_gateway approvals.py
+    RULES_KEPT): each block's digest, line and salt, in their shape only."""
+    data = _read(path)
+    out: list[dict[str, str]] = []
+    for line in (data or b"").decode("utf-8", "replace").splitlines()[:1000]:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and all(isinstance(entry.get(k), str)
+                                           for k in ("block", "salt", "rule")):
+            out.append({k: entry[k][:2048] for k in ("block", "salt", "rule")})
+    return out
 
 
 def _controls(kept: Any) -> dict[str, Any] | None:
@@ -1224,7 +1245,10 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             if waiting is None:
                 return JSONResponse({"error": "no such run"}, 404)
             signing = await asyncio.to_thread(runs.signing, name)
-            return JSONResponse({"asks": waiting, "ways": ways,
+            directory = runs.directory(name)
+            rules = (await asyncio.to_thread(asks.rule_results, directory / asks.ASKS)
+                     if directory is not None and (directory / asks.ASKS).exists() else [])
+            return JSONResponse({"asks": waiting, "ways": ways, "rules": rules,
                                  **({"signing": signing} if signing else {})})
         if (no := refused(request, "answer")) is not None:
             return no

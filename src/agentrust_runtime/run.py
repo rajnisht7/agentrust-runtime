@@ -293,8 +293,10 @@ def _with_controls(
         signed["prefer"] = task_commitment(text, salt)
     if controls.explore:
         signed["explore"] = True
+    if controls.locked:
+        signed["locked"] = True
     rules = {"restrict": written, "limit": controls.limit, "explore": controls.explore,
-             "instructions": text, "cwd": cwd}
+             "instructions": text, "cwd": cwd, "locked": controls.locked}
     kept = {"salt": _b64(salt), "restrict": written, "instructions": text,
             **({"run_prefer": list(controls.run_prefer)} if controls.run_prefer else {})}
     return {**template, "controls": signed}, rules, kept
@@ -372,6 +374,10 @@ class RecordedRun:
                                 else {"timeout_seconds": 300, "ask": False})
             if controls_rules is not None:
                 self._gate_rules["controls"] = controls_rules
+        elif self.upstreams:
+            # No approvals, no controls: the gateway still takes the rules a person
+            # adds while the run goes on (none are given here).
+            self._gate_rules = {"timeout_seconds": 300, "ask": False}
         names = ["wrapper"]
         if self.upstreams:
             names.append("model-gateway")

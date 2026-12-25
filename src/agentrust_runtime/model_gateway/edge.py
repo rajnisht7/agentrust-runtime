@@ -244,6 +244,12 @@ class ModelEdge:
     def _text(self, text: str) -> str:
         return self._commit.bytes(text.encode("utf-8", "surrogatepass"))
 
+    def rule(self, body: Mapping[str, Any]) -> str:
+        """Sign a rule a person added during the run (a ``rule`` block: its
+        ``restrict`` or ``prefer``, ``by``, and their ``nonce`` and ``signed``).
+        Returns its digest."""
+        return block_digest(self._live.append("rule", dict(body)))
+
     @staticmethod
     def authority_body(change: str, kind: str, by: str, *, name: str | None = None,
                        approval: str | None = None, signature: Mapping[str, Any] | None = None
