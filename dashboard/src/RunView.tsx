@@ -29,6 +29,7 @@ import { answerAsk, checkedGuidance, chooseWay, handoverItems, inputText, revoke
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
   describe,
+  evidencePage,
   exportIncidents,
   fields,
   verify,
@@ -50,6 +51,8 @@ import {
 } from "./model";
 import { ReplayBar } from "./Replay";
 import { delayAfter, notYet, replayOrder, type Speed } from "./replay";
+import { answersOf } from "./answers";
+import { figuresOf } from "./compare";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 /** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
@@ -498,6 +501,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 title="Replay the run step by step, as the edges' clocks put them: the steps still to come faint">
                 {replaying ? "Stop replay" : "▶ Replay"}
               </HeaderButton>)}
+            {served && <ExportMenu run={run} verified={analysis} />}
             {onCompare && (
               <HeaderButton onClick={onCompare} testId="compare-open"
                 title="Compare this run with another: figures, contracts, tools, signals, and where they part">
@@ -2010,6 +2014,60 @@ function ReasonBadge({ group, code = false }: { group: PlainGroup; code?: boolea
 /** Each of *reasons* once, as a badge. */
 function ReasonBadges({ reasons, code = false }: { reasons: readonly Reason[]; code?: boolean }) {
   return <>{plainGroups(reasons).map((g) => <ReasonBadge key={g.title} group={g} code={code} />)}</>;
+}
+
+/** Save the run as evidence: a page anyone can open offline, which verifies it
+ * again in their browser, or the same data as JSON. Both carry the whole signed
+ * run; the figures, answers and incidents in them are this browser's reading,
+ * which whoever opens it recomputes. */
+function ExportMenu({ run, verified }: { run: RunData; verified: Verified }) {
+  const [open, setOpen] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const evidence = () => exportIncidents(run, verified, {
+    exported_by: "the AgenTrust dashboard: figures, answers and incidents as this browser read them; "
+      + "whoever opens this verifies the blocks again and recomputes them",
+    figures: figuresOf(run.name, verified),
+    answers: answersOf(run.name, verified.blocks, verified.digests),
+  });
+  const save = (data: string, type: string, file: string) => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([data], { type }));
+    link.download = file;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10_000); // some browsers read it after click()
+  };
+  const base = run.name.replace(/\.json$/, "");
+  return (
+    <span className="relative">
+      <HeaderButton onClick={() => setOpen((v) => !v)} testId="export-open" label="Export the run"
+        title={run.finished ? "Save the run as evidence: a page that verifies it offline, or JSON"
+                            : "Available once the run has ended"}>
+        Export
+      </HeaderButton>
+      {open && (
+        <div role="menu" data-testid="export-menu"
+             className="absolute right-0 z-30 mt-1 w-72 rounded-md border border-neutral-200 bg-white p-1 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900">
+          <button type="button" role="menuitem" disabled={!run.finished} data-testid="export-html"
+                  className="block w-full rounded px-2 py-1.5 text-left hover:bg-neutral-100 disabled:opacity-40 dark:hover:bg-neutral-800"
+                  onClick={() => {
+                    void fetch(location.pathname).then((r) => r.text()).then((html) => {
+                      save(evidencePage(html, evidence(), run.name), "text/html", `${base}-evidence.html`);
+                      setOpen(false);
+                    }).catch((e) => setProblem(`the page could not be made: ${e instanceof Error ? e.message : String(e)}`));
+                  }}>
+            <span className="font-semibold">Evidence page (HTML)</span>
+            <span className="block text-neutral-500">One file anyone can open offline: the run, verified again in their browser.</span>
+          </button>
+          <button type="button" role="menuitem" disabled={!run.finished} data-testid="export-json"
+                  className="block w-full rounded px-2 py-1.5 text-left hover:bg-neutral-100 disabled:opacity-40 dark:hover:bg-neutral-800"
+                  onClick={() => { save(JSON.stringify(evidence(), null, 1), "application/json", `${base}-evidence.json`); setOpen(false); }}>
+            <span className="font-semibold">Data (JSON)</span>
+            <span className="block text-neutral-500">The signed run, its incidents, figures and your answers, for tools.</span>
+          </button>
+          {problem && <p className="px-2 py-1 text-red-700 dark:text-red-400">{problem}</p>}
+        </div>)}
+    </span>
+  );
 }
 
 function ExportButton({ run, verified }: { run: RunData; verified: Verified }) {

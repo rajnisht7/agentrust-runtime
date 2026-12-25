@@ -751,7 +751,8 @@ export async function analyse(run: RunData, hide: ReadonlySet<string> = new Set(
  * own signatures and the keys the contract pins. */
 export const EXPORT_FORMAT = "agentrust-incidents/experimental-v1";
 
-export function exportIncidents(run: RunData, verified: Verified): Record<string, unknown> {
+export function exportIncidents(run: RunData, verified: Verified,
+                                more: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     export: EXPORT_FORMAT,
     ruleset: SIGNAL_RULESET,
@@ -760,7 +761,33 @@ export function exportIncidents(run: RunData, verified: Verified): Record<string
     blocks: run.blocks,
     report: verified.report,
     incidents: verified.incidents,
+    ...more,
   };
+}
+
+/** Where an exported page carries its evidence (evidencePage). */
+export const EVIDENCE_ID = "agentrust-evidence";
+
+/** This dashboard's page (*html*, its single self-contained file) with *evidence*
+ * (an incident export) inside: opened from disk, it shows that run and verifies
+ * it again in the browser that opens it, with no service. */
+export function evidencePage(html: string, evidence: Record<string, unknown>, title: string): string {
+  const end = html.lastIndexOf("</body>");
+  if (end < 0) throw new Error("the page has no body to carry the run");
+  // "<" written as \u003c, so nothing in the run can close the script element.
+  const data = JSON.stringify(evidence).replace(/</g, "\\u003c");
+  const safe = title.replace(/[<>&"]/g, " ");
+  const titled = html.replace(/<title>[^<]*<\/title>/, `<title>${safe} · AgenTrust evidence</title>`);
+  const at = titled.lastIndexOf("</body>");
+  return `${titled.slice(0, at)}<script type="application/json" id="${EVIDENCE_ID}">${data}</script>\n${titled.slice(at)}`;
+}
+
+/** The evidence an exported page carries, if this page is one. */
+export function embeddedEvidence(doc: Document): { name: string; value: unknown } | null {
+  const element = doc.getElementById(EVIDENCE_ID);
+  if (!element?.textContent) return null;
+  const value = JSON.parse(element.textContent) as { run?: unknown };
+  return { name: typeof value.run === "string" ? value.run : "exported run", value };
 }
 
 /** A file a person opened: a run bundle, or an incident export. */

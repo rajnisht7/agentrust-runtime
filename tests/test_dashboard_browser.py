@@ -422,7 +422,9 @@ def test_a_missing_block_is_drawn_as_a_placeholder(page: Any, recorded: pathlib.
     page.goto((STATIC / "index.html").as_uri())
     page.get_by_test_id("open-bundle").set_input_files(str(cut))
     assert _status(page)[0] == "failed"
-    assert "1 block missing from cmcp" in _gap_labels(page)
+    # The graph draws its labels after the status: wait for this one.
+    sync_api.expect(page.locator(".react-flow__edge-text").filter(
+        has_text="1 block missing from cmcp")).to_have_count(1, timeout=10000)
     hole = page.locator(".react-flow__node", has_text="missing block")
     assert hole.count() == 1
     page.get_by_test_id("steps").get_by_text("a block the run refers to, not in it").click()

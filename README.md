@@ -704,6 +704,17 @@ inputs; this machine's runs). A kept match is shown only once its keyed hash,
 checked in the page, is a commitment the run's signed record makes; a run whose
 record does not verify is not searched.
 
+**Replay** (in a run's header) plays the run back step by step in any of the
+three views, by its own timing (1x, 4x, 16x, long waits shortened) or at a
+steady pace, with the steps still to come faint; the link keeps the moment.
+**Compare** puts two runs side by side: their figures, how their contracts
+differ, the tools and signals of each, and the first step where they part.
+**Export** saves a run as evidence: one HTML file (this page, offline, with the
+signed run inside, which it verifies again in whoever's browser opens it) or
+the same as JSON. The home page charts the last 30 days of verified runs: runs
+by how they ended, tokens, your answers and policy refusals, how long agents
+waited for you, and the busiest tools.
+
 ## Agents on a server
 
 ```

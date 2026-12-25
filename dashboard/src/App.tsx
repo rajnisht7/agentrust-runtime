@@ -5,7 +5,7 @@ import { Find, type Searchable } from "./Find";
 import { indexOf, type Committed, type Fact } from "./find";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
-import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
+import { embeddedEvidence, quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
@@ -106,7 +106,15 @@ export function App() {
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
   // `#run=NAME` opens a run straight away (`agentrust <agent>` opens the page so).
   const [selected, setSelected] = useState<string | null>(() => (SERVED ? runInLink(location.hash) : null));
-  const [opened, setOpened] = useState<RunData | null>(null);
+  // An exported evidence page opens on the run it carries.
+  const [opened, setOpened] = useState<RunData | null>(() => {
+    try {
+      const found = embeddedEvidence(document);
+      return found ? readFile(found.name, found.value) : null;
+    } catch {
+      return null;
+    }
+  });
   // Each file opened is a new run: its view starts over at "Verifying", so the
   // last run's status is never shown for it.
   const [openCount, setOpenCount] = useState(0);

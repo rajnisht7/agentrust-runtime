@@ -808,3 +808,49 @@ def test_a_run_that_does_not_verify_is_not_compared(page: Any, two: pathlib.Path
         assert page.get_by_test_id("compare-figures").count() == 0
     finally:
         stop()
+
+
+# ── Evidence export ──────────────────────────────────────────────────────────
+
+
+def test_a_run_exports_as_a_page_that_verifies_offline_and_as_json(
+        page: Any, two: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    import json
+    import re
+
+    second = sorted(d.name for d in two.iterdir() if d.is_dir())[1]
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + f"/#run={second}")
+        state, _ = _status(page, second)
+        page.get_by_test_id("export-open").click()
+        with page.expect_download() as got:
+            page.get_by_test_id("export-html").click()
+        html = tmp_path / got.value.suggested_filename
+        got.value.save_as(html)
+        page.get_by_test_id("export-open").click()
+        with page.expect_download() as got:
+            page.get_by_test_id("export-json").click()
+        data = json.loads(got.value.path().read_text())
+    finally:
+        stop()
+    assert html.name == f"{second}-evidence.html"
+    assert data["run"] == second and data["blocks"] and data["contract"]
+    assert data["figures"]["toolCalls"] == 2 and data["figures"]["refused"] == 1
+    assert data["export"] == "agentrust-incidents/experimental-v1" and "answers" in data
+    # Opened from disk, with no service: the run, verified again here.
+    offline = page.context.new_page()
+    offline.goto(html.as_uri())
+    box = offline.get_by_test_id("run-view").get_by_test_id("status")
+    sync_api.expect(box).not_to_have_text(re.compile("Verifying"), timeout=20000)
+    assert box.get_attribute("data-state") == state
+    assert "AgenTrust evidence" in offline.title()
+    # A copy whose run was edited does not verify.
+    text = html.read_text()
+    edited = tmp_path / "edited.html"
+    edited.write_text(text.replace('"admin.delete"', '"admin.dele7e"', 1))
+    assert edited.read_text() != text
+    offline.goto(edited.as_uri())
+    box = offline.get_by_test_id("run-view").get_by_test_id("status")
+    sync_api.expect(box).to_have_attribute("data-state", "failed", timeout=20000)
+    assert page.problems == []
