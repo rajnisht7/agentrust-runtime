@@ -854,3 +854,41 @@ def test_a_run_exports_as_a_page_that_verifies_offline_and_as_json(
     box = offline.get_by_test_id("run-view").get_by_test_id("status")
     sync_api.expect(box).to_have_attribute("data-state", "failed", timeout=20000)
     assert page.problems == []
+
+
+# ── Searching a run's steps ──────────────────────────────────────────────────
+
+
+def test_the_steps_tab_searches_and_filters_as_the_list_does(page: Any, two: pathlib.Path) -> None:
+    second = sorted(d.name for d in two.iterdir() if d.is_dir())[1]
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + f"/#run={second}")
+        _status(page, second)
+        view = page.get_by_test_id("run-view")
+        steps = view.get_by_test_id("steps")
+        search = view.get_by_test_id("steps-search")
+        search.fill("admin.delete")
+        found = view.get_by_test_id("steps-found")
+        sync_api.expect(found).to_be_visible()
+        rows = steps.get_by_role("button")
+        sync_api.expect(rows.first).to_contain_text("admin.delete")
+        for text in rows.all_inner_texts():
+            assert "admin.delete" in text
+        assert found.inner_text() == f"{rows.count()} shown"
+        search.fill("")
+        # Each filter shows as many steps as the list view's does.
+        options = view.get_by_test_id("steps-filter").locator("option")
+        wanted = {o.get_attribute("value"): int(o.inner_text().rsplit("(", 1)[1].rstrip(")"))
+                  for o in options.all()}
+        assert wanted["problems"] >= 1 and wanted["tool"] >= 2
+        view.get_by_test_id("steps-filter").select_option("problems")
+        sync_api.expect(found).to_have_text(f"{wanted['problems']} shown")
+        view.get_by_test_id("view-list").click()
+        listed = view.get_by_test_id("list")
+        for kind in ("problems", "tool"):
+            listed.get_by_test_id(f"list-filter-{kind}").click()
+            sync_api.expect(listed.get_by_test_id("list-block")).to_have_count(wanted[kind])
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []

@@ -13,7 +13,7 @@ import { unsignedWords } from "./PasskeysPanel";
 import { foldRepeats } from "./repeats";
 import { keepsReview, loadReviews, MARK_WORD, reviewCounts, saveReview, type Mark, type Review,
          type ReviewFilter, type Reviews } from "./reviews";
-import { sinceStart } from "./list";
+import { FILTER_WORD, shows, sinceStart, stepItem, type Filter } from "./list";
 import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
          type Session, type Stop } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
@@ -31,6 +31,7 @@ import {
   describe,
   evidencePage,
   exportIncidents,
+  failedBlock,
   fields,
   verify,
   askedBy,
@@ -394,7 +395,24 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const stepText = (r: Row) => "node" in r
     ? (details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks) : "";
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
+  // Searching the steps, and which kind they show: the list view's rules.
+  const [stepQuery, setStepQuery] = useState("");
+  const [stepFilter, setStepFilter] = useState<Filter>("all");
+  const stepSearching = stepFilter !== "all" || Boolean(stepQuery.trim());
+  const stepWords = (r: Row) => ("node" in r
+    ? `${r.node.block.edge} ${r.node.block.kind.replaceAll("_", " ")} ${String(r.node.block.body?.tool ?? "")} ${
+      stepText(r)} ${r.node.reasons.map((x) => x.name).join(" ")}`
+    : "ask" in r ? `approve ${r.ask.tool} ${r.ask.agent ?? ""}` : `choose a way ${r.ways.paths.map((w) => w.title).join(" ")}`);
+  const stepCounts = useMemo(() => {
+    const c = Object.fromEntries(FILTERS.map((f) => [f, 0])) as Record<Filter, number>;
+    for (const r of rows) for (const f of FILTERS) if (shows(stepItem(r), f, "", "", failedNode)) c[f] += 1;
+    return c;
+  }, [rows]);
   const stepItems = useMemo((): StepItem[] => {
+    if (stepSearching) {
+      return rows.filter((r) => shows(stepItem(r), stepFilter, stepQuery, stepWords(r), failedNode))
+        .map((row) => ({ row, inGroup: false }));
+    }
     const segments = analysis?.open ? rows.map((one) => ({ one }))
       : foldRepeats(rows, (r) => ("node" in r && !r.node.missing && !r.node.reasons.length
         ? `${r.node.block.edge}\u0000${stepText(r)}` : null),
@@ -406,7 +424,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       return [{ group: key, runs: s.repeat, open },
               ...(open ? s.repeat.flat().map((row) => ({ row, inGroup: true })) : [])];
     });
-  }, [rows, openGroups, details, context, blocks, analysis]); // eslint-disable-line react-hooks/exhaustive-deps -- stepText reads these
+  }, [rows, openGroups, details, context, blocks, analysis, stepSearching, stepFilter, stepQuery]); // eslint-disable-line react-hooks/exhaustive-deps -- stepText reads these
   // A step chosen inside a folded group (from the graph, the brief or a link) opens it.
   useEffect(() => {
     if (!selected) return;
@@ -569,8 +587,20 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
               {tab === "steps" ? (
                 <>
-                  <span>in signed-link order</span>
-                  <label className="ml-auto">
+                  <span className="shrink-0">in signed-link order</span>
+                  <input type="search" value={stepQuery} onChange={(e) => setStepQuery(e.target.value)}
+                         placeholder="Search the steps" aria-label="Search the steps" data-testid="steps-search"
+                         className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-1.5 py-0.5 text-xs text-neutral-900 dark:border-neutral-700 dark:text-neutral-100" />
+                  <select value={stepFilter} onChange={(e) => setStepFilter(e.target.value as Filter)}
+                          aria-label="Which steps" data-testid="steps-filter"
+                          className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 text-xs dark:border-neutral-700">
+                    {FILTERS.map((f) => (
+                      <option key={f} value={f} disabled={f !== "all" && stepCounts[f] === 0}>
+                        {FILTER_WORD[f]} ({stepCounts[f]})</option>))}
+                  </select>
+                  {stepSearching && (
+                    <span className="shrink-0" data-testid="steps-found">{stepItems.length} shown</span>)}
+                  <label className="shrink-0">
                     <input type="checkbox" checked={heartbeats} onChange={(e) => setHeartbeats(e.target.checked)} />{" "}
                     heartbeats
                   </label>
@@ -1468,6 +1498,8 @@ export function waitingAside(verified: Verified, asks: readonly Ask[]): Verified
   return { ...verified, incidents };
 }
 export type Row = { node: Node } | { ask: Ask } | { ways: Ways };
+const FILTERS: readonly Filter[] = ["all", "problems", "signals", "waiting", "model", "tool", "approval", "handoff", "machine"];
+const failedNode = (n: Node) => failedBlock(n.block);
 const rowKey = (r: Row) => ("ask" in r ? `ask:${r.ask.id}` : "ways" in r ? `ways:${r.ways.id}` : r.node.digest);
 /** A step as listed: a row (inside an opened group, or not), or a folded group of repeats. */
 type StepItem = { row: Row; inGroup: boolean } | { group: string; runs: Row[][]; open: boolean };

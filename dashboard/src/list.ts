@@ -332,3 +332,16 @@ export function unitsOf(items: readonly Item[], fold: boolean): Unit[] {
   flush();
   return units;
 }
+
+/** The filters a step list offers, with the words for each. */
+export const FILTER_WORD: Record<Filter, string> = {
+  all: "all steps", problems: "problems", signals: "with signals", waiting: "needs you", model: "model",
+  tool: "tools", approval: "approvals", handoff: "hand-offs", machine: "machine",
+};
+
+/** A step row of the Steps tab (a block, an action held, or ways to choose) as
+ * the list's item, so the two lists show the same steps under a filter. */
+export function stepItem(row: { node: Node } | { ask: unknown } | { ways: unknown }): Item {
+  if ("node" in row) return { type: "block", key: row.node.digest, node: row.node } as unknown as Item;
+  return ("ask" in row ? { type: "ask", key: "ask", ask: row.ask } : { type: "ways", key: "ways", ways: row.ways }) as unknown as Item;
+}
