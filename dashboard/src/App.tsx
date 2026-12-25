@@ -1,4 +1,4 @@
-import { linkTo, runInLink } from "./link";
+import { linkTo, linkToPage, pageInLink, runInLink, type Page } from "./link";
 import { answersOf, type Answer } from "./answers";
 import { Answers } from "./Answers";
 import { Find, type Searchable } from "./Find";
@@ -122,11 +122,14 @@ export function App() {
   const signedIn = useSignedIn();
   const [controlsOpen, setControlsOpen] = useState(false);
   // Your answers across runs, as a page of its own (in place of the home page).
-  const [answersOpen, setAnswersOpen] = useState(false);
+  const [answersOpen, setAnswersOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "answers");
   // Searching every run (a page of its own too), from the run list's search.
-  const [findOpen, setFindOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "find");
   // Two runs side by side: the run it was opened from, and the one chosen.
-  const [compare, setCompare] = useState<{ a: string; b: string | null } | null>(null);
+  const [compare, setCompare] = useState<{ a: string; b: string | null } | null>(() => {
+    const page = SERVED ? pageInLink(location.hash) : null;
+    return page?.kind === "compare" ? { a: page.a, b: page.b } : null;
+  });
   const [helpOpen, setHelpOpen] = useState(false);
   // Your passkeys: how many are set up (null: not known), and their panel.
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
@@ -150,25 +153,45 @@ export function App() {
   const { run: live, asks, ways } = useLiveRun(opened ? null : selected);
   const checked = useCheckedRuns(runs);
 
+  // Each page has its own link: the browser's Back and Forward move between them.
+  const show = useCallback((page: Page) => {
+    setOpened(null);
+    setSelected(page.kind === "run" ? page.run : null);
+    setFindOpen(page.kind === "find");
+    if (page.kind === "find" && page.query) setQuery(page.query);
+    setAnswersOpen(page.kind === "answers");
+    setCompare(page.kind === "compare" ? { a: page.a, b: page.b } : null);
+  }, []);
+  /** Go to *page*: a new entry in the browser's history (*replace*: in place of this one). */
+  const go = useCallback((page: Page, replace = false) => {
+    if (SERVED) {
+      const link = linkToPage(page) || location.pathname + location.search;
+      const here = page.kind === "run" ? runInLink(location.hash) === page.run : location.hash === linkToPage(page);
+      if (!here) (replace ? history.replaceState : history.pushState).call(history, null, "", link);
+    }
+    show(page);
+  }, [show]);
   useEffect(() => {
     if (!SERVED) return;
     const follow = () => {
-      const name = runInLink(location.hash);
-      if (name) {
-        setOpened(null);
-        setSelected(name);
-      }
+      const page = pageInLink(location.hash);
+      if (page) show(page);
     };
     window.addEventListener("hashchange", follow);
-    return () => window.removeEventListener("hashchange", follow);
-  }, []);
+    window.addEventListener("popstate", follow);
+    return () => {
+      window.removeEventListener("hashchange", follow);
+      window.removeEventListener("popstate", follow);
+    };
+  }, [show]);
 
   // The link names the run shown, so the address can be shared; the run's view
   // adds the step, the tab and the view. (Going home clears it, on the click:
   // a link that arrives as the page loads is never cleared before it is read.)
   useEffect(() => {
     if (!SERVED || opened || selected === null) return;
-    if (runInLink(location.hash) !== selected) history.replaceState(null, "", `#run=${encodeURIComponent(selected)}`);
+    // A run chosen in the page is a new entry in the browser's history.
+    if (runInLink(location.hash) !== selected) history.pushState(null, "", `#run=${encodeURIComponent(selected)}`);
   }, [selected, opened]);
 
   useEffect(() => {
@@ -301,13 +324,7 @@ export function App() {
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
           <div className="flex items-center gap-2">
             <button type="button" data-testid="home-open"
-                    onClick={() => {
-                      setOpened(null);
-                      setSelected(null);
-                      setAnswersOpen(false);
-                      setFindOpen(false);
-                      if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
-                    }}
+                    onClick={() => go({ kind: "home" })}
                     className="min-w-0 flex-1 truncate text-left text-sm font-semibold hover:text-violet-700 dark:hover:text-violet-300"
                     title="Home: what needs you, what is running, what went wrong">
               <h1 className="inline">AgenTrust runs</h1>
@@ -340,6 +357,13 @@ export function App() {
                 className="flex-1 rounded-md border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
                 Controls
               </button>)}
+            {SERVED && (
+              <button onClick={() => go({ kind: "answers" })} data-testid="answers-open" aria-pressed={answersOpen}
+                title="Approval history: every action you allowed or denied, across runs"
+                className={`flex-1 rounded-md border px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:hover:bg-neutral-900 ${answersOpen
+                  ? "border-violet-500 text-violet-800 dark:text-violet-300" : "border-neutral-300 dark:border-neutral-700"}`}>
+                Approvals
+              </button>)}
           </div>
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
           {signedIn === false && (
@@ -371,22 +395,12 @@ export function App() {
                 <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
                        data-testid="runs-search" aria-label="Search the runs"
                        onKeyDown={(e) => {
-                         if (e.key === "Enter" && query.trim().length >= 2) {
-                           setOpened(null);
-                           setSelected(null);
-                           setFindOpen(true);
-                           if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
-                         }
+                         if (e.key === "Enter" && query.trim().length >= 2) go({ kind: "find", query: query.trim() });
                        }}
                        className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-white px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900" />
                 <button type="button" data-testid="find-open-page"
                         title="Search inside every run: tools, signals, answers, commands, files, addresses (Enter)"
-                        onClick={() => {
-                          setOpened(null);
-                          setSelected(null);
-                          setFindOpen(true);
-                          if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
-                        }}
+                        onClick={() => go({ kind: "find", query: query.trim() })}
                         className="shrink-0 rounded-md border border-neutral-300 px-2 text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
                   Inside runs</button>
               </div>
@@ -507,40 +521,36 @@ export function App() {
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
                      quiet={v.served ? quietOf(v.run.name) : null}
-                     onCompare={v.served ? () => {
-                       setCompare({ a: v.run.name, b: null });
-                       setOpened(null);
-                       setSelected(null);
-                     } : undefined} />
+                     onCompare={v.served ? () => go({ kind: "compare", a: v.run.name, b: null }) : undefined} />
           </div>
         )) : SERVED && compare ? (
           <Compare runs={(runs ?? []).map((r) => r.name)} a={compare.a} b={compare.b} titleOf={titleFor}
-                   onPick={(b) => setCompare({ ...compare, b })}
-                   onBack={() => { setSelected(compare.a); setCompare(null); }}
+                   onPick={(b) => go({ kind: "compare", a: compare.a, b }, true)}
+                   onBack={() => go({ kind: "run", run: compare.a })}
                    onOpen={(run, step) => {
-                     setCompare(null);
-                     location.hash = linkTo({ run, step, tab: null, view: null });
+                     history.pushState(null, "", linkTo({ run, step, tab: null, view: null }));
+                     show({ kind: "run", run });
                    }} />
         ) : SERVED && findOpen ? (
-          <Find runs={searchable} initial={query} onBack={() => setFindOpen(false)}
+          <Find runs={searchable} initial={query} onBack={() => go({ kind: "home" })}
                 left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
                         failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
                 onOpen={(run, step) => {
-                  setFindOpen(false);
-                  location.hash = linkTo({ run, step, tab: null, view: null });
+                  history.pushState(null, "", linkTo({ run, step, tab: null, view: null }));
+                  show({ kind: "run", run });
                 }} />
         ) : SERVED && answersOpen ? (
           <Answers answers={allAnswers} titleOf={titleFor} now={wall}
                    left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
                            failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
-                   onBack={() => setAnswersOpen(false)}
+                   onBack={() => go({ kind: "home" })}
                    onOpen={(a) => {
-                     setAnswersOpen(false);
-                     location.hash = linkTo({ run: a.run, step: a.step, tab: null, view: null });
+                     history.pushState(null, "", linkTo({ run: a.run, step: a.step, tab: null, view: null }));
+                     show({ kind: "run", run: a.run });
                    }} />
         ) : SERVED ? (
           <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
-                given={allAnswers.length} onAnswers={() => setAnswersOpen(true)}
+                given={allAnswers.length} onAnswers={() => go({ kind: "answers" })}
                 usage={allUsage} answers={allAnswers}
                 onOpen={(name) => {
                   setOpened(null);

@@ -53,8 +53,21 @@ def test_a_run_in_time_rows_bars_and_choosing(page: Any, setup: dict[str, Any]) 
         refused = tools.filter(
             has=page.locator("xpath=self::*[contains(@class,'ring-red-600')]"))
         assert refused.count() == 1
-        assert "admin.delete: deny" in (refused.get_attribute("title") or "")
-        assert timeline.locator("[data-kind=model]").count() == 1
+        assert "admin.delete: deny" in (refused.get_attribute("aria-label") or "")
+        assert refused.get_attribute("data-tone") == "denied"
+        assert timeline.locator("[data-testid=timeline-span][data-kind=model]").count() == 1
+        # Each row says how many and how long; under the chart, where the time went.
+        totals = timeline.get_by_test_id("timeline-lane-total").all_inner_texts()
+        assert totals[0].endswith("steps") and totals[2].startswith("2 · ")
+        split = timeline.get_by_test_id("timeline-split")
+        assert split.locator("[data-kind=tool]").count() == 1 and "%" in split.inner_text()
+        # Hovering a bar says what it is.
+        tools.first.hover()
+        card = page.get_by_test_id("timeline-card")
+        sync_api.expect(card).to_contain_text("weather.get: allow")
+        sync_api.expect(card).to_contain_text("at +")
+        page.mouse.move(5, 5)
+        sync_api.expect(card).to_have_count(0)
         # A bar chosen opens its step.
         tools.first.click()
         sync_api.expect(page.get_by_test_id("detail")).to_contain_text("weather.get: allow")
@@ -70,6 +83,14 @@ def test_a_run_in_time_rows_bars_and_choosing(page: Any, setup: dict[str, Any]) 
         for _ in range(4):
             page.get_by_test_id("timeline-zoom-in").click()
         assert scroll.evaluate("el => el.scrollWidth") > before * 1.5
+        # Dragging the empty chart moves along the run.
+        scroll.evaluate("el => { el.scrollLeft = 0; }")
+        box = scroll.bounding_box()
+        page.mouse.move(box["x"] + box["width"] - 40, box["y"] + box["height"] - 20)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] - 340, box["y"] + box["height"] - 20, steps=5)
+        page.mouse.up()
+        assert scroll.evaluate("el => el.scrollLeft") > 200
         page.get_by_test_id("timeline-fit").click()
         assert scroll.evaluate("el => el.scrollWidth - el.clientWidth") <= 2
         page.get_by_test_id("view-graph").click()
@@ -91,7 +112,7 @@ def test_a_question_grows_on_your_row_and_is_answered_from_it(page: Any,
         waiting = page.locator("[data-testid=timeline-span][data-open=true]")
         sync_api.expect(waiting).to_have_count(1, timeout=20000)
         assert waiting.get_attribute("data-kind") == "wait"
-        assert "waiting for you" in (waiting.get_attribute("title") or "")
+        assert "waiting for you" in (waiting.get_attribute("aria-label") or "")
         you = page.locator("[data-testid=timeline-lane][data-lane=you]")
         sync_api.expect(you).to_be_visible()
         first = waiting.bounding_box()["width"]
@@ -104,7 +125,7 @@ def test_a_question_grows_on_your_row_and_is_answered_from_it(page: Any,
         answered = page.locator("[data-testid=timeline-lane][data-lane=you]")
         sync_api.expect(answered).to_be_visible()
         done = page.locator("[data-testid=timeline-span][data-kind=wait]")
-        assert "allowed by" in (done.first.get_attribute("title") or "")
+        assert "allowed by" in (done.first.get_attribute("aria-label") or "")
     finally:
         process.kill()
         stop()

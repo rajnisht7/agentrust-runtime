@@ -42,7 +42,7 @@ export function Answers({ answers, titleOf, left, onOpen, onBack, now }: {
       <div className="mx-auto max-w-5xl px-6 py-6">
         <button type="button" onClick={onBack} data-testid="answers-back"
                 className="mb-2 text-sm text-violet-700 hover:underline dark:text-violet-300">← Home</button>
-        <h2 className="text-xl font-semibold">Your answers</h2>
+        <h2 className="text-xl font-semibold">Approval history</h2>
         <p className="mt-0.5 text-sm text-neutral-500" data-testid="answers-summary">
           {answers.length
             ? `${answers.length} across your runs: ${count("allowed")} allowed, ${count("denied")} denied, `

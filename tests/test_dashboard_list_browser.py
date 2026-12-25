@@ -656,3 +656,38 @@ def test_a_run_replays_step_by_step_in_each_view(page: Any, recorded: pathlib.Pa
     finally:
         stop()
     assert page.problems == []
+
+
+def test_menus_and_popovers_close_on_a_click_elsewhere_or_escape(
+        page: Any, recorded: pathlib.Path) -> None:  # noqa: F811 - the fixture
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        title = page.get_by_test_id("run-view").get_by_role("heading").first
+        for opener, shown in (("export-open", "export-menu"), ("legend-open", "legend")):
+            for close in ("click", "Escape"):
+                page.get_by_test_id(opener).click()
+                sync_api.expect(page.get_by_test_id(shown)).to_be_visible()
+                if close == "click":
+                    title.click()
+                else:
+                    page.keyboard.press("Escape")
+                sync_api.expect(page.get_by_test_id(shown)).to_have_count(0)
+        # A click inside leaves it open.
+        page.get_by_test_id("export-open").click()
+        page.get_by_test_id("export-menu").locator("span").first.click()
+        sync_api.expect(page.get_by_test_id("export-menu")).to_be_visible()
+        page.keyboard.press("Escape")
+        page.get_by_test_id("view-list").click()
+        for close in ("click", "Escape"):
+            page.get_by_test_id("list-legend-open").click()
+            sync_api.expect(page.get_by_test_id("list-legend")).to_be_visible()
+            if close == "click":
+                title.click()
+            else:
+                page.keyboard.press("Escape")
+            sync_api.expect(page.get_by_test_id("list-legend")).to_have_count(0)
+    finally:
+        stop()
+    assert page.problems == []

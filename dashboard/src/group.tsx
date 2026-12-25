@@ -9,7 +9,7 @@ import {
   type Analysis, type Block, type Link, type Node, type Quiet, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
-import { Detail, DetailsNote, Divider, InfoBox, LayoutButtons, usePanelHeight } from "./RunView";
+import { Detail, DetailsNote, Divider, InfoBox, usePanelHeight } from "./RunView";
 import { ReplayBar } from "./Replay";
 import { useReplay } from "./replay";
 
@@ -302,7 +302,6 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
       </div>
       <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
         <Divider height={panelHeight} setHeight={setPanelHeight} />
-        <LayoutButtons height={panelHeight} setHeight={setPanelHeight} />
       </div>
       <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">
         <ol className="flex-[3] overflow-y-auto border-r border-neutral-200 text-xs dark:border-neutral-800"

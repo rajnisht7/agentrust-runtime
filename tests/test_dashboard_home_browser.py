@@ -197,25 +197,32 @@ def test_a_link_opens_the_step_tab_and_view_and_follows_them(page: Any, two: pat
     assert page.problems == []
 
 
-def test_the_height_is_shared_in_one_click_and_the_banner_explains_on_request(
+def test_the_panel_drags_freely_and_the_banner_explains_on_request(
         page: Any, two: pathlib.Path) -> None:
     url, stop = serve(create_app(two))
     try:
         page.goto(url + "/")
         page.get_by_test_id("run-row").first.get_by_role("button").last.click()
         _status(page)
-        panel = page.get_by_test_id("panel")
-        page.get_by_test_id("layout-graph").click()
-        graph = page.get_by_test_id("layout-graph")
-        panel_button = page.get_by_test_id("layout-panel")
-        sync_api.expect(graph).to_have_attribute("aria-pressed", "true")
-        small = panel.bounding_box()["height"]
-        page.get_by_test_id("layout-panel").click()
-        sync_api.expect(panel_button).to_have_attribute("aria-pressed", "true")
-        large = panel.bounding_box()["height"]
-        page.get_by_test_id("layout-split").click()
-        half = panel.bounding_box()["height"]
-        assert small == 120 and small < half < large, (small, half, large)
+        panel = page.get_by_test_id("run-view").get_by_test_id("panel")
+        bar = page.get_by_test_id("run-view").get_by_test_id("divider")
+        assert page.get_by_test_id("layout-graph").count() == 0  # no preset buttons
+
+        def drag_to(y: float) -> None:
+            box = bar.bounding_box()
+            page.mouse.move(box["x"] + 60, box["y"] + box["height"] / 2)
+            page.mouse.down()
+            page.mouse.move(box["x"] + 60, y, steps=6)
+            page.mouse.up()
+
+        # Down to nothing: the divider stays, just above the bottom.
+        drag_to(page.viewport_size["height"] + 50)
+        assert panel.bounding_box()["height"] < 1
+        divider = bar.bounding_box()
+        assert divider["y"] + divider["height"] <= page.viewport_size["height"] + 1
+        # And back up: as high as before, no higher than the window allows.
+        drag_to(0)
+        assert panel.bounding_box()["height"] == page.viewport_size["height"] - 200
         # The banner: one line; its explanation on request, and remembered.
         assert page.get_by_test_id("trust-explain").count() == 0
         page.get_by_test_id("trust-why").click()
@@ -889,6 +896,59 @@ def test_the_steps_tab_searches_and_filters_as_the_list_does(page: Any, two: pat
         for kind in ("problems", "tool"):
             listed.get_by_test_id(f"list-filter-{kind}").click()
             sync_api.expect(listed.get_by_test_id("list-block")).to_have_count(wanted[kind])
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []
+
+
+# ── Back and Forward ─────────────────────────────────────────────────────────
+
+
+def test_back_and_forward_move_between_the_pages(page: Any, two: pathlib.Path) -> None:
+    first, second = sorted(d.name for d in two.iterdir() if d.is_dir())
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
+        page.get_by_test_id("home-run").filter(has_text="").first.click()
+        _status(page)
+        shown = page.evaluate("location.hash")
+        assert shown.startswith("#run=")
+        page.get_by_test_id("compare-open").click()
+        compare = page.get_by_test_id("compare")
+        sync_api.expect(compare).to_be_visible()
+        other = second if first in shown else first
+        compare.get_by_test_id("compare-pick").select_option(other)
+        sync_api.expect(compare.get_by_test_id("compare-part")).to_be_visible(timeout=20000)
+        assert "&with=" in page.evaluate("location.hash")
+        compare.get_by_test_id("compare-part-open").last.click()
+        sync_api.expect(page.get_by_test_id("detail")).to_be_visible(timeout=10000)
+        # Back: the comparison as it was, B still chosen; again: the run; again: home.
+        page.go_back()
+        sync_api.expect(page.get_by_test_id("compare-figures")).to_be_visible(timeout=20000)
+        assert page.get_by_test_id("compare-pick").input_value() == other
+        page.go_back()
+        sync_api.expect(page.get_by_test_id("run-view")).to_be_visible()
+        assert page.evaluate("location.hash").startswith(shown.split("&")[0])
+        page.go_back()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
+        page.go_forward()
+        sync_api.expect(page.get_by_test_id("run-view")).to_be_visible()
+        # Searching, then a hit, then Back: the search as it was.
+        page.get_by_test_id("runs-search").fill("weather")
+        page.get_by_test_id("runs-search").press("Enter")
+        find = page.get_by_test_id("find")
+        sync_api.expect(find.get_by_test_id("find-hit").first).to_be_visible(timeout=15000)
+        find.get_by_test_id("find-open").first.click()
+        sync_api.expect(page.get_by_test_id("run-view")).to_be_visible()
+        page.go_back()
+        sync_api.expect(page.get_by_test_id("find-input")).to_have_value("weather")
+        # The approval history has its own link too.
+        page.get_by_test_id("home-open").click()
+        page.get_by_test_id("home-answers").click()
+        assert page.evaluate("location.hash") == "#answers"
+        page.go_back()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
     finally:
         stop()
     assert [p for p in page.problems if "404" not in p] == []

@@ -19,6 +19,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { describe, failedBlock, NO_ANSWER, type Analysis, type Link, type Node } from "./model";
 import { plainGroups } from "./signals";
+import { useDismiss } from "./dismiss";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -203,6 +204,8 @@ function useLegendOpen(): [boolean, (open: boolean) => void] {
 
 function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels: (v: boolean) => void }) {
   const [open, setOpen] = useLegendOpen();
+  const box = useRef<HTMLDivElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), [setOpen]), box);
   const line = (stroke: string, dash?: string) => (
     <svg width="24" height="8" aria-hidden><line x1="0" y1="4" x2="24" y2="4" stroke={stroke} strokeWidth="2.5"
       strokeDasharray={dash} /></svg>
@@ -222,7 +225,7 @@ function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels:
   }
   return (
     <div className="rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
-         data-testid="legend">
+         data-testid="legend" ref={box}>
       {/* The same header as the folded button: clicking it again folds it. */}
       <button onClick={() => setOpen(false)} data-testid="legend-close" aria-expanded="true"
               className="mb-1 flex w-full items-center gap-1 border-b border-neutral-200 pb-1 text-left dark:border-neutral-800"

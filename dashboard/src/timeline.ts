@@ -19,6 +19,10 @@ export interface Span {
   end: number;
   kind: SpanKind;
   label: string;
+  /** A few words for inside the bar: the model, the tool, your answer. */
+  short: string;
+  /** What came of it, when not the usual: refused or denied, or failed (no answer, an error). */
+  tone?: "denied" | "failed";
   /** A question still waiting (its end is now). */
   open?: boolean;
   /** The worst reason on its blocks: a hard rule (or record problem), or only info. */
@@ -68,8 +72,9 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
     switch (n.block.kind) {
       case "model_call": {
         const took = n.block.t?.duration_ms;
+        const model = String(body.model ?? "");
         spans.push({ ...base, start: t - (typeof took === "number" ? took : 0), end: t, kind: "model",
-                     label: `model ${String(body.model ?? "")}` });
+                     label: `model ${model}`, short: model.split("/").pop() ?? model });
         break;
       }
       case "tool_call": {
@@ -77,9 +82,12 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
         const done = result ? at(result) : null;
         if (result) merged.add(result.digest);
         const tool = String(body.tool ?? "");
+        const status = result ? String(result.block.body?.status ?? "") : "";
         spans.push({ ...base, start: t, end: done !== null && done >= t ? done : t, kind: "tool",
-                     flagged: flagOf(n, result),
-                     label: `${tool}: ${String(body.decision ?? "")}${result ? `, ${String(result.block.body?.status ?? "")}` : ""}` });
+                     flagged: flagOf(n, result), short: tool,
+                     ...(body.decision === "deny" ? { tone: "denied" as const }
+                       : status && status !== "ok" ? { tone: "failed" as const } : {}),
+                     label: `${tool}: ${String(body.decision ?? "")}${result ? `, ${status}` : ""}` });
         break;
       }
       case "approval": {
@@ -89,10 +97,13 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
         const decided = body.decision === "approved" ? "allowed" : "denied";
         if (from !== null && from <= t && !NOT_A_PERSON.has(approver)) {
           spans.push({ ...base, lane: YOU, start: from, end: t, kind: "wait",
+                       short: approver === "timeout" ? "no answer" : decided,
+                       ...(approver === "timeout" ? { tone: "failed" as const } : decided === "denied" ? { tone: "denied" as const } : {}),
                        label: approver === "timeout" ? `${String(body.tool ?? "")}: no one answered`
                          : `${String(body.tool ?? "")}: ${decided} by ${approver}` });
         } else {
-          spans.push({ ...base, start: t, end: t, kind: "point", label: `${String(body.tool ?? "")}: ${decided}` });
+          spans.push({ ...base, start: t, end: t, kind: "point", short: decided,
+                       label: `${String(body.tool ?? "")}: ${decided}` });
         }
         break;
       }
@@ -100,7 +111,7 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
         const listed = byDigest.get(String(body.alternatives ?? ""));
         const from = listed ? at(listed) : null;
         spans.push({ ...base, lane: from !== null && from <= t ? YOU : edge, start: from !== null && from <= t ? from : t,
-                     end: t, kind: "choose",
+                     end: t, kind: "choose", short: body.decision === "chosen" ? `way ${String(body.index)}` : "declined",
                      label: body.decision === "chosen" ? `way ${String(body.index)} chosen` : "ways declined" });
         break;
       }
@@ -109,14 +120,16 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
         const done = result ? at(result) : null;
         if (result) merged.add(result.digest);
         spans.push({ ...base, start: t, end: done !== null && done >= t ? done : t, kind: "handoff",
-                     flagged: flagOf(n, result), label: `hand-off to ${String(body.agent ?? "another agent")}` });
+                     flagged: flagOf(n, result), short: String(body.agent ?? "agent"),
+                     label: `hand-off to ${String(body.agent ?? "another agent")}` });
         break;
       }
       case "activity":
-        spans.push({ ...base, start: t, end: t, kind: "machine", label: "on the machine" });
+        spans.push({ ...base, start: t, end: t, kind: "machine", label: "on the machine", short: "machine" });
         break;
       default:
-        spans.push({ ...base, start: t, end: t, kind: "point", label: n.block.kind.replaceAll("_", " ") });
+        spans.push({ ...base, start: t, end: t, kind: "point", label: n.block.kind.replaceAll("_", " "),
+                     short: n.block.kind.replaceAll("_", " ") });
     }
   }
   // A live run's questions: waiting from the call that asked until now.
@@ -126,14 +139,14 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
       const from = asked ? at(asked) : null;
       if (from === null || from > now) continue;
       spans.push({ key: `ask:${a.id}`, select: `ask:${a.id}`, lane: YOU, start: from, end: now, kind: "wait",
-                   label: `${a.tool}: waiting for you`, open: true, flagged: null });
+                   label: `${a.tool}: waiting for you`, short: "waiting", open: true, flagged: null });
     }
     for (const w of ways) {
       const listed = w.alternatives ? byDigest.get(w.alternatives) : undefined;
       const from = listed ? at(listed) : null;
       if (from === null || from > now) continue;
       spans.push({ key: `ways:${w.id}`, select: `ways:${w.id}`, lane: YOU, start: from, end: now, kind: "choose",
-                   label: "ways: waiting for your choice", open: true, flagged: null });
+                   label: "ways: waiting for your choice", short: "choose", open: true, flagged: null });
     }
   }
   const order = [...new Set(nodes.filter((n) => !n.missing).map((n) => n.block.edge))];
@@ -154,4 +167,35 @@ export function tickStep(spanMs: number, pixels: number): number {
   const steps = [100, 250, 500, 1000, 2000, 5000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000,
                  600_000, 900_000, 1_800_000, 3_600_000];
   return steps.find((s) => s >= wanted) ?? steps[steps.length - 1] as number;
+}
+
+/** How long the spans cover, overlaps counted once (ms). */
+export function covered(spans: readonly Pick<Span, "start" | "end">[]): number {
+  const sorted = [...spans].filter((s) => s.end > s.start).sort((a, b) => a.start - b.start);
+  let total = 0;
+  let from = -Infinity;
+  let to = -Infinity;
+  for (const s of sorted) {
+    if (s.start > to) {
+      if (to > from) total += to - from;
+      from = s.start;
+      to = s.end;
+    } else if (s.end > to) {
+      to = s.end;
+    }
+  }
+  if (to > from) total += to - from;
+  return total;
+}
+
+/** Where a timeline's time went: each kind's time (overlaps within a kind
+ * counted once), and the time nothing was running. */
+export function timeShares(line: Pick<Timeline, "spans" | "start" | "end">): {
+  kind: SpanKind; ms: number; count: number;
+}[] {
+  const kinds: SpanKind[] = ["model", "tool", "wait", "choose", "handoff"];
+  return kinds.map((kind) => {
+    const of = line.spans.filter((s) => s.kind === kind);
+    return { kind, ms: covered(of), count: of.length };
+  }).filter((k) => k.count > 0);
 }

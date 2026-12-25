@@ -4,6 +4,15 @@
   color-scheme: light dark;
 }
 
+/* The dashboard fills the window and scrolls inside its own panes: the window
+   itself never scrolls, so nothing positioned inside a pane (a screen-reader
+   label, a tooltip) can stretch it and add a second scrollbar. */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+
 body {
   @apply bg-white text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100;
   font-family: ui-sans-serif, system-ui, sans-serif;

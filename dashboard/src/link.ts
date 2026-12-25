@@ -64,3 +64,57 @@ export function linkTo(place: Place): string {
   if (place.replay) parts.push("replay=1");
   return `#${parts.join("&")}`;
 }
+
+/** The page a link opens: home, a run, searching every run, your answers, or
+ * two runs compared. Each page has its own link, so the browser's Back and
+ * Forward move between them. */
+export type Page =
+  | { kind: "home" }
+  | { kind: "run"; run: string }
+  | { kind: "find"; query: string }
+  | { kind: "answers" }
+  | { kind: "compare"; a: string; b: string | null };
+
+function part(value: string): string | null {
+  try {
+    const decoded = decodeURIComponent(value);
+    return decoded && !decoded.includes("/") ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The page *hash* names (null: none this page knows; the home page for none at all). */
+export function pageInLink(hash: string): Page | null {
+  if (hash === "" || hash === "#") return { kind: "home" };
+  const run = runInLink(hash);
+  if (run) return { kind: "run", run };
+  if (hash === "#answers") return { kind: "answers" };
+  if (hash === "#find") return { kind: "find", query: "" };
+  if (hash.startsWith("#find=")) {
+    try {
+      return { kind: "find", query: decodeURIComponent(hash.slice(6)) };
+    } catch {
+      return null;
+    }
+  }
+  const compare = /^#compare=([^&]+)(?:&with=([^&]+))?$/.exec(hash);
+  if (compare) {
+    const a = part(compare[1] as string);
+    const b = compare[2] === undefined ? null : part(compare[2]);
+    if (a && (compare[2] === undefined || b)) return { kind: "compare", a, b };
+  }
+  return null;
+}
+
+/** The link to *page* ("" for the home page). */
+export function linkToPage(page: Page): string {
+  switch (page.kind) {
+    case "home": return "";
+    case "run": return `#run=${encodeURIComponent(page.run)}`;
+    case "answers": return "#answers";
+    case "find": return page.query ? `#find=${encodeURIComponent(page.query)}` : "#find";
+    case "compare":
+      return `#compare=${encodeURIComponent(page.a)}${page.b ? `&with=${encodeURIComponent(page.b)}` : ""}`;
+  }
+}

@@ -8,6 +8,7 @@ import {
 import { describe, failedBlock, type Analysis, type Node } from "./model";
 import { plainGroups } from "./signals";
 import { foldRepeats } from "./repeats";
+import { useDismiss } from "./dismiss";
 
 const NO_ASKS: readonly Ask[] = [];
 /** A step that failed or ended badly, as the graph marks it. */
@@ -741,8 +742,10 @@ export function ViewSwitch({ current, onSwitch }: { current: View; onSwitch: (vi
 /** What the list's marks mean, folded into a button. */
 function ListLegend() {
   const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), box);
   return (
-    <div className="relative">
+    <div className="relative" ref={box}>
       <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open}
               data-testid={open ? "list-legend-close" : "list-legend-open"}
               className="rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"

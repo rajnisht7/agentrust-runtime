@@ -46,7 +46,7 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
     .sort((a, b) => (startedMs(b.name) ?? 0) - (startedMs(a.name) ?? 0));
   const answers = waiting.reduce((n, r) => n + r.facts.waiting, 0);
   return (
-    <div className="h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="home">
+    <div className="relative h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="home">
       <div className="mx-auto max-w-5xl px-6 py-6">
         {missing && (
           <p className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
@@ -62,7 +62,7 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
           <Tile label="Problems" value={problems.length} tone={problems.length ? "bad" : "muted"} hint="Hard rules fired, failed checks or truncated records" />
           <Tile label="Verified" value={verified.length} tone="good" hint="Finished runs whose record verifies" />
           <Tile label="All runs" value={runs.length} tone="muted" hint="Runs in this dashboard's folder, sub-runs included" />
-          <Tile label="Your answers" value={given} tone="muted" onClick={onAnswers} testId="home-answers"
+          <Tile label="Approval history" value={given} tone="muted" onClick={onAnswers} testId="home-answers"
                 hint="Everything you allowed or denied, across your runs: open the list" />
         </div>
 

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { contractSections } from "./contract";
@@ -54,6 +54,7 @@ import { ReplayBar } from "./Replay";
 import { useReplay } from "./replay";
 import { answersOf } from "./answers";
 import { figuresOf } from "./compare";
+import { useDismiss } from "./dismiss";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 /** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
@@ -559,7 +560,6 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       </div>
       <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
         <Divider height={panelHeight} setHeight={setPanelHeight} />
-        <LayoutButtons height={panelHeight} setHeight={setPanelHeight} />
       </div>
       <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">
         <section className="flex min-w-0 flex-[3] flex-col border-r border-neutral-200 dark:border-neutral-800">
@@ -800,14 +800,16 @@ export function InfoBox({ at, node, context, agent }: {
 const PANEL_KEY = "agentrust.panelHeight";
 const TRUST_KEY = "agentrust.trustWhy";
 const PANEL_DEFAULT = 288;
-const PANEL_MIN = 120;
+/** The panel can be dragged down to nothing: its divider stays, just above the bottom. */
+const PANEL_MIN = 0;
 
 /** The height of the panel below the graph, as this viewer last left it. Kept in
  * this browser only; without storage it starts at the default. */
 export function usePanelHeight(): [number, (height: number) => void] {
   const [height, setHeight] = useState(() => {
     try {
-      const saved = Number(localStorage.getItem(PANEL_KEY));
+      const kept = localStorage.getItem(PANEL_KEY);
+      const saved = kept === null || kept === "" ? NaN : Number(kept);
       return Number.isFinite(saved) && saved >= PANEL_MIN ? saved : PANEL_DEFAULT;
     } catch {
       return PANEL_DEFAULT;
@@ -853,32 +855,6 @@ function RunBrief({ figures, onGo }: { figures: readonly Figure[]; onGo: (go: Go
         </span>
       ))}
     </section>
-  );
-}
-
-export function LayoutButtons({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
-  const most = () => Math.round(window.innerHeight - 200);
-  const half = () => Math.round(Math.max(PANEL_MIN, (window.innerHeight - 160) / 2));
-  const presets: [string, string, () => number, string][] = [
-    ["layout-graph", "Most of the height to the graph", () => PANEL_MIN, "M3 3h14v10H3zM3 15h14v2H3z"],
-    ["layout-split", "Half each", half, "M3 3h14v6H3zM3 11h14v6H3z"],
-    ["layout-panel", "Most of the height to the panel", most, "M3 3h14v2H3zM3 7h14v10H3z"],
-  ];
-  return (
-    <div className="flex shrink-0 items-center gap-0.5 px-1.5" role="group" aria-label="Share the height">
-      <span className="mr-1 text-[11px] text-neutral-500">height</span>
-      {presets.map(([id, title, to, d]) => {
-        const on = Math.abs(height - to()) < 8;
-        return (
-          <button key={id} type="button" data-testid={id} title={title} aria-label={title} aria-pressed={on}
-                  onClick={() => setHeight(to())}
-                  className={`rounded p-0.5 ${on ? "bg-neutral-200 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
-                    : "text-neutral-500 hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-neutral-900"}`}>
-            <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden><path d={d} /></svg>
-          </button>
-        );
-      })}
-    </div>
   );
 }
 
@@ -2028,6 +2004,8 @@ function ReasonBadges({ reasons, code = false }: { reasons: readonly Reason[]; c
  * which whoever opens it recomputes. */
 function ExportMenu({ run, verified }: { run: RunData; verified: Verified }) {
   const [open, setOpen] = useState(false);
+  const box = useRef<HTMLSpanElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), box);
   const [problem, setProblem] = useState<string | null>(null);
   const evidence = () => exportIncidents(run, verified, {
     exported_by: "the AgenTrust dashboard: figures, answers and incidents as this browser read them; "
@@ -2044,7 +2022,7 @@ function ExportMenu({ run, verified }: { run: RunData; verified: Verified }) {
   };
   const base = run.name.replace(/\.json$/, "");
   return (
-    <span className="relative">
+    <span className="relative" ref={box}>
       <HeaderButton onClick={() => setOpen((v) => !v)} testId="export-open" label="Export the run"
         title={run.finished ? "Save the run as evidence: a page that verifies it offline, or JSON"
                             : "Available once the run has ended"}>

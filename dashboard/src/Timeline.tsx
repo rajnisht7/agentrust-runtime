@@ -3,11 +3,11 @@ import type { Ask, Ways } from "./asks";
 import { took } from "./list";
 import { AGENT_SEP } from "./Graph";
 import type { Analysis } from "./model";
-import { tickStep, timelineOf, YOU, type Span, type SpanKind } from "./timeline";
+import { covered, tickStep, timelineOf, timeShares, YOU, type Span, type SpanKind } from "./timeline";
 
-const ROW = 36;
+const ROW = 40;
 const NO_FADE: ReadonlySet<string> = new Set();
-const LABELS = 128;
+const LABELS = 150;
 const KIND: Record<SpanKind, { bar: string; word: string }> = {
   model: { bar: "bg-blue-500/80 border-blue-700", word: "model call" },
   tool: { bar: "bg-violet-500/80 border-violet-700", word: "tool run" },
@@ -97,6 +97,16 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
     const x = xOf(chosen.start);
     if (x < el.scrollLeft + LABELS || x > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = x - el.clientWidth / 2;
   }, [selected]); // eslint-disable-line react-hooks/exhaustive-deps -- on a new choice only
+  // Drag the empty chart sideways to move along the run.
+  const dragging = useRef<{ x: number; left: number } | null>(null);
+  const [hover, setHover] = useState<{ span: Span; x: number; y: number } | null>(null);
+  const byDigest = useMemo(() => new Map(analysis.nodes.map((n) => [n.digest, n])), [analysis]);
+  const shares = useMemo(() => timeShares(line), [line]);
+  const busy = useMemo(() => covered(line.spans.filter((s) => s.kind !== "point" && s.kind !== "machine")), [line]);
+  const laneTotals = useMemo(() => new Map(line.lanes.map((lane) => {
+    const of = line.spans.filter((s) => s.lane === lane);
+    return [lane, { count: of.length, ms: covered(of) }];
+  })), [line]);
 
   return (
     <div className="flex h-full flex-col" data-testid="timeline">
@@ -110,7 +120,7 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
                 className="rounded border border-neutral-300 px-1.5 dark:border-neutral-700">+</button>
         <button type="button" onClick={() => setScale(null)} data-testid="timeline-fit" aria-pressed={scale === null}
                 className="rounded border border-neutral-300 px-1.5 dark:border-neutral-700" title="The whole run in the width">Fit</button>
-        <span className="text-neutral-500">Ctrl + wheel zooms</span>
+        <span className="text-neutral-500">Ctrl + wheel zooms, drag to move</span>
         <span className="ml-auto flex flex-wrap items-center gap-2" data-testid="timeline-key">
           {(Object.keys(KIND) as SpanKind[]).filter((k) => line.spans.some((s) => s.kind === k)).map((k) => (
             <span key={k} className="flex items-center gap-1 text-neutral-600 dark:text-neutral-400">
@@ -123,8 +133,20 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
       {line.spans.length === 0 ? (
         <p className="p-6 text-sm text-neutral-500" data-testid="timeline-empty">No step has a time to place it at.</p>
       ) : (
-        <div ref={box} className="relative min-h-0 flex-1 overflow-auto bg-white dark:bg-neutral-950" onWheel={onWheel}
+        <>
+        <div ref={box} className="relative min-h-0 flex-1 cursor-grab overflow-auto bg-white active:cursor-grabbing dark:bg-neutral-950"
+             onWheel={onWheel}
              onScroll={(e) => { const el = e.currentTarget; atEnd.current = el.scrollLeft + el.clientWidth >= el.scrollWidth - 30; }}
+             onPointerDown={(e) => {
+               if ((e.target as HTMLElement).closest("button") || e.button !== 0) return;
+               dragging.current = { x: e.clientX, left: e.currentTarget.scrollLeft };
+               e.currentTarget.setPointerCapture(e.pointerId);
+             }}
+             onPointerMove={(e) => {
+               if (dragging.current) e.currentTarget.scrollLeft = dragging.current.left - (e.clientX - dragging.current.x);
+             }}
+             onPointerUp={() => { dragging.current = null; }}
+             onPointerCancel={() => { dragging.current = null; }}
              data-testid="timeline-scroll">
           <div className="relative" style={{ width: inner, height: 24 + line.lanes.length * ROW }}>
             <div className="sticky top-0 z-10 h-6 border-b border-neutral-200 bg-white/95 dark:border-neutral-800 dark:bg-neutral-950/95"
@@ -138,8 +160,12 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
               <div key={lane} className={`absolute left-0 border-b border-neutral-100 dark:border-neutral-900 ${
                      lane === YOU ? "bg-amber-50/60 dark:bg-amber-950/20" : ""}`}
                    style={{ top: 24 + i * ROW, height: ROW, width: inner }} data-testid="timeline-lane" data-lane={lane}>
-                <span className="sticky left-0 z-[5] flex h-full items-center bg-inherit px-3 text-xs font-medium text-neutral-600 dark:text-neutral-400"
-                      style={{ width: LABELS }} title={lane}>{laneWord(lane)}</span>
+                <span className="sticky left-0 z-[5] flex h-full flex-col justify-center bg-white px-3 leading-tight dark:bg-neutral-950"
+                      style={{ width: LABELS }} title={lane}>
+                  <span className="truncate text-xs font-medium text-neutral-700 dark:text-neutral-300">{laneWord(lane)}</span>
+                  <span className="truncate text-[10px] text-neutral-500" data-testid="timeline-lane-total">
+                    {laneTotal(laneTotals.get(lane))}</span>
+                </span>
               </div>
             ))}
             {ticks.map((t) => (
@@ -149,32 +175,101 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
             {line.spans.map((s) => (
               <SpanMark key={s.key} span={s} x={xOf(s.start)} w={(s.end - s.start) * px}
                         y={24 + line.lanes.indexOf(s.lane) * ROW} selected={selected === s.select} onSelect={onSelect}
-                        later={faded.has(s.select)} />
+                        later={faded.has(s.select)}
+                        onHover={(e) => setHover(e ? { span: s, x: e.clientX, y: e.clientY } : null)} />
             ))}
           </div>
         </div>
+        <TimeSplit shares={shares} total={span} busy={busy} />
+        </>
       )}
+      {hover && <SpanCard span={hover.span} x={hover.x} y={hover.y} start={line.start}
+                          reasons={byDigest.get(hover.span.select)?.reasons.map((r) => r.name) ?? []} />}
     </div>
   );
 }
 
-function SpanMark({ span, x, w, y, selected, onSelect, later = false }: {
+/** A row's total: how many, and their time when they took any ("10 · 4.5 s", "2 steps"). */
+function laneTotal(total: { count: number; ms: number } | undefined): string {
+  const n = total?.count ?? 0;
+  return total && total.ms > 0 ? `${n} · ${took(total.ms)}` : `${n} step${n === 1 ? "" : "s"}`;
+}
+
+const TONE_WORD = { denied: "refused or denied", failed: "no answer, or it failed" } as const;
+
+/** Where the run's time went, under the chart: each kind's share of the run. */
+function TimeSplit({ shares, total, busy }: {
+  shares: readonly { kind: SpanKind; ms: number; count: number }[]; total: number; busy: number;
+}) {
+  const idle = Math.max(0, total - busy);
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-neutral-200 px-3 py-1.5 text-xs dark:border-neutral-800"
+         data-testid="timeline-split" aria-label="Where the time went">
+      <span className="font-semibold text-neutral-700 dark:text-neutral-300">Where the time went</span>
+      {shares.map((s) => (
+        <span key={s.kind} className="flex items-center gap-1" data-testid="timeline-share" data-kind={s.kind}
+              title={`${s.count} ${KIND[s.kind].word}${s.count === 1 ? "" : "s"}, ${took(s.ms) || "0 ms"} (overlaps counted once)`}>
+          <span aria-hidden className={`inline-block h-2.5 w-3 rounded-sm border ${KIND[s.kind].bar}`} />
+          {KIND[s.kind].word} <span className="tabular-nums font-medium">{took(s.ms) || "0 ms"}</span>
+          <span className="tabular-nums text-neutral-500">({Math.round((s.ms / Math.max(total, 1)) * 100)}%)</span>
+        </span>
+      ))}
+      {idle > 0 && (
+        <span className="text-neutral-500" data-testid="timeline-idle" title="No step had a span running: the agent's own work between steps">
+          between steps <span className="tabular-nums">{took(idle)}</span></span>)}
+    </div>
+  );
+}
+
+/** What a span is, on hover: its words, when and how long, and any reason on it. */
+function SpanCard({ span, x, y, start, reasons }: {
+  span: Span; x: number; y: number; start: number; reasons: readonly string[];
+}) {
+  const length = span.end - span.start;
+  const left = Math.min(x + 14, window.innerWidth - 300);
+  return (
+    <div role="tooltip" data-testid="timeline-card"
+         className="pointer-events-none fixed z-50 w-72 rounded-md border border-neutral-200 bg-white px-3 py-2 text-xs shadow-lg dark:border-neutral-700 dark:bg-neutral-900"
+         style={{ left, top: y + 16 }}>
+      <div className="flex items-center gap-1.5 font-semibold">
+        <span aria-hidden className={`inline-block h-2.5 w-3 rounded-sm border ${KIND[span.kind].bar}`} />{KIND[span.kind].word}
+      </div>
+      <div className="mt-0.5 break-words font-mono text-[11px]">{span.label}</div>
+      <div className="mt-1 text-neutral-600 dark:text-neutral-400">
+        at +{took(span.start - start) || "0 ms"}{length > 0 ? `, for ${took(length)}` : ""}{span.open ? ", still waiting" : ""}
+      </div>
+      {span.tone && <div className="text-red-700 dark:text-red-400">{TONE_WORD[span.tone]}</div>}
+      {reasons.length > 0 && <div className="mt-1 text-amber-800 dark:text-amber-300">{reasons.join(" · ")}</div>}
+      <div className="mt-1 text-neutral-500">Click: its details below</div>
+    </div>
+  );
+}
+
+function SpanMark({ span, x, w, y, selected, onSelect, later = false, onHover }: {
   span: Span; x: number; w: number; y: number; selected: boolean; onSelect: (key: string) => void; later?: boolean;
+  onHover?: (e: { clientX: number; clientY: number } | null) => void;
 }) {
   const point = w < 6;
   const length = span.end - span.start;
   const title = `${span.label}${length > 0 ? ` · ${took(length)}` : ""}${span.open ? " (still waiting)" : ""}`;
   return (
-    <button type="button" onClick={() => onSelect(span.select)} title={title} aria-label={title}
+    <button type="button" onClick={() => onSelect(span.select)} aria-label={title}
+            onMouseEnter={(e) => onHover?.(e)} onMouseMove={(e) => onHover?.(e)} onMouseLeave={() => onHover?.(null)}
+            data-tone={span.tone}
             data-testid="timeline-span" data-kind={span.kind} data-select={span.select} data-open={span.open ? "true" : undefined}
             aria-current={selected || undefined} data-later={later || undefined}
-            className={`absolute z-[4] border ${later ? "opacity-15" : ""} ${KIND[span.kind].bar} ${point ? "rounded-full" : "rounded"} ${
+            className={`absolute z-[4] flex items-center overflow-hidden border ${later ? "opacity-15" : ""} ${KIND[span.kind].bar} ${
+              span.tone === "denied" ? "border-2 border-dashed !border-red-600" : span.tone === "failed" ? "border-2 !border-red-600" : ""} ${
+              point ? "rounded-full" : "rounded"} ${
               span.flagged === "hard" ? "ring-2 ring-red-600" : ""} ${selected ? "outline outline-2 outline-offset-1 outline-violet-600" : ""} ${
               span.open ? "animate-pulse" : ""}`}
             style={point ? { left: x - 5, top: y + ROW / 2 - 5, width: 10, height: 10 }
                          : { left: x, top: y + 8, width: Math.max(w, 6), height: ROW - 16 }}>
+      {w >= 40 && !point && (
+        <span className="truncate px-1 text-[10px] font-medium leading-none text-white [text-shadow:0_0_2px_rgb(0_0_0/0.6)]"
+              data-testid="timeline-span-name">{span.short}</span>)}
       {span.flagged === "info" && !point && (
-        <span aria-hidden className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-amber-500" />)}
+        <span aria-hidden className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-amber-500 ring-1 ring-white" />)}
     </button>
   );
 }
