@@ -249,3 +249,49 @@ def test_revoking_restoring_and_allowing_once_are_signed_too(page: Any, setup: d
             process.kill()
         stop()
     assert page.problems == []
+
+
+def test_an_answer_to_a_call_the_watch_held_is_signed_over_its_target(
+        page: Any, tmp_path: pathlib.Path) -> None:
+    from agentrust_trace.behavior import block_digest
+
+    from tests.test_dashboard import BLOCK, NAME, _live_run
+
+    keys = tmp_path / "config" / "agentrust" / passkeys.FILE
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    app = create_app(runs, approvers=keys, poll=0.1)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")
+    try:
+        mine = _set_up_passkey(page, here, app, keys)
+        directory = _live_run(runs)
+        start = {**BLOCK, "kind": "run_start", "body": {}}
+        (directory / "blocks" / "wrapper.jsonl").write_text(json.dumps(start) + "\n")
+        (directory / "contract.json").write_text(json.dumps(
+            {"tier": "quick", "approvals": {"timeout_seconds": 10, "approvers": [mine]}}))
+        path = directory / asks.ASKS
+        asks.create(path)
+        commitment = "hmac-sha256:" + "7" * 64
+        asks.append(path, {"ask": "w1", "edge": "watch", "call": None, "index": None,
+                           "tool": "read", "input": {"target": "/home/me/.ssh/id"},
+                           "held": {"rule": 0, "words": "files matching `~/.ssh/*`",
+                                    "op": "read", "target": "/home/me/.ssh/id"},
+                           "until": time.time() + 300})
+        asks.append(path, {"held_target": "w1", "commitment": commitment})
+        page.goto(f"{here}/#run={NAME}")
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=20000)
+        page.get_by_test_id("ask-allow").first.click()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not [
+                e for e in asks.read(path)[0] if e.get("answer") == "w1"]:
+            time.sleep(0.1)
+        [given] = [e for e in asks.read(path)[0] if e.get("answer") == "w1"]
+        assert given["allow"] is True and set(given) == {"answer", "allow", "nonce", "passkey"}
+        block = {"run_id": block_digest(start), "kind": "held",
+                 "body": {"op": "read", "target": commitment, "decision": "allowed", "rule": 0,
+                          "nonce": given["nonce"], "signed": given["passkey"]}}
+        assert answers.check_signed(block, [mine]) is None  # as the watch edge checks it
+    finally:
+        stop()
+    assert page.problems == []

@@ -29,6 +29,9 @@ export interface Ask {
   edge?: string;
   /** A call the watch holds because it breaks a rule of the run's controls. */
   held?: { rule: number; words: string; op: string; target: string };
+  /** For a call the watch held, in a run that pins passkeys: the commitment the
+   * record makes to its target, which the answer signs. */
+  commitment?: string;
   /** The same action ran before and its reply was lost (cMCP's tool_call block):
    * it may have taken effect already. */
   maybe_done?: string;
@@ -163,7 +166,13 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
-type Signed = [kind: "approval" | "path_choice" | "authority", members: Record<string, unknown>] | null;
+type Signed = [kind: "approval" | "path_choice" | "authority" | "held", members: Record<string, unknown>] | null;
+
+/** What the watch records of a person's answer to a call it held, as they sign it. */
+export function heldMembers(ask: Ask, allow: boolean, nonce: string): Record<string, unknown> {
+  return { op: ask.held?.op, target: ask.commitment, decision: allow ? "allowed" : "refused",
+           rule: ask.held?.rule, nonce };
+}
 
 async function signed(run: string, make: (s: Signing, now: { asks: Ask[]; ways: Ways[] }) =>
   Signed | Promise<Signed>,
@@ -193,6 +202,10 @@ export async function answerAsk(run: string, id: string, allow: boolean, remembe
   let change = false;
   const passkey = await signed(run, async (_s, now) => {
     const ask = now.asks.find((a) => a.id === id);
+    if (ask?.edge === "watch" && ask.held && ask.commitment) {
+      change = true;
+      return ["held", heldMembers(ask, allow, nonce)];
+    }
     if (ask?.authority) {
       change = true;
       return ["authority", await authorityMembers(allow ? (restore ? "restore" : "allow_once") : "keep",

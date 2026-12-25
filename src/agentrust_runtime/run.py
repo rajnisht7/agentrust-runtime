@@ -423,7 +423,8 @@ class RecordedRun:
 
             watch.govern(((n, r.kind, r.pattern, Restriction(r.kind, r.pattern, r.reason).words())
                           for n, r in enumerate(controls.restrict if controls else ())),
-                         directory / asks.ASKS)
+                         directory / asks.ASKS,
+                         approvers=(self._approval_rules or {}).get("approvers", ()))
         if self._gate_rules is not None:
             _write(directory / APPROVALS_RULES, json.dumps(self._gate_rules) + "\n", 0o600)
         if self._controls_kept is not None:
@@ -543,7 +544,7 @@ class RecordedRun:
             content=self.directory / "content" / "watch.jsonl" if self._keep_content else None,
         )
         self._watch_edge = open_edge(context, "watch", ext={ATTESTATION: "none"})
-        watch.open(self._watch_edge, committer_for(context))
+        watch.open(self._watch_edge, committer_for(context), self.run_id)
 
     #: How often the wrapper checks that its edges are still running.
     WATCH_SECONDS = 0.5

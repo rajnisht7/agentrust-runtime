@@ -334,7 +334,9 @@ allowances, cMCP for tools and exceptions, the cA2A edge for agents) takes the
 change only if your passkey signed exactly it, and never the same signed change
 twice. A change the agent writes itself is not taken. A stop is not signed: it
 only takes everything away, and the edges and the wrapper make it. A call the
-watch held is not signed yet.
+watch held (one that breaks a restriction in your controls) is signed too:
+the watch edge checks your answer before the call may go on, as the record
+will commit to its target, so an answer you did not sign never lets it through.
 
 ## Handing tasks to other agents
 

@@ -532,12 +532,19 @@ def _broken(rules: list[dict[str, Any]], found: dict[str, Any]) -> dict[str, Any
 
 class _Asks:
     """The run's answers file (agentrust_runtime.asks, whose format this mirrors):
-    asks appended, answers read as they come."""
+    asks appended, answers read as they come. With *answers_fd* (a run that pins
+    a person's passkeys), answers come only from there, as "<ask> <1|0>" lines:
+    the watch edge passes on those it checked were signed (this file has no
+    means to check a signature)."""
 
-    def __init__(self, path: str | None) -> None:
+    def __init__(self, path: str | None, answers_fd: int | None = None) -> None:
         self.path = path
         self._offset = 0
         self.answers: dict[str, bool] = {}
+        self._answers_fd = answers_fd
+        self._pending = b""
+        if answers_fd is not None:
+            os.set_blocking(answers_fd, False)
 
     def append(self, entry: dict[str, Any]) -> None:
         if self.path is None:
@@ -551,6 +558,9 @@ class _Asks:
                 os.close(fd)
 
     def read(self) -> None:
+        if self._answers_fd is not None:
+            self._checked()
+            return
         if self.path is None:
             return
         try:
@@ -574,6 +584,33 @@ class _Asks:
             if (isinstance(entry, dict) and isinstance(entry.get("answer"), str)
                     and isinstance(entry.get("allow"), bool)):
                 self.answers.setdefault(entry["answer"], entry["allow"])
+
+    def _checked(self) -> None:
+        assert self._answers_fd is not None
+        while True:
+            try:
+                chunk = os.read(self._answers_fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                return
+            if not chunk:
+                break
+            self._pending += chunk
+        complete = self._pending[: self._pending.rfind(b"\n") + 1]
+        self._pending = self._pending[len(complete):]
+        for ask, allow in _checked_lines(complete):
+            self.answers.setdefault(ask, allow)
+
+
+def _checked_lines(data: bytes) -> list[tuple[str, bool]]:
+    """The answers in *data*, "<ask> <1|0>" lines."""
+    out = []
+    for line in data.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in (b"0", b"1"):
+            out.append((parts[0].decode("ascii", "replace"), parts[1] == b"1"))
+    return out
 
 
 def _closed(closed: dict[str, Any], found: dict[str, Any]) -> bool:
@@ -605,7 +642,8 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events,
     poller.register(listener, select.POLLIN)
     rules: list[dict[str, Any]] = list(config.get("rules", []))
     hold = float(config.get("hold_seconds", 10))
-    asks = _Asks(config.get("asks"))
+    fd = config.get("answers_fd")
+    asks = _Asks(config.get("asks"), fd if type(fd) is int else None)
     closed = config.get("closed") or {}
     # Held calls by their ask: (notification id, the event, deadline).
     held: dict[str, tuple[int, dict[str, Any], float]] = {}
@@ -628,7 +666,7 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events,
             answer(nid, given is True)
             asks.append({"closed": ask, "allow": given is True, "by": by})
             events.put({**found, "held": {"decision": "allowed" if given else "refused",
-                                          "by": by, "rule": found.pop("_rule")}})
+                                          "by": by, "rule": found.pop("_rule"), "ask": ask}})
 
     while True:
         ready = poller.poll(200 if held else None)
@@ -684,6 +722,8 @@ def main(config: dict[str, Any], command: list[str]) -> None:
     status, events_fd = int(config["status_fd"]), int(config["events_fd"])
     os.set_inheritable(status, False)
     os.set_inheritable(events_fd, False)
+    if type(config.get("answers_fd")) is int:
+        os.set_inheritable(config["answers_fd"], False)  # the agent gets no answers
     arch = machine()
     if arch is None:
         os.write(2, b"agentrust: the watch does not know this machine's architecture\n")

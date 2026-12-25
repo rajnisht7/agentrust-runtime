@@ -48,6 +48,9 @@ line, only ever appended to:
 - ``{"signed": change, "edge", "kind", "name" | "approval", "by", "block"}``: an
   edge signed an ``authority`` block (``revoke``, ``restore``, ``allow_once``,
   ``keep``).
+- ``{"held_target": id, "commitment"}``: beside a call the watch held (an ask
+  with ``"edge": "watch"``), in a run that pins a person's passkeys, the
+  commitment the record makes to its target, which the person's answer signs.
 - ``{"ask": id, "edge", "authority": {"kind", "name"}, "until"}``: the agent
   needs what was revoked; the edge holds that use. Answered ``{"answer": id,
   "allow": bool}``, with ``"restore": true`` to give it back for the rest of
@@ -127,9 +130,12 @@ def waiting(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]
     answered: set[str] = set()
     closed: set[str] = set()
     refused: dict[str, str] = {}
+    targets: dict[str, str] = {}
     for entry in entries:
         if isinstance(entry.get("ask"), str):
             asked[entry["ask"]] = entry
+        if isinstance(entry.get("held_target"), str) and isinstance(entry.get("commitment"), str):
+            targets.setdefault(entry["held_target"], entry["commitment"])
         if isinstance(entry.get("answer"), str):
             answered.add(entry["answer"])
         if isinstance(entry.get("closed"), str):
@@ -137,7 +143,8 @@ def waiting(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]
         if isinstance(entry.get("unsigned"), str) and entry.get("why") in ("missing", "invalid"):
             answered.discard(entry["unsigned"])
             refused[entry["unsigned"]] = entry["why"]
-    return [{**e, **({"unsigned": refused[ask]} if ask in refused else {})}
+    return [{**e, **({"unsigned": refused[ask]} if ask in refused else {}),
+             **({"commitment": targets[ask]} if ask in targets else {})}
             for ask, e in asked.items()
             if ask not in answered and ask not in closed
             and isinstance(e.get("until"), (int, float)) and e["until"] > now]
@@ -191,8 +198,10 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["restore"] = True
     if again:
         entry["again"] = True
-    if nonce is not None and (passkey is None or "authority" not in open_[ask]):
-        raise ValueError("a nonce goes with a signed answer to a held use of what was revoked")
+    if nonce is not None and (passkey is None or not (
+            "authority" in open_[ask] or open_[ask].get("edge") == "watch")):
+        raise ValueError("a nonce goes with a signed answer to a held use of what was revoked, "
+                         "or to a call the watch held")
     if passkey is not None:
         entry["passkey"] = _passkey(passkey)
     if nonce is not None:

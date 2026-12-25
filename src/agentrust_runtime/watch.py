@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from agentrust_trace.edge import Committer, LiveEdge
 
+from agentrust_runtime import asks as asks_file
 from agentrust_runtime import watch_launcher
 
 #: What run_start names as the mechanism.
@@ -43,6 +44,8 @@ DASHBOARD_CODES = "agentrust-dashboard-codes"
 BATCH = 512
 #: How long a call that breaks a restriction waits for a person before it is refused.
 HOLD_SECONDS = 10.0
+#: Who answers a held call, as the launcher and the record name a person.
+PERSON = "local-user"
 #: A batch is signed this many seconds after its first entry, at the latest.
 BATCH_SECONDS = 2.0
 #: Programs whose ``-c`` argument is a command line.
@@ -127,6 +130,13 @@ class Watch:
         self.closed_paths = [str(p.expanduser().resolve()) for p in closed_paths]
         self._rules: list[dict[str, Any]] = []
         self._asks: pathlib.Path | None = None
+        # With approvers: a person's answers to held calls are checked here and only
+        # then passed to the launcher (_answering), with their signature by ask.
+        self._approvers: list[dict[str, Any]] = []
+        self._run_id = ""
+        self._answers_write: int | None = None
+        self._signatures: dict[str, dict[str, Any]] = {}
+        self._answering: threading.Thread | None = None
         self._edge: LiveEdge | None = None
         self._committer: Committer | None = None
         self._commitments: dict[str, str] = {}
@@ -147,10 +157,14 @@ class Watch:
         self.agent_pid: int | None = None
         self.ended = threading.Event()
 
-    def govern(self, restrict: Iterable[tuple[int, str, str, str]], asks: pathlib.Path) -> None:
+    def govern(self, restrict: Iterable[tuple[int, str, str, str]], asks: pathlib.Path,
+               approvers: Iterable[Mapping[str, Any]] = ()) -> None:
         """Hold each call that breaks a restriction, (rule, kind, pattern, words)
         of the contract's controls, of kind path, host or program, and ask in
-        the run's answers file *asks*, which the agent may not change either."""
+        the run's answers file *asks*, which the agent may not change either.
+        With the contract's *approvers*, a person's answer lets a held call go
+        on only signed by one of them (trace-spec docs/rfcs/signed-answers.md)."""
+        self._approvers = [dict(a) for a in approvers]
         for rule, kind, pattern, words in restrict:
             if kind not in ("path", "host", "program"):
                 continue
@@ -162,9 +176,11 @@ class Watch:
             self._rules.append({"rule": rule, "kind": kind, "pattern": pattern, "words": words})
         self._asks = asks.resolve()
 
-    def open(self, edge: LiveEdge, committer: Committer) -> None:
-        """Sign on *edge*, committing with *committer*, from now on."""
+    def open(self, edge: LiveEdge, committer: Committer, run_id: str = "") -> None:
+        """Sign on *edge*, committing with *committer*, from now on, for run
+        *run_id* (which a person's signed answers name)."""
         self._edge, self._committer = edge, committer
+        self._run_id = run_id
 
     def area_commitment(self, committer: Committer) -> str:
         return committer.bytes(str(self.area).encode("utf-8", "surrogateescape"))
@@ -181,7 +197,12 @@ class Watch:
             parts = urlsplit(env.get(name, ""))
             if parts.hostname in ("127.0.0.1", "localhost") and parts.port:
                 edges.append(f"127.0.0.1:{parts.port}")
-        config = {"status_fd": status_write, "events_fd": events_write,
+        answers: dict[str, int] = {}
+        if self._approvers and self._asks:
+            answers_read, self._answers_write = os.pipe()
+            self._ends.append(answers_read)
+            answers["answers_fd"] = answers_read
+        config = {"status_fd": status_write, "events_fd": events_write, **answers,
                   "home": str(pathlib.Path.home().resolve()), "area": str(self.area),
                   "own": [str(p) for p in self.own],
                   "temp": [env["XDG_RUNTIME_DIR"]] if env.get("XDG_RUNTIME_DIR") else [],
@@ -193,7 +214,7 @@ class Watch:
                   "asks": str(self._asks) if self._asks else None}
         launcher = pathlib.Path(watch_launcher.__file__).resolve()
         argv = [sys.executable, "-I", str(launcher), json.dumps(config), "--", *command]
-        return argv, (events_write, status_write)
+        return argv, (events_write, status_write, *answers.values())
 
     def started(self) -> None:
         """The launcher is running: read what it reports."""
@@ -204,6 +225,64 @@ class Watch:
         self._reader.start()
         self._ticker = threading.Thread(target=self._tick, name="watch-ticker", daemon=True)
         self._ticker.start()
+        if self._answers_write is not None:
+            self._answering = threading.Thread(target=self._answer, name="watch-answers",
+                                               daemon=True)
+            self._answering.start()
+
+    def _answer(self) -> None:
+        """Read the run's answers file: beside each call the launcher held, the
+        commitment the record will make to its target (which the person signs);
+        each answer to one, checked, and passed to the launcher only if it is
+        signed by an approver over exactly it, with a nonce not used before;
+        else said in the file, and the call waits on (to its time limit)."""
+        from agentrust_trace.answers import check_signed
+
+        assert self._asks is not None and self._answers_write is not None
+        offset = 0
+        held: dict[str, dict[str, Any]] = {}
+        nonces: set[str] = set()
+        while not self._done.wait(0.05):
+            try:
+                entries, offset = asks_file.read(self._asks, offset)
+            except OSError:
+                continue
+            for entry in entries:
+                ask = entry.get("ask")
+                if (entry.get("edge") == "watch" and isinstance(ask, str)
+                        and isinstance(entry.get("held"), dict) and ask not in held
+                        and self._committer is not None):
+                    target = self._commit(str(entry["held"].get("target", "")))
+                    held[ask] = {**entry["held"], "commitment": target}
+                    asks_file.append(self._asks, {"held_target": ask, "commitment": target})
+                answered = entry.get("answer")
+                if not (isinstance(answered, str) and answered in held
+                        and isinstance(entry.get("allow"), bool)):
+                    continue
+                found = held[answered]
+                nonce = entry.get("nonce")
+                body = {"op": found.get("op"), "target": found["commitment"],
+                        "decision": "allowed" if entry["allow"] else "refused",
+                        **({"rule": found["rule"]} if type(found.get("rule")) is int else {}),
+                        **({"nonce": nonce} if isinstance(nonce, str) else {}),
+                        **({"signed": entry["passkey"]}
+                           if isinstance(entry.get("passkey"), dict) else {})}
+                if "signed" not in body:
+                    why: str | None = "missing"
+                elif nonce in nonces:
+                    why = "invalid"
+                else:
+                    why = check_signed({"run_id": self._run_id, "kind": "held", "body": body},
+                                       self._approvers)
+                if why is not None:
+                    asks_file.append(self._asks, {"unsigned": answered, "why": why,
+                                                  "edge": "watch"})
+                    continue
+                nonces.add(str(nonce))
+                self._signatures[answered] = {"nonce": nonce, "signed": body["signed"]}
+                with contextlib.suppress(OSError):
+                    os.write(self._answers_write,
+                             f"{answered} {1 if entry['allow'] else 0}\n".encode())
 
     def wait(self) -> int:
         """The agent's return code (negative for a signal), once it has ended:
@@ -247,6 +326,11 @@ class Watch:
         if self._events_read is not None:
             os.close(self._events_read)
             self._events_read = None
+        if self._answering is not None:
+            self._answering.join()
+        if self._answers_write is not None:
+            os.close(self._answers_write)
+            self._answers_write = None
 
     def _read(self) -> None:
         assert self._events_read is not None
@@ -308,9 +392,11 @@ class Watch:
             held = event.get("held")
             if (isinstance(held, dict) and held.get("decision") in ("refused", "allowed")
                     and isinstance(held.get("by"), str)):
+                signature = (self._signatures.get(held["ask"], {})
+                             if held["by"] == PERSON and isinstance(held.get("ask"), str) else {})
                 entry["held"] = {"decision": held["decision"], "by": held["by"],
                                  **({"rule": held["rule"]} if type(held.get("rule")) is int
-                                    else {})}
+                                    else {}), **signature}
             key = tuple(sorted((k, json.dumps(v, sort_keys=True) if isinstance(v, dict) else v)
                                for k, v in entry.items()))
             known = self._batch.get(key)
