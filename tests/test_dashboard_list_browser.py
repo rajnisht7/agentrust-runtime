@@ -366,6 +366,21 @@ def test_a_group_reads_as_one_list_with_each_agent_named(
         assert child.name  # (the child run is in the group shown)
         # The panel below takes more of the height when its divider is dragged.
         _drag_divider(page, group, 100)
+        # The group replays as a run does: every agent's steps, the ones to come faint.
+        group.get_by_test_id("replay-open").click()
+        bar = group.get_by_test_id("replay")
+        bar.get_by_test_id("replay-start").click()
+        where = bar.get_by_test_id("replay-where")
+        total = int(where.inner_text().split(" of ")[1].split()[0])
+        assert total == steps  # the group's blocks, each agent's
+        later = group.locator(".react-flow__node.replay-later")
+        before = later.count()
+        assert before > 0
+        bar.get_by_test_id("replay-next").click()
+        sync_api.expect(where).to_contain_text(f"step 2 of {total}")
+        assert later.count() < before
+        bar.get_by_test_id("replay-close").click()
+        sync_api.expect(later).to_have_count(0)
     finally:
         stop()
     assert page.problems == []

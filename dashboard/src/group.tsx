@@ -10,6 +10,8 @@ import {
 } from "./model";
 import { runNames } from "./naming";
 import { Detail, DetailsNote, Divider, InfoBox, LayoutButtons, usePanelHeight } from "./RunView";
+import { ReplayBar } from "./Replay";
+import { useReplay } from "./replay";
 
 /** One run of a group, drawn as one agent's band of lanes. */
 export interface Band {
@@ -140,6 +142,7 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   const [heartbeats, setHeartbeats] = useState(false);
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [replaying, setReplaying] = useState(false);
   // The group as a graph (the default) or as a list, top to bottom.
   const [display, setDisplay] = useState<View>("graph");
   const [panelHeight, setPanelHeight] = usePanelHeight();
@@ -219,6 +222,8 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
     }
     return (details && context && summary(block, context)) || describe(block, [...drawn.signed.values()]);
   }, [drawn, details, tasks, context, bandOf]);
+  // Replaying the group, as a run is replayed: the step it is at is the step chosen.
+  const replay = useReplay(drawn?.analysis ?? null, selected, setSelected, replaying);
   if (!drawn) return <p className="p-6 text-sm text-neutral-500" data-testid="group-view">Verifying the group…</p>;
   const { analysis, bands } = drawn;
   const node = analysis.nodes.find((n) => n.digest === selected) ?? null;
@@ -237,9 +242,17 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
           <h2 className="text-sm font-semibold">{bands.length} agents' runs, as one flow</h2>
           <span className="text-xs" data-testid="group-verdict">{verdict}</span>
           {hardWords && <span className="text-xs font-semibold text-red-700 dark:text-red-400" data-testid="group-hard">{hardWords}</span>}
+          {replay.order.length > 1 && (
+            <button onClick={() => {
+              if (replaying) { setReplaying(false); replay.setPlaying(false); return; }
+              setReplaying(true); replay.to(0); replay.setPlaying(true);
+            }} data-testid="replay-open" title="Replay the group step by step, as the edges' clocks put them"
+              className="ml-auto rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
+              {replaying ? "Stop replay" : "▶ Replay"}
+            </button>)}
           <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
             title="Hover over a block to see what it did, from the signed record and the content kept with it"
-            className={`ml-auto rounded border px-2 py-1 text-xs ${details
+            className={`${replay.order.length > 1 ? "" : "ml-auto "}rounded border px-2 py-1 text-xs ${details
               ? "border-violet-600 bg-violet-600 text-white" : "border-neutral-300 dark:border-neutral-700"}`}>
             Details {details ? "on" : "off"}
           </button>
@@ -266,19 +279,24 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
           ))}
         </ol>
       </header>
+      {replaying && replay.order.length > 0 && (
+        <ReplayBar order={replay.order} at={replay.at} onAt={replay.to} playing={replay.playing}
+                   onPlaying={replay.setPlaying} speed={replay.speed} onSpeed={replay.setSpeed}
+                   onClose={() => { setReplaying(false); replay.setPlaying(false); }} />)}
       {details && <DetailsNote kept={kept} available />}
       <div className="min-h-0 flex-1">
         {display === "graph" ? (
         <Graph analysis={analysis} selected={selected} highlight={false} onSelect={setSelected}
-               fitKey={heartbeats ? "all" : "no-heartbeats"} opening textOf={stepText}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} opening textOf={stepText} faded={replay.faded}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
         ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={false} onSelect={setSelected} textOf={stepText}
+                 faded={replay.faded}
                  onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                  corner={<ViewSwitch current="list" onSwitch={setDisplay} />} />
         ) : (
-        <Timeline analysis={analysis} selected={selected} onSelect={setSelected}
+        <Timeline analysis={analysis} selected={selected} onSelect={setSelected} faded={replay.faded}
                   corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
         )}
       </div>

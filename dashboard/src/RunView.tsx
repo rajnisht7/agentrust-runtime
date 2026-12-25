@@ -50,7 +50,7 @@ import {
   quietWords,
 } from "./model";
 import { ReplayBar } from "./Replay";
-import { delayAfter, notYet, replayOrder, type Speed } from "./replay";
+import { useReplay } from "./replay";
 import { answersOf } from "./answers";
 import { figuresOf } from "./compare";
 
@@ -424,34 +424,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     if (fresh && (selected === null || (selected.startsWith("ask:") && !selectedAsk))) setSelected(`ways:${fresh.id}`);
   }, [ways, selected, selectedAsk]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
-  // Replaying the run: the step it is at is the step chosen (a click, the bar or a
-  // link moves it); playing or not, how fast.
-  const order = useMemo(() => (analysis ? replayOrder(analysis) : []), [analysis]);
-  const [playing, setPlaying] = useState(false);
-  const [speed, setSpeed] = useState<Speed>(4);
-  const replayIndex = useMemo(() => new Map(order.map((m, i) => [m.digest, i])), [order]);
-  // A question or a list of ways chosen is no step: the replay stays where it was.
-  const lastAt = useRef(0);
-  const chosenAt = selected !== null ? replayIndex.get(selected) : undefined;
-  if (chosenAt !== undefined) lastAt.current = chosenAt;
-  const replayAt = Math.min(chosenAt ?? lastAt.current, Math.max(0, order.length - 1));
-  const replayTo = (i: number) => {
-    const m = order[i];
-    if (m) setSelected(m.digest);
-  };
-  useEffect(() => {
-    if (!replaying || !playing) return;
-    if (replayAt >= order.length - 1) {
-      setPlaying(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      const m = order[replayAt + 1];
-      if (m) setSelected(m.digest);
-    }, delayAfter(order, replayAt, speed));
-    return () => clearTimeout(timer);
-  }, [replaying, playing, replayAt, order, speed]);
-  const faded = useMemo(() => (replaying ? notYet(order, replayAt) : NO_FADE), [replaying, order, replayAt]);
+  // Replaying the run: the step it is at is the step chosen.
+  const { order, at: replayAt, to: replayTo, playing, setPlaying, speed, setSpeed, faded } =
+    useReplay(analysis, selected, setSelected, replaying);
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
     if (analysis && !withCmcp && CMCP_TABS.includes(tab)) setTab("steps");
@@ -1465,7 +1440,6 @@ function VirtualList<T>({ items, render, keyOf, selected, testId, follow = false
 
 const NO_KEYS: readonly string[] = [];
 const NO_ASKS: readonly Ask[] = [];
-const NO_FADE: ReadonlySet<string> = new Set();
 const NO_RELATED: readonly Related[] = [];
 
 /** The command the run started, when its kept content matches run_start's commitment. */

@@ -1,6 +1,7 @@
 // Replaying a run: its steps in the order the edges' clocks put them, and how
 // long to wait before the next one at a speed.
 
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Analysis } from "./model";
 
 /** A step of the replay: the block's digest and when it was observed (ms), if signed. */
@@ -43,3 +44,35 @@ export function delayAfter(order: readonly Moment[], i: number, speed: Speed): n
 export function notYet(order: readonly Moment[], i: number): ReadonlySet<string> {
   return new Set(order.slice(i + 1).map((m) => m.digest));
 }
+
+/** A view's replay: the step it is at is the step chosen (*selected*, moved by a
+ * click, the bar or a link); playing or not, how fast. *on* says whether it is
+ * replaying. A question or a list of ways chosen is no step: it stays put. */
+export function useReplay(analysis: Pick<Analysis, "nodes"> | null, selected: string | null,
+                          setSelected: (digest: string) => void, on: boolean) {
+  const order = useMemo(() => (analysis ? replayOrder(analysis) : []), [analysis]);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<Speed>(4);
+  const index = useMemo(() => new Map(order.map((m, i) => [m.digest, i])), [order]);
+  const last = useRef(0);
+  const chosen = selected !== null ? index.get(selected) : undefined;
+  if (chosen !== undefined) last.current = chosen;
+  const at = Math.min(chosen ?? last.current, Math.max(0, order.length - 1));
+  const to = useCallback((i: number) => {
+    const m = order[i];
+    if (m) setSelected(m.digest);
+  }, [order, setSelected]);
+  useEffect(() => {
+    if (!on || !playing) return;
+    if (at >= order.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    const timer = setTimeout(() => to(at + 1), delayAfter(order, at, speed));
+    return () => clearTimeout(timer);
+  }, [on, playing, at, order, speed, to]);
+  const faded = useMemo(() => (on ? notYet(order, at) : NO_FADE), [on, order, at]);
+  return { order, at, to, playing, setPlaying, speed, setSpeed, faded };
+}
+
+const NO_FADE: ReadonlySet<string> = new Set();
