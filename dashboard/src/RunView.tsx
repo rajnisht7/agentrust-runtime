@@ -743,7 +743,7 @@ const PANEL_MIN = 120;
 
 /** The height of the panel below the graph, as this viewer last left it. Kept in
  * this browser only; without storage it starts at the default. */
-function usePanelHeight(): [number, (height: number) => void] {
+export function usePanelHeight(): [number, (height: number) => void] {
   const [height, setHeight] = useState(() => {
     try {
       const saved = Number(localStorage.getItem(PANEL_KEY));
@@ -795,7 +795,7 @@ function RunBrief({ figures, onGo }: { figures: readonly Figure[]; onGo: (go: Go
   );
 }
 
-function LayoutButtons({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
+export function LayoutButtons({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
   const most = () => Math.round(window.innerHeight - 200);
   const half = () => Math.round(Math.max(PANEL_MIN, (window.innerHeight - 160) / 2));
   const presets: [string, string, () => number, string][] = [
@@ -822,12 +822,12 @@ function LayoutButtons({ height, setHeight }: { height: number; setHeight: (heig
 }
 
 /** Drag to share the height between the graph and the panel. */
-function Divider({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
+export function Divider({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
   const clamp = (value: number) => Math.round(Math.min(Math.max(value, PANEL_MIN), window.innerHeight - 200));
   return (
     <div role="separator" aria-orientation="horizontal" aria-label="Resize the panel" tabIndex={0}
-      aria-valuenow={height} data-testid="divider"
-      className="h-5 min-w-0 flex-1 cursor-row-resize hover:bg-violet-200 dark:hover:bg-violet-900"
+      aria-valuenow={height} data-testid="divider" title="Drag to resize (or the arrow keys)"
+      className="group flex h-5 min-w-0 flex-1 cursor-row-resize touch-none items-center justify-center hover:bg-violet-200 dark:hover:bg-violet-900"
       onPointerDown={(e) => {
         const start = e.clientY;
         const from = height;
@@ -846,7 +846,10 @@ function Divider({ height, setHeight }: { height: number; setHeight: (height: nu
       onKeyDown={(e) => {
         if (e.key === "ArrowUp") setHeight(clamp(height + 24));
         if (e.key === "ArrowDown") setHeight(clamp(height - 24));
-      }} />
+      }}>
+      <span aria-hidden data-testid="divider-grip"
+            className="block h-1 w-12 rounded-full bg-neutral-400 group-hover:bg-violet-600 dark:bg-neutral-600" />
+    </div>
   );
 }
 

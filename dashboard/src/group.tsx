@@ -9,7 +9,7 @@ import {
   type Analysis, type Block, type Link, type Node, type Quiet, type RunData, type Status, type Verified,
 } from "./model";
 import { runNames } from "./naming";
-import { Detail, DetailsNote, InfoBox } from "./RunView";
+import { Detail, DetailsNote, Divider, InfoBox, LayoutButtons, usePanelHeight } from "./RunView";
 
 /** One run of a group, drawn as one agent's band of lanes. */
 export interface Band {
@@ -142,6 +142,7 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   const [selected, setSelected] = useState<string | null>(null);
   // The group as a graph (the default) or as a list, top to bottom.
   const [display, setDisplay] = useState<View>("graph");
+  const [panelHeight, setPanelHeight] = usePanelHeight();
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
@@ -281,7 +282,11 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
                   corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
         )}
       </div>
-      <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
+      <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
+        <Divider height={panelHeight} setHeight={setPanelHeight} />
+        <LayoutButtons height={panelHeight} setHeight={setPanelHeight} />
+      </div>
+      <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">
         <ol className="flex-[3] overflow-y-auto border-r border-neutral-200 text-xs dark:border-neutral-800"
             data-testid="group-steps">
           {analysis.nodes.filter((n) => !n.missing).map((n) => {

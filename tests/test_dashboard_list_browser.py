@@ -364,6 +364,8 @@ def test_a_group_reads_as_one_list_with_each_agent_named(
         group.get_by_test_id("view-graph").click()
         sync_api.expect(group.get_by_test_id("graph")).to_be_visible()
         assert child.name  # (the child run is in the group shown)
+        # The panel below takes more of the height when its divider is dragged.
+        _drag_divider(page, group, 100)
     finally:
         stop()
     assert page.problems == []
@@ -552,6 +554,35 @@ def test_search_filters_folding_keys_and_the_next_problem(page: Any, denied: pat
         sync_api.expect(turns.first).to_have_attribute("data-folded", "false")
         page.keyboard.press("/")
         assert page.evaluate("document.activeElement.dataset.testid") == "list-search"
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def _drag_divider(page: Any, view: Any, by: int) -> None:
+    """Drag the divider above *view*'s panel up by *by* pixels; it grows that much."""
+    before = view.get_by_test_id("panel").bounding_box()["height"]
+    bar = view.get_by_test_id("divider").bounding_box()
+    page.mouse.move(bar["x"] + 40, bar["y"] + bar["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(bar["x"] + 40, bar["y"] + bar["height"] / 2 - by, steps=5)
+    page.mouse.up()
+    after = view.get_by_test_id("panel").bounding_box()["height"]
+    assert abs(after - before - by) <= 10, (before, after)
+
+
+@pytest.mark.parametrize("view", ["graph", "list", "timeline"])
+def test_the_panel_below_a_run_is_resized_by_dragging_in_each_view(
+        page: Any, recorded: pathlib.Path, view: str) -> None:  # noqa: F811 - the fixture
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        if view != "graph":
+            page.get_by_test_id(f"view-{view}").click()
+        shown = page.get_by_test_id("run-view")
+        _drag_divider(page, shown, 120)
+        _drag_divider(page, shown, -80)  # and back down
     finally:
         stop()
     assert page.problems == []
