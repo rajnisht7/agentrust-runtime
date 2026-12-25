@@ -81,11 +81,15 @@ def test_the_graph_is_the_default_and_the_switch_sits_under_its_legend(
         _below(page, "legend", "view-list")  # and under the open one
         _to_list(page)
         assert page.get_by_test_id("graph").count() == 0
-        _below(page, "list-legend-open", "view-graph")
+        # In the list, the switch back sits beside its key, in the toolbar.
+        key = page.get_by_test_id("list-legend-open").bounding_box()
+        back = page.get_by_test_id("view-graph").bounding_box()
+        assert key and back and back["x"] >= key["x"] + key["width"] - 1, (key, back)
         page.get_by_test_id("list-legend-open").click()
         legend = page.get_by_test_id("list-legend")
         sync_api.expect(legend).to_contain_text("derived (same content)")
-        _below(page, "list-legend", "view-graph")
+        page.get_by_test_id("list-legend-close").click()
+        sync_api.expect(legend).to_have_count(0)
         page.get_by_test_id("view-graph").click()
         sync_api.expect(page.get_by_test_id("graph")).to_be_visible()
         assert page.get_by_test_id("list").count() == 0
@@ -182,7 +186,7 @@ def test_a_held_action_is_explored_from_the_list_and_what_never_ran_is_listed(
                                                                              timeout=15000)
         never = listed.get_by_test_id("list-never")
         sync_api.expect(never).to_have_count(2, timeout=10000)
-        texts = never.all_inner_texts()
+        texts = never.all_text_contents()
         assert any("weather_get (denied)" in t for t in texts), texts
         assert any("way 1" in t and "way 0" not in t for t in texts), texts
         # A turn for each model call, as many as the graph has.
@@ -213,8 +217,27 @@ def test_a_held_action_is_allowed_from_the_list(page: Any, setup: dict[str, Any]
         _open_run(page, url, directory.name)
         listed = _to_list(page)
         sync_api.expect(listed.get_by_test_id("list-ask")).to_be_visible(timeout=10000)
+        # Still running: said so, and not a missing end (no problem for it).
+        sync_api.expect(listed.get_by_test_id("list-running")).to_be_visible()
+        assert listed.get_by_test_id("list-open-end").count() == 0
+        # The watch's batches fold into one line, which opens on a click.
+        machine = listed.get_by_test_id("list-machine").first
+        sync_api.expect(machine).to_contain_text("batches")
+        inside = listed.get_by_test_id("list-block").filter(has_text="on the machine")
+        assert inside.count() == 0
+        machine.click()
+        assert inside.count() >= 2
+        machine.click()
+        sync_api.expect(inside).to_have_count(0)
+        # Filtered to the machine, each batch is listed on its own.
+        listed.get_by_test_id("list-filter-machine").click()
+        assert listed.get_by_test_id("list-machine").count() == 0 and inside.count() >= 2
+        listed.get_by_test_id("list-filter-all").click()
         listed.get_by_test_id("list-ask-allow").click()
         assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("status")).not_to_have_attribute("data-state", "live",
+                                                                             timeout=15000)
+        sync_api.expect(listed.get_by_test_id("list-running")).to_have_count(0)
         answered = [e for e in asks.read(directory / asks.ASKS)[0] if "answer" in e]
         assert [e["allow"] for e in answered] == [True]
     finally:
@@ -298,7 +321,8 @@ def test_a_group_reads_as_one_list_with_each_agent_named(
         text = listed.inner_text()
         assert "workload:parent" in text and "worker" in text
         # The flows between the agents, as the graph's lines name them.
-        ties = " ".join(listed.get_by_test_id("list-tie").all_inner_texts())
+        # (textContent: a row out of view is not drawn, so it has no innerText)
+        ties = " ".join(listed.get_by_test_id("list-tie").all_text_contents())
         for words in ("hands to another agent", "handed over", "handed back", "answer returned"):
             assert words in ties, (words, ties)
         group.get_by_test_id("details").click()
@@ -405,8 +429,10 @@ def test_a_long_live_run_follows_and_brings_a_question_and_a_chosen_step_into_vi
         scroll = listed.get_by_test_id("list-scroll")
         assert scroll.evaluate("el => el.scrollHeight > el.clientHeight")  # longer than the list
         sync_api.expect(listed.get_by_test_id("list-block").last).to_be_in_viewport()  # following
-        # Reading from the top: the question to answer comes into view all the same.
+        # Reading from the top: new steps wait behind a pill, and the question to
+        # answer comes into view all the same.
         scroll.evaluate("el => { el.scrollTop = 0; }")
+        sync_api.expect(listed.get_by_test_id("list-latest")).to_be_visible(timeout=30000)
         ask = listed.get_by_test_id("list-ask")
         sync_api.expect(ask).to_be_visible(timeout=30000)
         sync_api.expect(ask).to_be_in_viewport()
@@ -422,6 +448,77 @@ def test_a_long_live_run_follows_and_brings_a_question_and_a_chosen_step_into_vi
         chosen = listed.locator("[data-testid=list-block][aria-current=true]")
         sync_api.expect(chosen).to_be_in_viewport()
         assert scroll.evaluate("el => el.scrollTop") > 0
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_search_filters_folding_keys_and_the_next_problem(page: Any, denied: pathlib.Path) -> None:
+    url, stop = serve(create_app(denied.parent))
+    try:
+        _open_run(page, url, denied.name)
+        _status(page)
+        listed = _to_list(page)
+        rows = listed.get_by_test_id("list-block")
+        every = rows.count()
+        # Search: only the steps that say it; nothing for words no step says.
+        listed.get_by_test_id("list-search").fill("admin.delete")
+        sync_api.expect(rows).to_have_count(1)
+        assert "admin.delete" in rows.first.inner_text()
+        listed.get_by_test_id("list-search").fill("no step says this")
+        sync_api.expect(listed.get_by_test_id("list-empty")).to_be_visible()
+        listed.get_by_test_id("list-search").fill("")
+        sync_api.expect(rows).to_have_count(every)
+        # Filters, with their counts: problems are the hard ones only.
+        problems = listed.get_by_test_id("list-filter-problems")
+        assert problems.inner_text().split()[-1] == "1"
+        problems.click()
+        sync_api.expect(rows).to_have_count(1)
+        assert "admin.delete: deny" in rows.first.inner_text()
+        listed.get_by_test_id("list-filter-tool").click()
+        kinds = rows.all_text_contents()
+        assert kinds and all(any(w in r for w in ("Tool call", "Tool result", "Policy decision"))
+                             for r in kinds), kinds
+        assert listed.get_by_test_id("list-filter-waiting").is_disabled()  # nothing waits
+        listed.get_by_test_id("list-filter-all").click()
+        sync_api.expect(rows).to_have_count(every)
+        # Folding: a turn folds to its header; all fold and unfold.
+        turns = listed.get_by_test_id("list-turn")
+        turns.first.get_by_test_id("list-turn-toggle").click()
+        sync_api.expect(turns.first).to_have_attribute("data-folded", "true")
+        listed.get_by_test_id("list-collapse-all").click()
+        sync_api.expect(rows).to_have_count(0)
+        listed.get_by_test_id("list-expand-all").click()
+        sync_api.expect(rows).to_have_count(every)
+        # The next problem is chosen and shown, its turn unfolded.
+        listed.get_by_test_id("list-collapse-all").click()
+        listed.get_by_test_id("list-next-problem").click()
+        chosen = listed.locator("[data-testid=list-block][aria-current=true]")
+        sync_api.expect(chosen).to_contain_text("admin.delete: deny")
+        sync_api.expect(chosen).to_be_in_viewport()
+        sync_api.expect(chosen.get_by_test_id("list-drawer")).to_contain_text("digest")
+        # Keys: down and up move the choice; left folds its turn, right unfolds it.
+        listed.get_by_test_id("list-expand-all").click()
+        listed.get_by_test_id("list-scroll").focus()
+        page.keyboard.press("Home")
+        rows.first.click()
+
+        def chosen_key() -> str:
+            return str(chosen.evaluate("e => e.closest('[data-key]').dataset.key"))
+
+        first = chosen_key()
+        page.keyboard.press("ArrowDown")
+        sync_api.expect(chosen).to_have_count(1)
+        assert chosen_key() != first
+        page.keyboard.press("k")
+        sync_api.expect(chosen).to_have_count(1)
+        assert chosen_key() == first
+        page.keyboard.press("ArrowLeft")
+        sync_api.expect(turns.first).to_have_attribute("data-folded", "true")
+        page.keyboard.press("ArrowRight")
+        sync_api.expect(turns.first).to_have_attribute("data-folded", "false")
+        page.keyboard.press("/")
+        assert page.evaluate("document.activeElement.dataset.testid") == "list-search"
     finally:
         stop()
     assert page.problems == []

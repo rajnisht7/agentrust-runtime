@@ -194,9 +194,15 @@ export function machineView(blocks: readonly Block[], facts: readonly Fact[],
 }
 
 /** One step's words for an activity batch. */
+/** How many calls a batch of the watch records. */
+export function batchCalls(body: Record<string, any> | undefined): number {
+  const entries = (body?.entries ?? []) as Record<string, any>[];
+  return entries.reduce((n, e) => n + (typeof e.count === "number" ? e.count : 1), 0);
+}
+
 export function batchSummary(body: Record<string, any> | undefined): string {
   const entries = (body?.entries ?? []) as Record<string, any>[];
-  const calls = entries.reduce((n, e) => n + (typeof e.count === "number" ? e.count : 1), 0);
+  const calls = batchCalls(body);
   const count = (pick: (e: Record<string, any>) => boolean) => entries.filter(pick).length;
   const programs = count((e) => e.op === "exec");
   const changed = count((e) => ["write", "create", "delete", "rename", "mkdir"].includes(e.op));

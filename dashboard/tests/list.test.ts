@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { listItems, type Item } from "../src/list";
+import { categoryOf, isFlagged, isProblem, listItems, outcomeOf, shows, sinceStart, took, turnsOf, unitsOf, type Item } from "../src/list";
 import type { Link, Node } from "../src/model";
 
 const node = (digest: string, kind: string, rank: number, extra: Partial<Node> = {}, body: Record<string, unknown> = {},
@@ -81,5 +81,104 @@ group("the run as a list", () => {
   it("lists a missing block where the run expects it", () => {
     const items = listItems([node("M", "model_call", 0), node("X", "", 1, { missing: "prev" })], [], false);
     expect(items.at(-1)).toMatchObject({ type: "block", key: "X" });
+  });
+});
+
+group("turns, filters and what each step says first", () => {
+  const at = (n: Node, ms: number) => ({ ...n, block: { ...n.block, t: { observed_at: ms } } }) as Node;
+  const hard = { name: "out_of_scope.tool", severity: "hard", type: "signal" };
+  const info = { name: "first_touch.tool", severity: "info", type: "signal" };
+  const failed = (n: Node) => n.block.body?.outcome === "failed";
+
+  it("sums up each turn: steps, tool calls, denials, problems, signals, waiting, model and time", () => {
+    const nodes = [
+      at(node("M", "model_call", 0, {}, { model: "m1" }), 1000),
+      at(node("A", "approval", 1, {}, { decision: "rejected" }), 1500),
+      at(node("T", "tool_call", 2, { reasons: [hard] } as Partial<Node>, { decision: "deny" }, "cmcp"), 2000),
+      at(node("U", "tool_call", 3, { reasons: [info] } as Partial<Node>, { decision: "allow" }, "cmcp"), 4000),
+      // At the same point, listed after it, observed earlier: the turn still ends at 4000.
+      at(node("H", "heartbeat", 3, {}, {}, "wrapper"), 1200),
+    ];
+    const ask = { id: "x", call: "M", index: 0, tool: "t", input: {}, seconds_left: 9 };
+    const [turn] = turnsOf(listItems(nodes, [], false, [ask]), failed);
+    expect(turn).toMatchObject({ title: "Turn 1", model: "m1", start: 1000, end: 4000,
+                                 counts: { steps: 5, tools: 2, denied: 2, problems: 1, signals: 1, waiting: 1 } });
+  });
+
+  it("opens a Start turn for what comes before the first model call", () => {
+    const turns = turnsOf(listItems([node("S", "run_start", 0), node("M", "model_call", 1)], [], false), failed);
+    expect(turns.map((t) => [t.title, t.items.length])).toEqual([["Start", 1], ["Turn 1", 1]]);
+  });
+
+  it("tells a problem (hard, failed, a hole, missing, no end) from an info signal", () => {
+    const block = (extra: Partial<Node>, body = {}) =>
+      ({ type: "block", key: "k", node: node("k", "tool_call", 0, extra, body), parallel: false, into: [], out: [] }) as Item;
+    expect(isProblem(block({ reasons: [hard] } as Partial<Node>), failed)).toBe(true);
+    expect(isProblem(block({ reasons: [info] } as Partial<Node>), failed)).toBe(false);
+    expect(isFlagged(block({ reasons: [info] } as Partial<Node>))).toBe(true);
+    expect(isProblem(block({}, { outcome: "failed" }), failed)).toBe(true);
+    expect(isProblem(block({ missing: "prev" }), failed)).toBe(true);
+    expect(isProblem({ type: "gap", key: "g", label: "x", severity: "info" }, failed)).toBe(true);
+    expect(isProblem({ type: "open-end", key: "o" }, failed)).toBe(true);
+    expect(isProblem(block({}), failed)).toBe(false);
+  });
+
+  it("filters by what a step is about, what needs a person, and a search", () => {
+    const tool = { type: "block", key: "t", node: node("t", "tool_call", 0), parallel: false, into: [], out: [] } as Item;
+    const model = { type: "block", key: "m", node: node("m", "model_call", 0), parallel: false, into: [], out: [] } as Item;
+    const ask = { type: "ask", key: "ask:x", ask: { id: "x", call: null, index: 0, tool: "t", input: {}, seconds_left: 1 } } as Item;
+    const none = () => false;
+    expect([tool, model, ask].map((i) => shows(i, "tool", "", "", none))).toEqual([true, false, false]);
+    expect([tool, model, ask].map((i) => shows(i, "model", "", "", none))).toEqual([false, true, false]);
+    expect([tool, model, ask].map((i) => shows(i, "waiting", "", "", none))).toEqual([false, false, true]);
+    expect(shows(tool, "all", "WEATHER", "cmcp weather.get allow", none)).toBe(true);
+    expect(shows(tool, "all", "admin", "cmcp weather.get allow", none)).toBe(false);
+    expect(shows(tool, "tool", "  ", "x", none)).toBe(true);
+    expect(categoryOf("activity")).toBe("machine");
+    expect(categoryOf("something_new")).toBe("other");
+  });
+
+  it("says time as a reader does", () => {
+    expect([0, 420, 9_960, 12_400, 192_000, 3_840_000].map(sinceStart))
+      .toEqual(["+0.0 s", "+0.4 s", "+10.0 s", "+12 s", "+3 min 12 s", "+1 h 4 min"]);
+    expect([120, 2_300, 243_000].map(took)).toEqual(["120 ms", "2.3 s", "4 min 3 s"]);
+    expect(sinceStart(-1)).toBe("");
+  });
+
+  it("names each step's outcome, with its tone", () => {
+    const of = (kind: string, body: Record<string, unknown>) => outcomeOf(node("x", kind, 0, {}, body));
+    expect(of("tool_call", { decision: "allow" })).toEqual({ text: "Allowed", tone: "good" });
+    expect(of("tool_call", { decision: "deny" })).toEqual({ text: "Denied", tone: "bad" });
+    expect(of("tool_call", { decision: "advisory_deny" })).toEqual({ text: "Advisory deny", tone: "warn" });
+    expect(of("tool_result", { status: "unknown" })).toEqual({ text: "Unknown", tone: "warn" });
+    expect(of("approval", { decision: "rejected", approver: "timeout" })).toEqual({ text: "No answer", tone: "bad" });
+    expect(of("approval", { approver: "controls" })).toEqual({ text: "Refused by your rules", tone: "bad" });
+    expect(of("run_end", { outcome: "blocked" })).toEqual({ text: "Blocked", tone: "bad" });
+    expect(of("run_end", { outcome: "completed" })).toEqual({ text: "Completed", tone: "good" });
+    expect(of("heartbeat", {})).toBeNull();
+  });
+});
+
+group("the watch's batches, folded", () => {
+  const batch = (key: string, counts: number[], extra: Partial<Node> = {}) =>
+    ({ type: "block", key, parallel: false, into: [], out: [],
+       node: node(key, "activity", 0, extra, { entries: counts.map((count) => ({ op: "open", count })) }, "watch") }) as Item;
+  const step = { type: "block", key: "M", parallel: false, into: [], out: [], node: node("M", "model_call", 0) } as Item;
+  const shape = (units: ReturnType<typeof unitsOf>) =>
+    units.map((u) => (u.type === "machine" ? `machine(${u.items.map((i) => i.key).join(",")}):${u.calls}` : u.item.key));
+
+  it("folds two or more batches in a row into one line, with their calls added up", () => {
+    expect(shape(unitsOf([batch("a", [500, 12]), batch("b", [3]), step, batch("c", [1])], true)))
+      .toEqual(["machine(a,b):515", "M", "c"]);
+  });
+
+  it("keeps a batch with a signal on it, and splits the run there", () => {
+    const flagged = batch("x", [1], { reasons: [{ name: "private_read", severity: "info", type: "signal" }] } as Partial<Node>);
+    expect(shape(unitsOf([batch("a", [1]), batch("b", [1]), flagged, batch("c", [1]), batch("d", [2])], true)))
+      .toEqual(["machine(a,b):2", "x", "machine(c,d):3"]);
+  });
+
+  it("folds nothing when asked not to (a search or a filter shows each batch)", () => {
+    expect(shape(unitsOf([batch("a", [1]), batch("b", [1])], false))).toEqual(["a", "b"]);
   });
 });
