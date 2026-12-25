@@ -8,6 +8,7 @@ import { RunList, ViewSwitch } from "./RunList";
 import { linkTo, placeInLink, runInLink } from "./link";
 import { plainGroups, type PlainGroup } from "./signals";
 import { runBrief, type Figure, type Go } from "./brief";
+import { unsignedWords } from "./PasskeysPanel";
 import { foldRepeats } from "./repeats";
 import { keepsReview, loadReviews, MARK_WORD, reviewCounts, saveReview, type Mark, type Review,
          type ReviewFilter, type Reviews } from "./reviews";
@@ -1537,6 +1538,8 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
                             title={`Asked in the run of ${ask.agent}, which this run handed a task to`}>{ask.agent}</span>}
         <span className="shrink-0 font-semibold">{ask.tool}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-neutral-600 dark:text-neutral-400">{inputText(ask.input)}</span>
+        {ask.unsigned && <span className="shrink-0 rounded bg-red-600 px-1 text-[10px] font-semibold text-white"
+                               data-testid="ask-unsigned-mark" title={unsignedWords(ask.unsigned)}>not signed</span>}
       </button>
       <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
       {ask.handover ? (
@@ -1657,6 +1660,9 @@ function WaysDetail({ ways, left, busy, onChoose }: {
         You denied what it asked for. Nothing runs until you choose; the model then goes on with that way, and each
         action it asks for is held for you again. Not chosen in {left} s, the turn ends with the denial.
       </p>
+      {ways.unsigned && (
+        <p className="mb-2 rounded bg-red-50 p-2 text-red-800 dark:bg-red-950 dark:text-red-200" data-testid="ways-unsigned">
+          {unsignedWords(ways.unsigned)}</p>)}
       <ol className="mb-3 space-y-2">
         {ways.paths.map((way, i) => (
           <li key={i} className="rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="way">
@@ -1751,6 +1757,9 @@ function AskDetail({ ask, left, busy, onAnswer }: {
       <p className="mb-2 text-neutral-600 dark:text-neutral-400">
         Held until you answer: the agent has not received it. Not answered in {left} s, it is denied.
       </p>
+      {ask.unsigned && (
+        <p className="mb-2 rounded bg-red-50 p-2 text-red-800 dark:bg-red-950 dark:text-red-200" data-testid="ask-unsigned">
+          {unsignedWords(ask.unsigned)}</p>)}
       {ask.maybe_done && (
         <p className="mb-2 rounded bg-amber-50 p-2 text-amber-900 dark:bg-amber-950 dark:text-amber-200" data-testid="ask-maybe-done">
           This may have happened already: the same action ran before and its reply was lost, so it

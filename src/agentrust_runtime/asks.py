@@ -28,6 +28,13 @@ line, only ever appended to:
   ``{"title", "plan", "tools"}`` as the model wrote it. The gateway waits for a
   choice until ``until``.
 - ``{"choose": id, "path": index or null}``: a person chose a path, or none.
+- An answer or a choice may carry ``"passkey"``: the person's passkey signature
+  over it (a WebAuthn assertion: ``credential``, ``authenticator_data``,
+  ``client_data``, ``signature``), which a run whose contract pins approvers
+  requires (docs/rfcs/signed-answers.md in trace-spec).
+- ``{"unsigned": id, "why": "missing" | "invalid"}``: the gateway did not take a
+  person's answer or choice to *id*: it was not signed by one of the contract's
+  approvers. The ask (or the ways) is open again.
 - ``{"chosen": id, "path": index or null, "by": who, "choice": digest}``: the
   gateway signed the choice (``by`` as for ``closed``; null when declined).
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
@@ -105,19 +112,29 @@ def read(path: pathlib.Path, offset: int = 0) -> tuple[list[dict[str, Any]], int
 
 
 def waiting(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]]:
-    """The asks still open: neither answered nor closed, and not past ``until``."""
+    """The asks still open: neither answered nor closed, and not past ``until``.
+    An answer the gateway did not take (not signed by an approver) leaves its ask
+    open, which then says why (``"unsigned"``)."""
     entries, _ = read(path)
     now = time.time() if now is None else now
     asked: dict[str, dict[str, Any]] = {}
-    settled: set[str] = set()
+    answered: set[str] = set()
+    closed: set[str] = set()
+    refused: dict[str, str] = {}
     for entry in entries:
         if isinstance(entry.get("ask"), str):
             asked[entry["ask"]] = entry
-        for key in ("answer", "closed"):
-            if isinstance(entry.get(key), str):
-                settled.add(entry[key])
-    return [e for ask, e in asked.items()
-            if ask not in settled and isinstance(e.get("until"), (int, float)) and e["until"] > now]
+        if isinstance(entry.get("answer"), str):
+            answered.add(entry["answer"])
+        if isinstance(entry.get("closed"), str):
+            closed.add(entry["closed"])
+        if isinstance(entry.get("unsigned"), str) and entry.get("why") in ("missing", "invalid"):
+            answered.discard(entry["unsigned"])
+            refused[entry["unsigned"]] = entry["why"]
+    return [{**e, **({"unsigned": refused[ask]} if ask in refused else {})}
+            for ask, e in asked.items()
+            if ask not in answered and ask not in closed
+            and isinstance(e.get("until"), (int, float)) and e["until"] > now]
 
 
 #: What a person allowing a hand-off may hand the child run of this run's approvals.
@@ -126,7 +143,8 @@ HANDOVER = ("all", "none", "selected")
 
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
            explore: bool = False, handover: str | None = None,
-           keep: list[str] | None = None, restore: bool = False, again: bool = False) -> bool:
+           keep: list[str] | None = None, restore: bool = False, again: bool = False,
+           passkey: dict[str, str] | None = None) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
     Allowing an action that may have happened already (``maybe_done``), it is
     retried as the same operation, which a service with a Commit Guard does at
@@ -167,8 +185,27 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["restore"] = True
     if again:
         entry["again"] = True
+    if passkey is not None:
+        entry["passkey"] = _passkey(passkey)
     append(path, entry)
     return True
+
+
+#: A passkey signature's members, and the longest each may be (as the block schema).
+_PASSKEY = {"credential": 1366, "authenticator_data": 4096, "client_data": 8192,
+            "signature": 1024}
+
+
+def _passkey(given: Any) -> dict[str, str]:
+    """*given*, if it has the shape of a passkey signature; else ValueError.
+    The model gateway checks the signature itself."""
+    if not (isinstance(given, dict) and set(given) == set(_PASSKEY) and all(
+            isinstance(given[k], str) and 0 < len(given[k]) <= n
+            and given[k].replace("-", "").replace("_", "").isalnum() and given[k].isascii()
+            for k, n in _PASSKEY.items())):
+        raise ValueError("a passkey signature is {credential, authenticator_data, client_data, "
+                         "signature}, each base64url")
+    return {k: given[k] for k in _PASSKEY}
 
 
 def change(path: pathlib.Path, how: str, kind: str, name: str | None = None,
@@ -211,27 +248,40 @@ def ways(path: pathlib.Path, now: float | None = None) -> list[dict[str, Any]]:
     entries, _ = read(path)
     now = time.time() if now is None else now
     listed: dict[str, dict[str, Any]] = {}
-    settled: set[str] = set()
+    picked: set[str] = set()
+    chosen: set[str] = set()
+    refused: dict[str, str] = {}
     for entry in entries:
         if isinstance(entry.get("ways"), str):
             listed[entry["ways"]] = entry
-        for key in ("choose", "chosen"):
-            if isinstance(entry.get(key), str):
-                settled.add(entry[key])
-    return [e for w, e in listed.items()
-            if w not in settled and isinstance(e.get("until"), (int, float)) and e["until"] > now]
+        if isinstance(entry.get("choose"), str):
+            picked.add(entry["choose"])
+        if isinstance(entry.get("chosen"), str):
+            chosen.add(entry["chosen"])
+        if isinstance(entry.get("unsigned"), str) and entry.get("why") in ("missing", "invalid"):
+            picked.discard(entry["unsigned"])
+            refused[entry["unsigned"]] = entry["why"]
+    return [{**e, **({"unsigned": refused[w]} if w in refused else {})}
+            for w, e in listed.items()
+            if w not in picked and w not in chosen
+            and isinstance(e.get("until"), (int, float)) and e["until"] > now]
 
 
-def choose(path: pathlib.Path, ways_id: str, index: int | None) -> bool:
-    """Choose path *index* of the ways *ways_id*, or none. False when nothing
-    waits for that choice; ValueError for a path the list does not hold."""
+def choose(path: pathlib.Path, ways_id: str, index: int | None,
+           passkey: dict[str, str] | None = None) -> bool:
+    """Choose path *index* of the ways *ways_id*, or none (*passkey*: the
+    person's signature over the choice). False when nothing waits for that
+    choice; ValueError for a path the list does not hold."""
     open_ = {e["ways"]: e for e in ways(path)}
     if ways_id not in open_:
         return False
     if index is not None and (isinstance(index, bool) or not isinstance(index, int)
                               or not 0 <= index < len(open_[ways_id]["paths"])):
         raise ValueError("no such path")
-    append(path, {"choose": ways_id, "path": index})
+    entry: dict[str, Any] = {"choose": ways_id, "path": index}
+    if passkey is not None:
+        entry["passkey"] = _passkey(passkey)
+    append(path, entry)
     return True
 
 
@@ -262,22 +312,23 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
         except OSError:
             return 500, {"error": "the change could not be written"}
         return 200, {body["authority"]: body.get("name") or body.get("approval")}
-    if isinstance(body, dict) and set(body) == {"ways", "path"}:
+    if isinstance(body, dict) and {"ways", "path"} <= set(body) <= {"ways", "path", "passkey"}:
         index = body["path"]
         if not isinstance(body["ways"], str) or not (index is None or (
                 isinstance(index, int) and not isinstance(index, bool))):
             return 400, {"error": 'send {"ways": text, "path": a number or null}'}
         try:
-            done = choose(path, body["ways"], index)
-        except ValueError:
-            return 400, {"error": "no such way"}
+            done = choose(path, body["ways"], index, body.get("passkey"))
+        except ValueError as exc:
+            return 400, {"error": str(exc) if "passkey" in str(exc) else "no such way"}
         except OSError:
             return 500, {"error": "the choice could not be written"}
         return (200, {"chosen": body["ways"]}) if done else (
             409, {"error": "nothing is waiting for that choice"})
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
-                                                    "handover", "keep", "restore", "again"}
+                                                    "handover", "keep", "restore", "again",
+                                                    "passkey"}
             or body.get("restore") not in (None, True)
             or body.get("again") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
@@ -291,7 +342,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
         done = answer(path, body["id"], body["allow"], body.get("remember"),
                       explore=body.get("explore") is True, handover=body.get("handover"),
                       keep=body.get("keep"), restore=body.get("restore") is True,
-                      again=body.get("again") is True)
+                      again=body.get("again") is True, passkey=body.get("passkey"))
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

@@ -6,6 +6,7 @@
 // that call: where the action's own block appears once it is approved.
 
 import { checkedTask } from "./naming";
+import { signAnswer, type Approver, type PasskeySignature } from "./passkeys";
 
 export interface Ask {
   id: string;
@@ -30,6 +31,11 @@ export interface Ask {
   /** The same action ran before and its reply was lost (cMCP's tool_call block):
    * it may have taken effect already. */
   maybe_done?: string;
+  /** The gateway did not take an answer to it: not signed by your passkey. */
+  unsigned?: "missing" | "invalid";
+  /** The tool's name as the approval records it (a hash for a name that is no
+   * identifier): what an answer is signed over. */
+  record_tool?: string;
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */
@@ -104,6 +110,42 @@ export interface Ways {
   /** Proposed in another agent's run this run handed a task to (relayed here). */
   agent?: string;
   child_run?: string;
+  /** The alternatives block the ways are: what a choice is signed over. */
+  alternatives?: string;
+  /** The gateway did not take a choice of them: not signed by your passkey. */
+  unsigned?: "missing" | "invalid";
+}
+
+/** For a run whose contract pins your passkeys: its id and those passkeys. */
+interface Signing {
+  run_id: string;
+  approvers: Approver[];
+}
+
+/** What waits in *run* now, with how to sign an answer, as the service says it. */
+async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; signing?: Signing } | null> {
+  try {
+    const r = await fetch(`api/runs/${encodeURIComponent(run)}/asks`, { cache: "no-store" });
+    return r.ok ? ((await r.json()) as { asks: Ask[]; ways: Ways[]; signing?: Signing }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Your passkey's signature over an answer, when the run asks for one, or
+ * null when it does not; a string says why it could not be signed. */
+async function signed(run: string, make: (s: Signing, now: { asks: Ask[]; ways: Ways[] }) =>
+  [kind: "approval" | "path_choice", members: Record<string, unknown>] | null,
+): Promise<PasskeySignature | null | string> {
+  const now = await waitingIn(run);
+  if (!now?.signing) return null;
+  const what = make(now.signing, now);
+  if (what === null) return null;
+  try {
+    return await signAnswer(what[0], now.signing.run_id, what[1], now.signing.approvers);
+  } catch (e) {
+    return `your passkey did not sign the answer: ${e instanceof Error ? e.message : String(e)}`;
+  }
 }
 
 /** Answer *id*; with *remember*, allow that action (or tool) again for the rest
@@ -114,9 +156,34 @@ export interface Ways {
 export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
                                 explore = false, handover?: Handover, keep?: string[],
                                 restore = false, again = false): Promise<string | null> {
+  // An action the model gateway holds is an approval: signed as it will record it.
+  const passkey = await signed(run, (_s, now) => {
+    const ask = now.asks.find((a) => a.id === id);
+    if (!ask || ask.edge !== "model-gateway" || ask.authority || ask.call === null || ask.index === null) {
+      return null;
+    }
+    return ["approval", approvalMembers(ask, allow, remember, explore, handover)];
+  });
+  if (typeof passkey === "string") return passkey;
   return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}),
                      ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}),
-                     ...(restore ? { restore } : {}), ...(again ? { again } : {}) });
+                     ...(restore ? { restore } : {}), ...(again ? { again } : {}),
+                     ...(passkey ? { passkey } : {}) });
+}
+
+/** What the gateway's approval of *ask* records of the person's answer, as it
+ * signs it (model_gateway/approvals.py, _recorded): remember only allowing (never
+ * a hand-off), explore only denying, a hand-off's handover (all, unless chosen). */
+export function approvalMembers(ask: Ask, allow: boolean, remember?: Remember, explore = false,
+                                handover?: Handover): Record<string, unknown> {
+  const handoff = allow && ask.handover !== undefined;
+  return {
+    approves: ask.call, index: ask.index, tool: ask.record_tool ?? ask.tool,
+    decision: allow ? "approved" : "rejected",
+    ...(allow && remember && !handoff ? { remember } : {}),
+    ...(!allow && explore ? { explore: true } : {}),
+    ...(handoff ? { handover: handover ?? "all" } : {}),
+  };
 }
 
 /** The items of a hand-off's approvals a person may keep or leave out, in two
@@ -135,7 +202,14 @@ export function handoverItems(all: Handed): { oversight: [string, string][]; aut
 
 /** Choose way *path* of the ways *id*, or none (null). */
 export async function chooseWay(run: string, id: string, path: number | null): Promise<string | null> {
-  return post(run, { ways: id, path });
+  const passkey = await signed(run, (_s, now) => {
+    const ways = now.ways.find((w) => w.id === id);
+    if (!ways?.alternatives) return null;
+    return ["path_choice", { alternatives: ways.alternatives, decision: path === null ? "declined" : "chosen",
+                             ...(path === null ? {} : { index: path }) }];
+  });
+  if (typeof passkey === "string") return passkey;
+  return post(run, { ways: id, path, ...(passkey ? { passkey } : {}) });
 }
 
 async function post(run: string, body: unknown): Promise<string | null> {

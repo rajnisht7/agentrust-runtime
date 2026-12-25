@@ -310,6 +310,24 @@ too. A watched run (`agentrust <agent>` on Linux) closes this: the watch refuses
 that file, and the record flags the attempt. An action the client runs (a shell command) is released only once
 approved, but the gateway does not see it run; the confined tier observes that.
 
+### Signed with your passkey
+
+Set up a passkey in the dashboard (**Sign your answers with a passkey**, in the
+run list; the dashboard opens on `http://localhost`, as passkeys refuse an IP
+address). From then on, every run started with approvals pins it in its signed
+contract, and every answer you give there (allow, deny, a way chosen) is signed
+on your device: the page asks the passkey to sign exactly what the gateway will
+record, and the gateway takes an answer only if the signature holds (a signature
+from another passkey, or over another answer or run, is not taken, and the page
+says so). The record carries the signature, which both trace-spec verifiers
+check (`answer_unsigned` when one is missing). No one else, the agent or a
+server included, can answer for you. `agentrust approve` refuses such runs and
+points to the dashboard. The public keys are kept in
+`~/.config/agentrust/approvers.json`, which a watched agent may not change;
+`agentrust connect` copies them to each server, and the dashboard sends each
+change on. Answers to a change of authority (revoke, stop) and to a call the
+watch held are not signed yet.
+
 ## Handing tasks to other agents
 
 A run can hand tasks to another agent, which then runs as its own recorded run,

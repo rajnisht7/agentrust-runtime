@@ -232,12 +232,13 @@ class Remote:
         return {"name": self.host.name, "destination": self.host.destination,
                 "state": self.state, "problem": self.problem, "runs": len(self.summaries)}
 
-    async def _ssh(self, *words: str, timeout: float = 30.0) -> tuple[int, str, str]:
+    async def _ssh(self, *words: str, timeout: float = 30.0,
+                   given: bytes | None = None) -> tuple[int, str, str]:
         process = await asyncio.create_subprocess_exec(
-            *words, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE)
+            *words, stdin=asyncio.subprocess.DEVNULL if given is None else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, err = await asyncio.wait_for(process.communicate(), timeout)
+            out, err = await asyncio.wait_for(process.communicate(given), timeout)
         except TimeoutError:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
@@ -288,6 +289,17 @@ class Remote:
             if not cookie:
                 raise HostsError("the server's dashboard did not take the sign-in code")
             self.cookie = cookie
+
+    async def share_passkeys(self, approvers: list[dict[str, Any]], removed: list[str]) -> None:
+        """Send your passkeys' public halves to the server (``agentrust approvers
+        import`` there): its runs then pin them. *removed*: credentials taken away."""
+        base = ssh_argv(self.host, self.control)
+        given = json.dumps({"approvers": approvers, "remove": removed}).encode()
+        code, _, err = await self._ssh(*base, "--", self.host.destination,
+                                       remote_command(self.host, "approvers", "import"),
+                                       given=given)
+        if code != 0:
+            raise HostsError(f"your passkeys could not be sent: {_last(err)}")
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=str(self.socket)),
@@ -340,13 +352,18 @@ class Hub:
     """The servers of a hosts file, followed while the dashboard runs; the file
     is read again when it changes."""
 
-    def __init__(self, path: pathlib.Path, folder: pathlib.Path) -> None:
+    def __init__(self, path: pathlib.Path, folder: pathlib.Path,
+                 approvers: pathlib.Path | None = None) -> None:
         self.path = path
         self.folder = folder
+        #: Your passkeys file: when it changes, each server gets the change.
+        self.approvers = approvers
         self.remotes: dict[str, Remote] = {}
         self.problem: str | None = None
         self._seen: tuple[float, int] | None = None
         self._task: asyncio.Task[None] | None = None
+        # What each server was sent last, by host: your passkeys' credentials.
+        self._shared: dict[str, set[str]] = {}
 
     async def refresh(self) -> None:
         """Follow the hosts the file names now: start new ones, stop gone or changed ones."""
@@ -368,6 +385,7 @@ class Hub:
             if hosts.get(name) != remote.host:
                 await remote.stop()
                 del self.remotes[name]
+                self._shared.pop(name, None)
         if hosts:
             self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(self.folder, 0o700)
@@ -376,10 +394,34 @@ class Hub:
                 self.remotes[name] = Remote(host, self.folder)
                 self.remotes[name].start()
 
+    async def share(self) -> None:
+        """Send each connected server your passkeys when the set differs from
+        what it was last sent (or it never was sent any): added ones, and the
+        ones taken away since."""
+        if self.approvers is None:
+            return
+        from agentrust_runtime import approvers as passkeys
+
+        try:
+            mine = passkeys.load(self.approvers)
+        except (passkeys.ApproversError, OSError):
+            return
+        now = {e["credential"] for e in mine}
+        for name, remote in self.remotes.items():
+            last = self._shared.get(name)
+            if remote.state != "connected" or last == now or (last is None and not now):
+                continue
+            try:
+                await remote.share_passkeys(mine, sorted((last or set()) - now))
+                self._shared[name] = now
+            except HostsError as exc:
+                remote.problem = str(exc)
+
     async def run(self) -> None:
         while True:
             with contextlib.suppress(OSError):
                 await self.refresh()
+                await self.share()
             await asyncio.sleep(2.0)
 
     def start(self) -> None:
@@ -404,12 +446,13 @@ class Hub:
 # ── The commands: agentrust connect, agentrust hosts ─────────────────────────
 
 
-def _run(argv: list[str], *, interactive: bool = False, timeout: float = 60.0
-         ) -> tuple[int, str, str]:
+def _run(argv: list[str], *, interactive: bool = False, timeout: float = 60.0,
+         given: str | None = None) -> tuple[int, str, str]:
     import subprocess
 
     try:
-        done = subprocess.run(argv, stdin=None if interactive else subprocess.DEVNULL,
+        done = subprocess.run(argv, stdin=None if interactive or given is not None
+                              else subprocess.DEVNULL, input=given,
                               stdout=subprocess.PIPE,
                               stderr=None if interactive else subprocess.PIPE,
                               text=True, timeout=timeout, check=False)
@@ -418,7 +461,8 @@ def _run(argv: list[str], *, interactive: bool = False, timeout: float = 60.0
     return done.returncode, done.stdout or "", done.stderr or ""
 
 
-def connect(host: Host, hosts_file: pathlib.Path, folder: pathlib.Path, say: Any) -> int:
+def connect(host: Host, hosts_file: pathlib.Path, folder: pathlib.Path, say: Any,
+            approvers: list[dict[str, Any]] | None = None) -> int:
     """Sign in to SSH (asking, if needed), check the server's agentrust, and add
     the host to *hosts_file*. 0 when done."""
     control = folder / f"{host.name}.ctl"
@@ -448,6 +492,14 @@ def connect(host: Host, hosts_file: pathlib.Path, folder: pathlib.Path, say: Any
     except HostsError as exc:
         say(str(exc))
         return 1
+    if approvers:
+        # Your passkeys' public halves: the server's runs then pin them too.
+        code, _, err = _run([*base, "--", host.destination,
+                             remote_command(host, "approvers", "import")],
+                            given=json.dumps({"approvers": approvers, "remove": []}))
+        if code != 0:
+            say(f"your passkeys could not be sent to {host.destination}: {_last(err)}")
+            return 1
     try:
         known = [h for h in load(hosts_file) if h.name != host.name]
     except HostsError as exc:

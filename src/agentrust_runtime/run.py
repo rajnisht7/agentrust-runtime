@@ -118,7 +118,9 @@ class Approvals:
     mapped to the name cMCP carries the call under. *explore_all*: every action
     a person denies is explored: the model proposes other ways, the person
     chooses one, and the model goes on with it (without it, a person may still
-    ask for that when denying).
+    ask for that when denying). *approvers*: the person's passkeys
+    (approvers.py); with them every answer a person gives must be signed by one
+    (docs/rfcs/signed-answers.md in trace-spec).
     """
 
     timeout_seconds: int = 300
@@ -128,6 +130,7 @@ class Approvals:
     default_guidance: str | None = None
     aliases: Mapping[str, str] = field(default_factory=dict)
     explore_all: bool = False
+    approvers: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass
@@ -223,7 +226,8 @@ def _with_approvals(
             raise RunError("guidance in a contract is a commitment the gateway cannot send: "
                            "give its text as the approvals' guidance instead")
         return template, {k: given[k] for k in ("timeout_seconds", "except", "deny_limit",
-                                                "aliases", "explore_all") if k in given}
+                                                "aliases", "explore_all", "approvers")
+                          if k in given}
     if "approvals" in template:
         raise RunError('give approvals once: as approvals, or as the contract\'s "approvals"')
     signed: dict[str, Any] = {"timeout_seconds": approvals.timeout_seconds}
@@ -251,6 +255,8 @@ def _with_approvals(
         signed["aliases"] = rules["aliases"] = dict(approvals.aliases)
     if approvals.explore_all:
         signed["explore_all"] = rules["explore_all"] = True
+    if approvals.approvers:
+        signed["approvers"] = rules["approvers"] = [dict(a) for a in approvals.approvers]
     return {**template, "approvals": signed}, rules
 
 

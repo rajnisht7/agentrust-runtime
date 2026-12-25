@@ -13,6 +13,8 @@ import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
 import { ControlsPanel } from "./ControlsPanel";
 import { Help } from "./Help";
+import { PasskeysPanel } from "./PasskeysPanel";
+import { listPasskeys } from "./passkeys";
 import VerifyWorker from "./verify.worker?worker&inline";
 
 /** A server this dashboard shows the runs of, as its hub follows it. */
@@ -110,6 +112,12 @@ export function App() {
   // Your answers across runs, as a page of its own (in place of the home page).
   const [answersOpen, setAnswersOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  // Your passkeys: how many are set up (null: not known), and their panel.
+  const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
+  const [passkeysOpen, setPasskeysOpen] = useState(false);
+  useEffect(() => {
+    if (SERVED) void listPasskeys().then((found) => setPasskeyCount(found ? found.length : null));
+  }, []);
   // "?" opens the help, unless typing.
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -325,6 +333,14 @@ export function App() {
             </button>
           )}
           <NotifyToggle />
+          {SERVED && passkeyCount !== null && (
+            <button type="button" onClick={() => setPasskeysOpen(true)} data-testid="passkeys-open"
+                    title="Sign each answer with your passkey: no one else can answer for you"
+                    className="mt-1.5 flex w-full items-center gap-2 text-left text-xs text-neutral-600 hover:text-violet-700 dark:text-neutral-400 dark:hover:text-violet-300">
+              <span aria-hidden>🔑</span>
+              {passkeyCount ? `Answers signed with your passkey (${passkeyCount})` : "Sign your answers with a passkey"}
+            </button>
+          )}
           {hosts.length > 0 && <Servers hosts={hosts} />}
           {runs && runs.length > 0 && (
             <>
@@ -476,6 +492,7 @@ export function App() {
       </main>
       {controlsOpen && <ControlsPanel onClose={() => setControlsOpen(false)} />}
       {helpOpen && <Help onClose={() => setHelpOpen(false)} />}
+      {passkeysOpen && <PasskeysPanel onClose={() => setPasskeysOpen(false)} onChange={setPasskeyCount} />}
     </div>
   );
 }

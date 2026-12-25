@@ -276,7 +276,7 @@ def test_hosts_are_listed_and_removed(sides, setup) -> None:
 # ── In the browser: a server's held action, answered here ───────────────────
 
 
-def _held_on_server(setup: dict[str, Any], runs: pathlib.Path
+def _held_on_server(setup: dict[str, Any], runs: pathlib.Path, config: pathlib.Path | None = None
                     ) -> tuple[subprocess.Popen[str], pathlib.Path]:
     """`agentrust run --approvals` on the server: an agent that asks for the
     weather tool; returns once the action is held."""
@@ -292,7 +292,8 @@ def _held_on_server(setup: dict[str, Any], runs: pathlib.Path
          "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
          "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--watch",
          "--approval-timeout", "120", "--", *AGENT],
-        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]])},
+        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]]),
+             **({"XDG_CONFIG_HOME": str(config)} if config else {})},
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -361,4 +362,61 @@ def test_a_held_action_on_a_server_is_answered_from_this_machine(sides, setup, p
             stop()
     finally:
         process.kill()
+    assert page.problems == []
+
+
+def test_a_server_pins_your_passkey_and_takes_your_signed_answer(sides, setup, page) -> None:
+    """A passkey set up here goes to the server on connect; a run there pins it;
+    allowed here, the answer is signed here and taken there. Removed here, it is
+    removed there too."""
+    from agentrust_trace import answers
+
+    from agentrust_runtime import approvers as passkeys
+
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("WebAuthn.enable")
+    cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
+        "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+        "hasUserVerification": True, "isUserVerified": True,
+        "automaticPresenceSimulation": True}})
+    laptop_keys = sides["laptop"] / "config" / "agentrust" / passkeys.FILE
+    server_keys = sides["server"] / "config" / "agentrust" / passkeys.FILE
+    local = sides["laptop"] / "runs"
+    local.mkdir(parents=True, mode=0o700)
+    app = create_app(local, hosts=sides["laptop"] / "config" / "agentrust" / servers.HOSTS_FILE,
+                     ssh_folder=sides["ssh"], approvers=laptop_keys, poll=0.2)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")
+    process = None
+    try:
+        page.goto(f"{here}/login?code={app.state.sign_in.code()}")
+        page.get_by_test_id("passkeys-open").click()
+        page.get_by_test_id("passkey-name").fill("laptop")
+        page.get_by_test_id("passkey-add").click()
+        sync_api.expect(page.get_by_test_id("passkey")).to_have_count(1, timeout=15000)
+        page.get_by_test_id("passkeys-close").click()
+        [mine] = passkeys.load(laptop_keys)
+        assert _connect(sides).returncode == 0
+        assert passkeys.load(server_keys) == [mine]  # copied on connect
+        process, directory = _held_on_server(setup, sides["runs"], sides["server"] / "config")
+        contract = json.loads((directory / "contract.json").read_text())
+        assert contract["approvals"]["approvers"] == [mine]
+        sync_api.expect(page.get_by_test_id("server")).to_have_attribute(
+            "data-state", "connected", timeout=40000)
+        page.goto(f"{here}/#run=srv~{directory.name}")
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=20000)
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0  # signed here, taken there
+        bundle = json.loads((directory / "bundle.json").read_text())
+        [approval] = [b for b in bundle["blocks"] if b["kind"] == "approval"]
+        assert answers.check_signed(approval, [mine]) is None
+        # Taken away here: the dashboard takes it away there too.
+        page.get_by_test_id("passkeys-open").click()
+        page.get_by_test_id("passkey-remove").click()
+        sync_api.expect(page.get_by_test_id("passkeys-none")).to_be_visible()
+        assert _wait(lambda: passkeys.load(server_keys) == [], 20)
+    finally:
+        if process is not None:
+            process.kill()
+        stop()
     assert page.problems == []

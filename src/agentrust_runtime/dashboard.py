@@ -71,6 +71,7 @@ from starlette.routing import Route
 
 from agentrust_runtime import asks
 from agentrust_runtime import controls as rules
+from agentrust_runtime import approvers as passkeys
 from agentrust_runtime import hosts as servers
 from agentrust_runtime.watch import DASHBOARD_CODES
 
@@ -368,6 +369,21 @@ class Runs:
                                          if isinstance(e.get("child_run"), str)]
         return found
 
+    def signing(self, name: str) -> dict[str, Any] | None:
+        """For a run whose contract pins passkeys: its id and those passkeys,
+        which the page signs each answer for (a wrong one makes a signature the
+        gateway does not take, nothing more). None otherwise."""
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        contract = _json(directory / "contract.json")
+        approvals = contract.get("approvals") if isinstance(contract, dict) else None
+        listed = approvals.get("approvers") if isinstance(approvals, dict) else None
+        if not isinstance(listed, list) or not listed:
+            return None
+        run_id, _ = self.start(name, directory)
+        return {"run_id": run_id, "approvers": listed} if run_id else None
+
     def waiting(self, name: str) -> list[dict[str, Any]] | None:
         """The actions the run holds for a person now, each with ``seconds_left``.
         None for no such run; empty when nothing waits or the run takes no answers."""
@@ -381,7 +397,7 @@ class Runs:
                  "tool": e.get("tool"), "input": e.get("input"),
                  "seconds_left": max(0, round(float(e["until"]) - now)),
                  **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge", "held",
-                                      "maybe_done") if k in e}}
+                                      "maybe_done", "unsigned", "record_tool") if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 
     def authority(self, name: str) -> dict[str, Any] | None:
@@ -416,7 +432,8 @@ class Runs:
         now = time.time()
         return [{"id": e["ways"], "call": e.get("call"), "paths": e.get("paths"),
                  "seconds_left": max(0, round(float(e["until"]) - now)),
-                 **{k: e[k] for k in ("agent", "child_run") if k in e}}
+                 **{k: e[k] for k in ("agent", "child_run", "alternatives", "unsigned")
+                    if k in e}}
                 for e in asks.ways(directory / asks.ASKS, now)]
 
     def quiet(self, directory: pathlib.Path, files: list[pathlib.Path]) -> dict[str, Any]:
@@ -793,14 +810,16 @@ def _sse(event: str, data: Any) -> bytes:
 def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                poll: float = POLL_SECONDS, controls: pathlib.Path | None = None,
                sign_in: SignIn | None = None, hosts: pathlib.Path | None = None,
-               ssh_folder: pathlib.Path | None = None) -> Starlette:
+               ssh_folder: pathlib.Path | None = None,
+               approvers: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
     (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
     sockets), it also shows the runs of the servers that file names, named
     ``host~run``, and carries the page's requests for them (hosts.py)."""
     runs = Runs(runs_dir)
-    hub = servers.Hub(hosts, ssh_folder or hosts.parent / "ssh") if hosts is not None else None
+    hub = servers.Hub(hosts, ssh_folder or hosts.parent / "ssh", approvers) if hosts is not None \
+        else None
     saving = threading.Lock()
     sign_in = sign_in if sign_in is not None else SignIn()
 
@@ -834,6 +853,53 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
     async def list_runs(_request: Request) -> Response:
         return JSONResponse(await all_summaries())
+
+    approving = threading.Lock()
+
+    async def passkeys_file(request: Request) -> Response:
+        """GET: your passkeys (their names and credential ids). POST ``{"add":
+        {credential, key, name}}`` (a passkey set up in the browser) or
+        ``{"remove": credential}``. From the page, signed in, only."""
+        if request.method == "GET":
+            if approvers is None:  # a dashboard started without them: none, and none to set up
+                return JSONResponse({"approvers": [], "rp_id": passkeys.RP_ID,
+                                     "available": False}, headers={"cache-control": "no-store"})
+            try:
+                found = await asyncio.to_thread(passkeys.load, approvers)
+            except (passkeys.ApproversError, OSError) as exc:
+                return JSONResponse({"error": str(exc)}, 500)
+            return JSONResponse({"approvers": found, "rp_id": passkeys.RP_ID, "available": True},
+                                headers={"cache-control": "no-store"})
+        if approvers is None:
+            return JSONResponse({"error": "this dashboard keeps no passkeys"}, 404)
+        if (no := refused(request, "change your passkeys")) is not None:
+            return no
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or len(body) != 1 or not (
+                isinstance(body.get("add"), dict) or isinstance(body.get("remove"), str)):
+            return JSONResponse({"error": 'send {"add": {credential, key, name}} or '
+                                          '{"remove": credential}'}, 400)
+
+        def change() -> list[dict[str, Any]]:
+            with approving:
+                known = passkeys.load(approvers)
+                if "add" in body:
+                    changed = passkeys.merged(known, [{**body["add"], "rp_id": passkeys.RP_ID}])
+                else:
+                    changed = [e for e in known if e["credential"] != body["remove"]]
+                passkeys.save(approvers, changed)
+                return changed
+
+        try:
+            found = await asyncio.to_thread(change)
+        except passkeys.ApproversError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        except OSError:
+            return JSONResponse({"error": "your passkeys could not be written"}, 500)
+        return JSONResponse({"approvers": found})
 
     async def list_hosts(_request: Request) -> Response:
         return JSONResponse({"hosts": hub.statuses() if hub else [],
@@ -977,15 +1043,18 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                 # What waits for a person, each time it changes (seconds left
                 # aside: the page counts those down itself).
                 if asking:
+                    # Each by its id and whether an answer to it was not taken
+                    # (it is open again, the same id, saying why).
                     waiting = await asyncio.to_thread(runs.waiting, directory.name) or []
-                    ids = [a["id"] for a in waiting]
+                    ids = [(a["id"], a.get("unsigned")) for a in waiting]
                     if ids != held:
                         yield _sse("asks", waiting)
                         held = ids
                     ways = await asyncio.to_thread(runs.ways, directory.name) or []
-                    if [w["id"] for w in ways] != listed:
+                    shown = [(w["id"], w.get("unsigned")) for w in ways]
+                    if shown != listed:
                         yield _sse("ways", ways)
-                        listed = [w["id"] for w in ways]
+                        listed = shown
                 await asyncio.sleep(poll)
                 if (directory / "bundle.json").exists():
                     yield _sse("finished", (await asyncio.to_thread(runs.snapshot, directory))[0])
@@ -1088,8 +1157,11 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         if request.method == "GET":
             waiting = await asyncio.to_thread(runs.waiting, name)
             ways = await asyncio.to_thread(runs.ways, name)
-            return (JSONResponse({"asks": waiting, "ways": ways}) if waiting is not None
-                    else JSONResponse({"error": "no such run"}, 404))
+            if waiting is None:
+                return JSONResponse({"error": "no such run"}, 404)
+            signing = await asyncio.to_thread(runs.signing, name)
+            return JSONResponse({"asks": waiting, "ways": ways,
+                                 **({"signing": signing} if signing else {})})
         if (no := refused(request, "answer")) is not None:
             return no
         try:
@@ -1214,6 +1286,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/events", list_events),
         Route("/api/controls", controls_file, methods=["GET", "POST"]),
         Route("/api/hosts", list_hosts),
+        Route("/api/approvers", passkeys_file, methods=["GET", "POST"]),
     ]
 
     class Proxy:

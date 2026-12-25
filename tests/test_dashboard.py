@@ -584,7 +584,7 @@ def test_the_cli_serves_a_runs_directory(tmp_path) -> None:
     finally:
         proc.terminate()
         _, err = proc.communicate(timeout=10)
-    assert f"http://127.0.0.1:{port}" in err
+    assert f"http://localhost:{port}" in err  # as the browser opens it (passkeys need a name)
 
 
 def test_the_kept_policies_and_catalog_are_served_without_following_links(dashboard,

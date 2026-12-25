@@ -470,6 +470,10 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
               <div className="font-semibold text-amber-700 dark:text-amber-400">{a.handover ? "Hand off?" : "Approve?"}</div>
               <div className="truncate">{a.tool}</div>
               {a.maybe_done && <div className="text-amber-700 dark:text-amber-400" data-testid="graph-ask-maybe-done">may have happened already</div>}
+              {a.unsigned && <div className="font-semibold text-red-700 dark:text-red-400" data-testid="graph-ask-unsigned"
+                                  title={a.unsigned === "missing" ? "Your last answer was not taken: not signed with your passkey"
+                                                                  : "Your last answer was not taken: its passkey signature did not hold"}>
+                last answer not signed</div>}
               {a.handover ? (
               <div className="mt-1 flex gap-1">
                 <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"

@@ -308,7 +308,8 @@ def test_a_hand_off_is_answered_from_the_list(page: Any, tmp_path: pathlib.Path)
         listed = _to_list(page)
         rows = listed.get_by_test_id("list-ask")
         sync_api.expect(rows).to_have_count(2, timeout=10000)
-        assert "Hand off?" in rows.first.inner_text()
+        # textContent: a row not drawn yet (content-visibility) has no innerText.
+        assert "Hand off?" in (rows.first.text_content() or "")
         # Choose... opens the choice, as the graph's does.
         rows.first.get_by_test_id("list-ask-handover-choose").click()
         sync_api.expect(page.get_by_test_id("handover-all")).to_be_visible()

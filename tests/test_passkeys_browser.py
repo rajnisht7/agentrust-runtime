@@ -1,0 +1,172 @@
+"""Passkeys in the browser (Chromium's virtual authenticator): one is set up in
+the dashboard; a run started then pins it; an unsigned answer is not taken and
+says so; an answer given in the page is signed, the gateway takes it, the agent
+goes on, and the record carries the signature both verifiers check."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import httpx
+import pytest
+from agentrust_trace import answers
+from agentrust_trace.signals import run_report
+from cryptography.hazmat.primitives import serialization
+
+from agentrust_runtime import approvers as passkeys
+from agentrust_runtime import asks
+from agentrust_runtime.dashboard import COOKIE, create_app
+from tests.conftest import serve
+from tests.test_dashboard_browser import _status, sync_api
+from tests.test_e2e_agents import CLI
+from tests.test_wrapper import AGENT, _template
+
+
+@pytest.fixture(scope="module")
+def browser() -> Iterator[Any]:
+    with sync_api.sync_playwright() as p:
+        launched = p.chromium.launch()
+        yield launched
+        launched.close()
+
+
+@pytest.fixture
+def page(browser: Any) -> Iterator[Any]:
+    context = browser.new_context(viewport={"width": 1400, "height": 900})
+    opened = context.new_page()
+    problems: list[str] = []
+    opened.on("pageerror", lambda e: problems.append(str(e)))
+    opened.problems = problems
+    # A passkey on this "device": it signs when asked, the person verified.
+    cdp = context.new_cdp_session(opened)
+    cdp.send("WebAuthn.enable")
+    cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
+        "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+        "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}})
+    yield opened
+    context.close()
+
+
+def _held(setup: dict[str, Any], runs: pathlib.Path, config: pathlib.Path
+          ) -> tuple[subprocess.Popen[str], pathlib.Path]:
+    """`agentrust run --approvals` with this user's config (its passkeys): an
+    agent asking for the weather tool; returns once the action is held."""
+    tmp = setup["tmp"]
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template()))
+    process = subprocess.Popen(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(setup["cmcp_config"]), "--approvals", "--watch",
+         "--approval-timeout", "120", "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]]),
+             "XDG_CONFIG_HOME": str(config)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        found = sorted(runs.glob(f"*/{asks.ASKS}")) if runs.exists() else []
+        if found and asks.waiting(found[-1]):
+            return process, found[-1].parent
+        if process.poll() is not None:
+            break
+        time.sleep(0.1)
+    process.kill()
+    raise AssertionError(f"the run never held an action: {process.communicate()[1][-800:]}")
+
+
+def test_a_passkey_set_up_here_signs_each_answer(page: Any, setup: dict[str, Any],
+                                                 tmp_path: pathlib.Path) -> None:
+    config = tmp_path / "config"
+    keys = config / "agentrust" / passkeys.FILE
+    runs = tmp_path / "runs"
+    runs.mkdir(mode=0o700)
+    app = create_app(runs, approvers=keys, poll=0.1)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")  # passkeys refuse an IP address
+    process = None
+    try:
+        page.goto(f"{here}/login?code={app.state.sign_in.code()}")
+        # Set one up.
+        page.get_by_test_id("passkeys-open").click()
+        panel = page.get_by_test_id("passkeys")
+        sync_api.expect(panel.get_by_test_id("passkeys-none")).to_be_visible()
+        panel.get_by_test_id("passkey-name").fill("this laptop")
+        panel.get_by_test_id("passkey-add").click()
+        sync_api.expect(panel.get_by_test_id("passkey")).to_have_count(1, timeout=15000)
+        assert panel.get_by_test_id("passkeys-problem").count() == 0
+        [mine] = passkeys.load(keys)
+        assert mine["name"] == "this laptop" and mine["rp_id"] == "localhost"
+        assert mine["key"]["kty"] == "EC" and set(mine["key"]) == {"kty", "crv", "x", "y"}
+        assert keys.stat().st_mode & 0o777 == 0o600
+        panel.get_by_test_id("passkeys-close").click()
+        sync_api.expect(page.get_by_test_id("passkeys-open")).to_contain_text("(1)")
+
+        # A run started now pins it.
+        process, directory = _held(setup, runs, config)
+        contract = json.loads((directory / "contract.json").read_text())
+        assert contract["approvals"]["approvers"] == [mine]
+        page.goto(f"{here}/#run={directory.name}")
+        ask = page.get_by_test_id("ask")
+        sync_api.expect(ask).to_be_visible(timeout=20000)
+
+        # An answer without a signature (as any program could send): not taken, and said.
+        [held] = asks.waiting(directory / asks.ASKS)
+        cookie = page.context.cookies()[0]
+        assert cookie["name"] == COOKIE
+        sent = httpx.post(f"{url}/api/runs/{directory.name}/asks",
+                          content=json.dumps({"id": held["ask"], "allow": True}),
+                          headers={"content-type": "application/json", "origin": url},
+                          cookies={COOKIE: cookie["value"]})
+        assert sent.status_code == 200  # written; the gateway checks it
+        # Said where the person answers (the graph's box for it; the step list too).
+        sync_api.expect(page.get_by_test_id("graph-ask-unsigned")).to_be_visible(timeout=15000)
+        assert process.poll() is None  # still held
+        # Nor from the terminal: a passkey signs in the browser only.
+        refused = subprocess.run([str(CLI), "approve", str(directory), held["ask"]],
+                                 capture_output=True, text=True, timeout=30)
+        assert refused.returncode == 2 and "signed with your passkey only" in refused.stderr
+
+        # Allowed in the page: signed by the passkey, taken, and the agent goes on.
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0
+        bundle = json.loads((directory / "bundle.json").read_text())
+        [approval] = [b for b in bundle["blocks"] if b["kind"] == "approval"]
+        assert approval["body"]["decision"] == "approved" and "signed" in approval["body"]
+        assert answers.check_signed(approval, [mine]) is None
+        report = run_report(bundle["blocks"], bundle["contract"])
+        assert not [f for f in report["signals"] or [] if f["signal"] == "answer_unsigned"]
+        # And as this page verifies it (the TypeScript verifier): no hard rule.
+        assert _status(page, directory.name)[0] in ("info", "none")
+    finally:
+        if process is not None:
+            process.kill()
+        stop()
+    assert page.problems == []
+
+
+def test_on_an_ip_address_the_panel_says_where_passkeys_work(page: Any, tmp_path: pathlib.Path
+                                                             ) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    app = create_app(runs, approvers=tmp_path / "approvers.json")
+    url, stop = serve(app)
+    try:
+        page.goto(f"{url}/login?code={app.state.sign_in.code()}")
+        page.get_by_test_id("passkeys-open").click()
+        note = page.get_by_test_id("passkeys-unavailable")
+        sync_api.expect(note).to_contain_text("passkeys work on http://localhost:")
+        assert note.get_by_role("link").get_attribute("href").startswith("http://localhost:")
+        sync_api.expect(page.get_by_test_id("passkey-add")).to_be_disabled()
+    finally:
+        stop()
+    assert page.problems == []

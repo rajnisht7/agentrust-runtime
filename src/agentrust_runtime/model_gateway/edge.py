@@ -154,7 +154,7 @@ class ModelEdge:
                 self._used[member] += count
         return Recorded(block_digest(block), list(body.get("requested_tools", [])), block["seq"])
 
-    def approve(
+    def answer_body(
         self,
         call: Recorded,
         index: int,
@@ -162,20 +162,14 @@ class ModelEdge:
         allow: bool,
         approver: str,
         guidance: str | None = None,
-        source: str | None = None,
         explore: bool = False,
         remember: str | None = None,
         handover: str | None = None,
         rule: int | None = None,
-    ) -> str:
-        """Sign the answer to action *index* of *call*: an approval naming it, after
-        the call. *guidance*, on a denial, is the contract's guidance commitment
-        whose text went back to the agent; *source*, for a remembered answer, the
-        approval it repeats; *explore*, on a person's denial, that they asked for
-        other ways. Allowing: *remember*, the person allowed this action or tool
-        for the rest of the run; *handover*, allowing a hand-off, what of the
-        run's approvals they handed over. *rule*, on a refusal by the controls,
-        the restriction's position. Returns the block digest."""
+    ) -> dict[str, Any]:
+        """The body of the approval answering action *index* of *call*, as
+        ``approve`` signs it (without ``signed``): what a person's passkey
+        signature is checked against."""
         action = call.requested[index]
         body: dict[str, Any] = {
             "approver": approver,
@@ -195,6 +189,36 @@ class ModelEdge:
             body["handover"] = handover
         if rule is not None and not allow:
             body["rule"] = rule
+        return body
+
+    def approve(
+        self,
+        call: Recorded,
+        index: int,
+        *,
+        allow: bool,
+        approver: str,
+        guidance: str | None = None,
+        source: str | None = None,
+        explore: bool = False,
+        remember: str | None = None,
+        handover: str | None = None,
+        rule: int | None = None,
+        signed: dict[str, Any] | None = None,
+    ) -> str:
+        """Sign the answer to action *index* of *call*: an approval naming it, after
+        the call. *guidance*, on a denial, is the contract's guidance commitment
+        whose text went back to the agent; *source*, for a remembered answer, the
+        approval it repeats; *explore*, on a person's denial, that they asked for
+        other ways. Allowing: *remember*, the person allowed this action or tool
+        for the rest of the run; *handover*, allowing a hand-off, what of the
+        run's approvals they handed over. *rule*, on a refusal by the controls,
+        the restriction's position. *signed*: the person's passkey signature
+        over it, as checked. Returns the block digest."""
+        body = self.answer_body(call, index, allow=allow, approver=approver, guidance=guidance,
+                                explore=explore, remember=remember, handover=handover, rule=rule)
+        if signed is not None:
+            body["signed"] = signed
         parents = [call.digest] + ([source] if source is not None else [])
         return block_digest(self._live.append("approval", body, parents=parents))
 
@@ -235,12 +259,23 @@ class ModelEdge:
         block = self._live.append("authority", body, provenance=provenance or None)
         return block_digest(block), block["seq"]
 
-    def choose(self, alternatives: str, approver: str, index: int | None) -> str:
-        """Sign the answer to *alternatives*: path *index* chosen, or none."""
+    @staticmethod
+    def choice_body(alternatives: str, approver: str, index: int | None) -> dict[str, Any]:
+        """The body of the path_choice answering *alternatives*, as ``choose``
+        signs it (without ``signed``)."""
         body: dict[str, Any] = {"approver": approver, "alternatives": alternatives,
                                 "decision": "declined" if index is None else "chosen"}
         if index is not None:
             body["index"] = index
+        return body
+
+    def choose(self, alternatives: str, approver: str, index: int | None,
+               signed: dict[str, Any] | None = None) -> str:
+        """Sign the answer to *alternatives*: path *index* chosen, or none;
+        *signed*, the person's passkey signature over it, as checked."""
+        body = self.choice_body(alternatives, approver, index)
+        if signed is not None:
+            body["signed"] = signed
         return block_digest(self._live.append("path_choice", body, parents=[alternatives]))
 
     def _args(self, args: Any) -> str:

@@ -153,6 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     servers.add_argument("words", nargs="*")
     sub.add_parser("dashboard-link", help="(run by `agentrust connect` on a server) start its "
                    "dashboard if needed; print its port and a one-time sign-in code")
+    keys = sub.add_parser("approvers", help="your passkeys, which each answer must be signed by "
+                          "(set up in the dashboard); `approvers import` reads JSON on stdin")
+    keys.add_argument("words", nargs="*")
 
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
@@ -193,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
             return _connect(args)
         if args.command == "hosts":
             return _hosts(args)
+        if args.command == "approvers":
+            return _approvers(args)
         if args.command == "dashboard-link":
             from agentrust_runtime import launch as launcher
 
@@ -218,7 +223,7 @@ def _dashboard(args: argparse.Namespace) -> int:
         print(f"agentrust: the dashboard could not hand out sign-in codes: {exc}",
               file=sys.stderr)
         return EXIT_SETUP
-    url = f"http://127.0.0.1:{args.port}"
+    url = f"http://localhost:{args.port}"  # as the browser opens it: passkeys need a name
     print(f"agentrust: dashboard for {args.runs_dir} at {url}\n"
           f"agentrust: sign in to answer (good once, for {CODE_SECONDS} s): "
           f"{url}/login?code={sign_in.code()}; later, `agentrust open --port {args.port}`",
@@ -228,9 +233,12 @@ def _dashboard(args: argparse.Namespace) -> int:
     from agentrust_runtime import hosts as servers
 
     path = args.controls or launch.config_dir(os.environ) / controls.FILE
+    from agentrust_runtime import approvers as passkeys
+
     app = create_app(args.runs_dir, controls=path, sign_in=sign_in,
                      hosts=launch.config_dir(os.environ) / servers.HOSTS_FILE,
-                     ssh_folder=launch.ssh_folder(os.environ))
+                     ssh_folder=launch.ssh_folder(os.environ),
+                     approvers=launch.config_dir(os.environ) / passkeys.FILE)
     # Stopping, the page's open event streams end after 2 seconds: else a stopped
     # dashboard would wait on them, not listening and never gone.
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning",
@@ -260,7 +268,14 @@ def _connect(args: argparse.Namespace) -> int:
         return EXIT_SETUP
     hosts_file = launch.config_dir(environ) / servers.HOSTS_FILE
     folder = launch.ssh_folder(environ)
-    if (code := servers.connect(host, hosts_file, folder, say)) != 0:
+    from agentrust_runtime import approvers as passkeys
+
+    try:
+        mine = passkeys.load(launch.config_dir(environ) / passkeys.FILE)
+    except passkeys.ApproversError as exc:
+        say(f"{exc}; set your passkeys up again in the dashboard")
+        return EXIT_SETUP
+    if (code := servers.connect(host, hosts_file, folder, say, mine)) != 0:
         return code
     try:
         url = launch.dashboard(launch._private_dir(launch.data_dir(environ) / "runs"),
@@ -286,9 +301,48 @@ def _connect(args: argparse.Namespace) -> int:
         say(f"{host.name} is added, but the dashboard could not reach it yet"
             f"{': ' + problem if problem else ''}")
         return 1
-    say(f"connected: {host.name} ({host.destination}); its runs are in the dashboard at {url}")
+    say(f"connected: {host.name} ({host.destination}); its runs are in the dashboard at "
+        f"{launch.page_url(url)}")
     if not args.no_open and not launch.open_browser(launch.signed_in_link(url)):
         say("no browser could be opened; `agentrust open` opens it signed in")
+    return 0
+
+
+def _approvers(args: argparse.Namespace) -> int:
+    """`agentrust approvers`: your passkeys; `import`: add (and remove) passkeys
+    from ``{"approvers": [...], "remove": [credential, ...]}`` on stdin, as
+    `agentrust connect` and the dashboard send them to a server."""
+    from agentrust_runtime import approvers as passkeys
+    from agentrust_runtime import launch
+
+    path = launch.config_dir(os.environ) / passkeys.FILE
+    try:
+        known = passkeys.load(path)
+        if not args.words:
+            for e in known:
+                print(f"{e.get('name', 'passkey')}\t{e['key']['kty']}\t{e['credential']}")
+            if not known:
+                print("no passkeys: answers are not signed; set one up in the dashboard")
+            return 0
+        if args.words != ["import"]:
+            print("agentrust: `agentrust approvers` lists them; `agentrust approvers import` "
+                  "reads them on stdin", file=sys.stderr)
+            return EXIT_SETUP
+        given = json.loads(sys.stdin.read())
+        if not (isinstance(given, dict) and set(given) <= {"approvers", "remove"}
+                and isinstance(given.get("approvers", []), list)
+                and isinstance(given.get("remove", []), list)
+                and all(isinstance(c, str) for c in given.get("remove", []))):
+            raise passkeys.ApproversError('send {"approvers": [...], "remove": [credential, ...]}')
+        gone = set(given.get("remove", []))
+        changed = passkeys.merged([e for e in known if e["credential"] not in gone],
+                                  given.get("approvers", []))
+        passkeys.save(path, changed)
+    except (passkeys.ApproversError, ValueError, OSError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return EXIT_SETUP
+    print(f"agentrust: {len(changed)} passkey{'' if len(changed) == 1 else 's'} kept",
+          file=sys.stderr)
     return 0
 
 
@@ -361,7 +415,8 @@ def _run(args: argparse.Namespace) -> int:
 
 def _watch(args: argparse.Namespace) -> Watch | None:
     """The watch for `agentrust run --watch`, refusing the agent the dashboard
-    runs use (if one was started) and its sign-in codes."""
+    runs use (if one was started), its sign-in codes and its SSH connections, and
+    changes to your passkeys and servers files."""
     if not args.watch:
         if args.approvals:
             raise ValueError("--approvals needs --watch: without it the agent could answer its "
@@ -375,7 +430,12 @@ def _watch(args: argparse.Namespace) -> Watch | None:
         ports = [int(known["port"])]
     except (OSError, ValueError, KeyError, TypeError):
         ports = []
-    return Watch(pathlib.Path.cwd(), closed_ports=ports)
+    from agentrust_runtime import approvers as passkeys
+    from agentrust_runtime import hosts as servers
+
+    config = launch.config_dir(os.environ)
+    return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE],
+                 closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 
 
 def _approvals(args: argparse.Namespace) -> Approvals | None:
@@ -386,7 +446,13 @@ def _approvals(args: argparse.Namespace) -> Approvals | None:
             raise ValueError("the approval options go with --approvals")
         return None
     guidance = _pairs("--deny-guidance", args.deny_guidance, "TOOL=TEXT")
+    from agentrust_runtime import approvers as passkeys
+    from agentrust_runtime import launch
+
+    # Your passkeys (set up in the dashboard): each answer must be signed by one.
+    pinned = passkeys.load(launch.config_dir(os.environ) / passkeys.FILE)
     return Approvals(
+        approvers=tuple(pinned),
         timeout_seconds=args.approval_timeout,
         except_tools=tuple(args.approval_except or ()),
         deny_limit=args.deny_limit,
@@ -411,6 +477,17 @@ def _approve(args: argparse.Namespace) -> int:
     path = args.run_dir / asks.ASKS
     if not path.is_file():
         print(f"agentrust: {args.run_dir} holds no actions for approval", file=sys.stderr)
+        return 2
+    try:
+        contract = json.loads((args.run_dir / "contract.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        contract = {}
+    signed = isinstance(contract, dict) and isinstance(contract.get("approvals"), dict) and bool(
+        contract["approvals"].get("approvers"))
+    if signed and (args.ask is not None or args.choose is not None):
+        # A passkey signs in the browser only: nothing weaker may answer.
+        print(f"agentrust: this run takes answers signed with your passkey only; answer in the "
+              f"dashboard: agentrust open {args.run_dir.name}", file=sys.stderr)
         return 2
     if args.ask is None:
         if args.deny or args.remember or args.explore or args.choose is not None:

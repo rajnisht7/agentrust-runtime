@@ -52,6 +52,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import controls as controls_file
+from agentrust_runtime import approvers as passkeys
 from agentrust_runtime import hosts as servers
 
 #: Where each provider's SDK sends requests unless told otherwise.
@@ -305,7 +306,10 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
     try:
         known = json.loads(state.read_text(encoding="utf-8"))
         url = f"http://127.0.0.1:{int(known['port'])}"
-        if _alive(int(known["pid"])) and _answers(url):
+        # A dashboard whose process is there may be slow to answer on a busy
+        # machine: asked three times before it is replaced (which signs out
+        # every browser on it).
+        if _alive(int(known["pid"])) and any(_answers(url) for _ in range(3)):
             if known.get("sign_in") is not True or known.get("hosts") is not True:
                 # Started before sign-in: it takes answers from any program, so it
                 # may not stay up beside the runs. Started before servers: it would
@@ -368,13 +372,21 @@ def open_browser(url: str) -> bool:
     return True
 
 
+def page_url(url: str) -> str:
+    """The dashboard at *url* as the browser opens it: on localhost, where
+    passkeys work (they refuse an IP address); the service is the same."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://localhost:{parts.port}" if parts.hostname == "127.0.0.1" else url
+
+
 def signed_in_link(url: str, fragment: str = "") -> str:
     """*url* (the dashboard's) as a link that signs the browser in, once, then
     shows the page at *fragment*; the plain page if no code could be had."""
     from agentrust_runtime.dashboard import fetch_code
 
     code = fetch_code(int(urllib.parse.urlsplit(url).port or 0))
-    return f"{url}/login?code={code}{fragment}" if code else f"{url}/{fragment}"
+    page = page_url(url)
+    return f"{page}/login?code={code}{fragment}" if code else f"{page}/{fragment}"
 
 
 def dashboard_link(environ: Mapping[str, str] | None = None, out: Any = None) -> int:
@@ -563,6 +575,12 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     except (controls_file.ControlsError, OSError, UnicodeDecodeError) as exc:
         say(f"{exc}; fix it (the dashboard's Controls shows each problem)")
         return EXIT_SETUP
+    try:
+        # Your passkeys: with them, each answer you give must be signed by one.
+        pinned = passkeys.load(config_dir(environ) / passkeys.FILE)
+    except (passkeys.ApproversError, OSError, UnicodeDecodeError) as exc:
+        say(f"{exc}; set your passkeys up again in the dashboard")
+        return EXIT_SETUP
     routes = upstreams(profile, environ)
     unwatched = "--no-watch" if not options.watch else unavailable()
     if options.approvals and unwatched is not None:
@@ -579,7 +597,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         return EXIT_SETUP
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
     guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem",
-             config_dir(environ) / servers.HOSTS_FILE]
+             config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE]
     # The agent may not reach the dashboard, nor ask it for a sign-in code, nor
     # use its SSH connections to servers.
     watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
@@ -591,7 +609,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             "signs each run's contract; keep it private")
 
     def started(directory: pathlib.Path) -> None:
-        link = f"{url}/#run={directory.name}"
+        link = f"{page_url(url)}/#run={directory.name}"
         say(f"recording {profile.title} as run {directory.name}")
         for line in coverage(profile, routes, unwatched):
             say(f"  {line}")
@@ -605,7 +623,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             contract(getpass.getuser()), key, command, runs_dir=runs, model_upstream=routes,
             keep_content=options.keep_content,
             task=options.task or f"{profile.title} session", name=options.name or profile.title,
-            approvals=Approvals() if options.approvals else None, on_start=started,
+            approvals=Approvals(approvers=tuple(pinned)) if options.approvals else None,
+            on_start=started,
             # Exploring a refusal waits for a person, as approvals do.
             arguments=arguments(profile, options.approvals or rules.explore), watch=watch,
             controls=rules or None)

@@ -89,7 +89,7 @@ def test_the_key_and_the_dashboard_are_reused(home, upstream):
     code, said = _run(home, "--no-open", *AGENT, plan=[["model", "fake-text"]])
     assert code == 0 and "made this machine's requester key" not in said
     assert json.loads((launch.state_dir(home) / "dashboard.json").read_text()) == state
-    assert f"http://127.0.0.1:{state['port']}/#run=" in said
+    assert f"http://localhost:{state['port']}/#run=" in said
     assert len(list((launch.data_dir(home) / "runs").iterdir())) == 2
 
 
@@ -265,8 +265,10 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
     _run(home, "--no-open", *AGENT, plan=[])
     [watch] = seen
     config = launch.config_dir(home).resolve()
-    # The servers file too: an agent may not add a host (or an ssh option) to it.
-    assert watch.guard == [config / "controls.md", config / "requester.pem", config / "hosts.json"]
+    # The servers file too: an agent may not add a host (or an ssh option) to it; nor
+    # a passkey of its own to yours, which every answer must be signed by.
+    assert watch.guard == [config / "controls.md", config / "requester.pem", config / "hosts.json",
+                           config / "approvers.json"]
     # Nor use the dashboard's SSH connections to servers.
     assert watch.closed_paths == [str(launch.ssh_folder(home).resolve())]
 
@@ -713,7 +715,8 @@ def test_the_browser_opens_signed_in(home, upstream, monkeypatch):
     assert code == 0, said
     [run] = list((launch.data_dir(home) / "runs").iterdir())
     [link] = opened
-    assert link.startswith(f"http://127.0.0.1:{launch.DASHBOARD_PORT}/login?code=")
+    # On localhost (passkeys refuse an IP address); the service listens on 127.0.0.1.
+    assert link.startswith(f"http://localhost:{launch.DASHBOARD_PORT}/login?code=")
     assert link.endswith(f"#run={run.name}")
     assert "/login?code=" not in said  # the code is never printed where the agent could see it
     got = httpx.get(link.split("#")[0], follow_redirects=False)
@@ -724,7 +727,8 @@ def test_the_browser_opens_signed_in(home, upstream, monkeypatch):
 
     # `agentrust open` signs another browser in, on the run asked for.
     assert launch.open_dashboard(run.name, None, environ=home, out=io.StringIO()) == 0
-    assert opened[-1].startswith(url + "/login?code=") and opened[-1].endswith(f"#run={run.name}")
+    assert opened[-1].startswith(launch.page_url(url) + "/login?code=")
+    assert opened[-1].endswith(f"#run={run.name}")
 
 
 def test_agentrust_open_with_no_dashboard(home, monkeypatch):
@@ -778,3 +782,27 @@ def test_dashboard_link_starts_the_dashboard_runs_use_and_gives_a_code(home, mon
     assert first.cookies.get("agentrust_session")
     again = httpx.get(f"{url}/login?code={said[0]['code']}", follow_redirects=False)
     assert not again.cookies.get("agentrust_session")  # spent
+
+
+def test_your_passkeys_are_pinned_in_each_run_with_approvals(home, upstream, monkeypatch):
+    """With a passkey set up, a run with approvals pins it (each answer must be
+    signed by it); without approvals, there is nothing to sign."""
+    from agentrust_runtime import approvers as passkeys
+    from tests.passkeys import Passkey
+
+    mine = Passkey().approver()
+    passkeys.save(launch.config_dir(home) / passkeys.FILE, [mine])
+    home["ANTHROPIC_BASE_URL"] = upstream
+    seen: list[Any] = []
+
+    def fake_run(*args: Any, approvals: Any = None, **kw: Any) -> Any:
+        seen.append(approvals)
+        raise RunError("stop here")
+
+    monkeypatch.setattr("agentrust_runtime.run.run_agent", fake_run)
+    _run(home, "--no-open", "--approvals", *AGENT, plan=[])
+    _run(home, "--no-open", *AGENT, plan=[])
+    assert [a.approvers if a else None for a in seen] == [(mine,), None]
+    (launch.config_dir(home) / passkeys.FILE).write_text('{"approvers": [{"credential": "x"}]}')
+    code, said = _run(home, "--no-open", "--approvals", *AGENT, plan=[])
+    assert code == EXIT_SETUP and "set your passkeys up again" in said

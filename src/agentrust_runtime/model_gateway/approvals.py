@@ -39,6 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from agentrust_trace.answers import check_signed
 from agentrust_trace.signals import same_tool
 
 from agentrust_runtime import asks
@@ -109,6 +110,9 @@ class Rules:
     controls_explore: bool = False
     instructions: str | None = None
     cwd: str = "/"
+    #: The person's passkeys (the contract's approvers): with them, an answer a
+    #: person gives counts only signed by one (docs/rfcs/signed-answers.md).
+    approvers: tuple[dict[str, Any], ...] = ()
 
     @classmethod
     def load(cls, path: pathlib.Path) -> Rules:
@@ -136,6 +140,7 @@ class Rules:
             explore_all=data.get("explore_all") is True,
             aliases=dict(data.get("aliases", {})),
             handoff=data.get("handoff"),
+            approvers=tuple(data.get("approvers", [])),
         )
 
     def guide(self, tool: str) -> Guidance | None:
@@ -164,7 +169,8 @@ class Gate:
         self._clock = clock
         self._offset = 0
         self._answers: dict[str, dict[str, Any]] = {}
-        self._choices: dict[str, int | None] = {}  # ways -> the path a person chose
+        # ways -> the path a person chose, and their passkey signature over it.
+        self._choices: dict[str, tuple[int | None, dict[str, Any] | None]] = {}
         # What a person said to allow again: (tool, args commitment) or tool,
         # mapped to the approvals that said so, in order.
         self._actions: dict[tuple[str, str], list[str]] = {}
@@ -268,15 +274,24 @@ class Gate:
         ways = secrets.token_hex(8)
         until = self._clock() + self.rules.timeout_seconds
         asks.append(self.asks_path, {"ways": ways, "edge": "model-gateway", "call": call.digest,
-                                     "paths": paths, "until": round(until, 3)})
+                                     "alternatives": alternatives, "paths": paths,
+                                     "until": round(until, 3)})
+        signed: dict[str, Any] | None = None
         try:
             while True:
                 self._read()
                 if ways in self._choices:
-                    given = self._choices[ways]
+                    given, signed = self._choices[ways]
                     index = given if given is not None and given < len(paths) else None
                     by = PERSON
-                    break
+                    why = self._unsigned("path_choice",
+                                         self.edge.choice_body(alternatives, by, index), signed)
+                    if why is None:
+                        break
+                    # Not the person's signature: as if not answered, and said why.
+                    del self._choices[ways]
+                    asks.append(self.asks_path, {"unsigned": ways, "why": why})
+                    signed = None
                 if self._clock() >= until:
                     index, by = None, TIMEOUT
                     break
@@ -288,11 +303,23 @@ class Gate:
             except Exception:
                 logger.exception("approvals: could not sign a shutdown choice")
             raise
-        digest = await asyncio.to_thread(self._chose, ways, alternatives, by, index)
+        digest = await asyncio.to_thread(self._chose, ways, alternatives, by, index,
+                                         signed if by == PERSON else None)
         return index, digest
 
-    def _chose(self, ways: str, alternatives: str, by: str, index: int | None) -> str:
-        digest = self.edge.choose(alternatives, by, index)
+    def _unsigned(self, kind: str, body: dict[str, Any], signed: Any) -> str | None:
+        """Why a person's answer of *kind* with *body* is not signed by one of
+        the contract's approvers (``missing``, ``invalid``), or None: it is, or
+        the contract pins no approvers."""
+        if not self.rules.approvers:
+            return None
+        block = {"run_id": self.edge.run_id, "kind": kind,
+                 "body": {**body, **({"signed": signed} if signed is not None else {})}}
+        return check_signed(block, list(self.rules.approvers))
+
+    def _chose(self, ways: str, alternatives: str, by: str, index: int | None,
+               signed: dict[str, Any] | None = None) -> str:
+        digest = self.edge.choose(alternatives, by, index, signed)
         asks.append(self.asks_path, {"chosen": ways, "path": index, "by": by, "choice": digest})
         return digest
 
@@ -326,6 +353,9 @@ class Gate:
                 asks.append(self.asks_path, {
                     "ask": ask, "edge": "model-gateway", "call": call.digest, "index": i,
                     "tool": tool.name, "input": _shown(tool.args), "until": round(until, 3),
+                    # The name as the approval records it (a hash for a name that is
+                    # no identifier): what a person's signature is over.
+                    "record_tool": call.requested[i]["tool"],
                     **({"handover": {"all": self.handed("all")}} if handoff else {}),
                     **({"maybe_done": maybe} if maybe is not None else {}),
                 })
@@ -334,10 +364,20 @@ class Gate:
                 now = self._clock()
                 for ask, (i, tool, until) in list(pending.items()):
                     given = self._answers.get(ask)
+                    signed = None
                     if given is not None:
                         allow, by, remember = given["allow"] is True, PERSON, given["remember"]
                         explore, handing = given["explore"], given["handover"]
-                        again = given["again"]
+                        again, signed = given["again"], given["signed"]
+                        why = self._unsigned("approval", self.edge.answer_body(
+                            call, i, approver=PERSON, allow=allow,
+                            **self._recorded(tool, allow, PERSON, remember, explore, handing)),
+                            signed)
+                        if why is not None:
+                            # Not the person's signature: as if not answered, and said why.
+                            del self._answers[ask]
+                            asks.append(self.asks_path, {"unsigned": ask, "why": why})
+                            continue
                     elif now >= until:
                         allow, by, remember, explore, handing = False, TIMEOUT, None, False, None
                         again = False
@@ -356,7 +396,7 @@ class Gate:
                             asks.append(self.asks_path, {"retry": warned})
                     await asyncio.to_thread(
                         self._settle, call, ask, i, tool, allow, by, remember, denied, explore,
-                        handing)
+                        handing, signed)
                 if pending:
                     await asyncio.sleep(self.POLL_SECONDS)
         except BaseException:
@@ -411,27 +451,39 @@ class Gate:
     def _settle(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
         remember: Any, denied: Denials, explore: bool = False,
-        handing: tuple[str, Any] | None = None,
+        handing: tuple[str, Any] | None = None, signed: dict[str, Any] | None = None,
     ) -> None:
         with self._signing():
             self._settle_locked(call, ask, index, tool, allow, by, remember, denied, explore,
-                                handing)
+                                handing, signed)
+
+    def _recorded(self, tool: RequestedTool, allow: bool, by: str, remember: Any, explore: bool,
+                  handing: tuple[str, Any] | None) -> dict[str, Any]:
+        """What an answer's approval records of what the person chose: guidance,
+        explore, remember and handover, as signed (and as their signature covers)."""
+        guide = None if allow else self.rules.guide(tool.name)
+        handoff = allow and by == PERSON and self.hands_off(tool.name)
+        # Allowing a hand-off with no choice of what it hands over hands over all.
+        handover = (handing or ("all", None))[0] if handoff else None
+        return {"guidance": guide.commitment if guide else None,
+                "explore": explore and not allow and by == PERSON,
+                # A hand-off is never allowed again unasked: what it hands over is a choice.
+                "remember": remember if allow and by == PERSON and not handoff else None,
+                "handover": handover}
 
     def _settle_locked(
         self, call: Recorded, ask: str, index: int, tool: RequestedTool, allow: bool, by: str,
         remember: Any, denied: Denials, explore: bool, handing: tuple[str, Any] | None,
+        signed: dict[str, Any] | None = None,
     ) -> None:
         guide = None if allow else self.rules.guide(tool.name)
-        explore = explore and not allow and by == PERSON
-        handoff = allow and by == PERSON and self.hands_off(tool.name)
-        if handoff:
-            remember = None  # never allowed again unasked: what it hands over is a choice
-        # Allowing a hand-off with no choice of what it hands over hands over all.
-        handover, keep = (handing or ("all", None)) if handoff else (None, None)
+        recorded = self._recorded(tool, allow, by, remember, explore, handing)
+        explore, remember = recorded["explore"], recorded["remember"]
+        handover = recorded["handover"]
+        handoff = handover is not None
+        keep = (handing or ("all", None))[1] if handoff else None
         digest = self.edge.approve(call, index, allow=allow, approver=by,
-                                   guidance=guide.commitment if guide else None, explore=explore,
-                                   remember=remember if allow and by == PERSON else None,
-                                   handover=handover)
+                                   signed=signed if by == PERSON else None, **recorded)
         asks.append(self.asks_path, {"closed": ask, "allow": allow, "by": by, "approval": digest})
         if allow:
             self._granted(call, index, digest, handover,
@@ -498,13 +550,15 @@ class Gate:
                     "handover": (handover, entry.get("keep")) if (
                         handover in asks.HANDOVER and entry["allow"]) else None,
                     "again": entry.get("again") is True,  # used only when allowed
+                    "signed": entry["passkey"] if isinstance(entry.get("passkey"), dict) else None,
                 }
             ways = entry.get("choose")
             path = entry.get("path")
             if isinstance(ways, str) and ways not in self._choices and (
                     path is None or (isinstance(path, int) and not isinstance(path, bool)
                                      and path >= 0)):
-                self._choices[ways] = path
+                self._choices[ways] = (
+                    path, entry["passkey"] if isinstance(entry.get("passkey"), dict) else None)
 
 
 def _denial(tool: str, by: str, timeout: int, guide: Guidance | None) -> str:
