@@ -338,6 +338,12 @@ class DelegationEdge:
         #: Agents the run's controls forbid hand-offs to: (pattern, reason).
         self.restricted = [(p, r) for p, r in settings.get("restricted", [])]
         self._used: set[str] = set()  # grants a hand-off has taken
+        from agentrust_runtime import asks
+
+        # Rules a person adds during the run, as the model gateway signs and keeps
+        # them beside the answers file.
+        self.added_path = (self.asks_path.parent / asks.RULES_KEPT
+                           if self.asks_path is not None else None)
         self.poll_seconds = poll_seconds
         self.wait_seconds = wait_seconds
         self.unreachable_seconds = unreachable_seconds
@@ -353,6 +359,26 @@ class DelegationEdge:
         if self.authority is not None:
             self.authority.start()
 
+
+    def _added(self) -> list[tuple[str, str | None]]:
+        """Agents a rule the person added during the run forbids: (pattern, reason)."""
+        if self.added_path is None:
+            return []
+        from agentrust_runtime import controls
+
+        found: list[tuple[str, str | None]] = []
+        try:
+            lines = self.added_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            try:
+                rule = controls.one_rule(json.loads(line)["rule"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if isinstance(rule, controls.Restriction) and rule.kind == "agent":
+                found.append((rule.pattern, rule.reason))
+        return found
     def close(self) -> None:
         """Stop heartbeats and write the last one."""
         if self.authority is not None:
@@ -374,7 +400,7 @@ class DelegationEdge:
             return False, "the task is empty"
         from agentrust_trace.signals import glob
 
-        banned = next((r for p, r in self.restricted if glob(p, agent)), False)
+        banned = next((r for p, r in [*self.restricted, *self._added()] if glob(p, agent)), False)
         if banned is not False:
             return False, (f"handing tasks to {agent} breaks a rule the person running you set"
                            + (f": {banned}" if banned else "") + "; do the task another way")

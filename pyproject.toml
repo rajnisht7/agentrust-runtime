@@ -45,6 +45,7 @@ dev = [
 agentrust-model-gateway = "agentrust_runtime.model_gateway.__main__:main"
 agentrust = "agentrust_runtime.cli:main"
 agentrust-delegate-tool = "agentrust_runtime.delegation.tool:main"
+agentrust-ask-tool = "agentrust_runtime.ask.tool:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentrust_runtime"]

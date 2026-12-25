@@ -10,6 +10,14 @@ import { encodeBase64url } from "@agentrust-io/trust-record-verify";
 import { signAnswer, type Approver, type PasskeySignature } from "./passkeys";
 import { freshSalt, ruleMembers } from "./added";
 
+/** One field of the answer a question needs (agentrust_runtime/ask/tool.py). */
+export interface QuestionField {
+  name: string;
+  type: "text" | "number" | "yes_no" | "choice";
+  label?: string;
+  options?: string[];
+}
+
 export interface Ask {
   id: string;
   /** The model_call block that asked for the action, and the action's position in it. */
@@ -41,6 +49,10 @@ export interface Ask {
   /** The tool's name as the approval records it (a hash for a name that is no
    * identifier): what an answer is signed over. */
   record_tool?: string;
+  /** A question the agent asked you (the person.ask tool), and the fields of
+   * the answer it needs. */
+  question?: string;
+  fields?: QuestionField[];
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */
@@ -204,7 +216,8 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
-type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule", members: Record<string, unknown>] | null;
+type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input",
+               members: Record<string, unknown>] | null;
 
 /** What the watch records of a person's answer to a call it held, as they sign it. */
 export function heldMembers(ask: Ask, allow: boolean, nonce: string): Record<string, unknown> {
@@ -259,6 +272,41 @@ export async function answerAsk(run: string, id: string, allow: boolean, remembe
                      ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}),
                      ...(restore ? { restore } : {}), ...(again ? { again } : {}),
                      ...(passkey ? { passkey, ...(change ? { nonce } : {}) } : {}) });
+}
+
+/** Answer a question the agent asked (*input*, the fields it asked for), or
+ * decline it (null). In a run that pins passkeys, signed over exactly that. */
+export async function answerQuestion(run: string, id: string, input: Record<string, unknown> | null,
+): Promise<string | null> {
+  const nonce = freshNonce();
+  const passkey = input === null ? null
+    : await signed(run, () => ["input", { ask: id, input, nonce }]);
+  if (typeof passkey === "string") return passkey;
+  return post(run, { id, allow: input !== null, ...(input !== null ? { input } : {}),
+                     ...(passkey ? { passkey, nonce } : {}) });
+}
+
+/** *values* (as typed in the form) as the answer *fields* need: numbers as
+ * numbers; or what is missing. */
+export function questionInput(fields: readonly QuestionField[], values: Record<string, string | boolean>,
+): Record<string, unknown> | string {
+  const out: Record<string, unknown> = {};
+  for (const field of fields) {
+    const value = values[field.name];
+    const name = field.label ?? field.name;
+    if (field.type === "yes_no") out[field.name] = value === true;
+    else if (field.type === "number") {
+      const n = typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+      if (!Number.isFinite(n)) return `${name}: give a number`;
+      out[field.name] = n;
+    } else if (field.type === "choice") {
+      if (typeof value !== "string" || !field.options?.includes(value)) return `${name}: choose one`;
+      out[field.name] = value;
+    } else {
+      out[field.name] = typeof value === "string" ? value : "";
+    }
+  }
+  return out;
 }
 
 /** What the gateway's approval of *ask* records of the person's answer, as it

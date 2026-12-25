@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 PERSON = "local-user"
 #: Beside the run: each rule a person added during it, with its text and the
 #: salt its commitments are made with (for the run's owner; never signed).
-RULES_KEPT = "rules-added.jsonl"
+RULES_KEPT = asks.RULES_KEPT
 TIMEOUT = "timeout"
 REMEMBERED = "remembered"
 SHUTDOWN = "shutdown"

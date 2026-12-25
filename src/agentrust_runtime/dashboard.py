@@ -450,7 +450,8 @@ class Runs:
                  "tool": e.get("tool"), "input": e.get("input"),
                  "seconds_left": max(0, round(float(e["until"]) - now)),
                  **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge", "held",
-                                      "maybe_done", "unsigned", "record_tool", "commitment")
+                                      "maybe_done", "unsigned", "record_tool", "commitment",
+                                      "question", "fields")
                     if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 
@@ -1255,7 +1256,9 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             directory = runs.directory(name)
             rules = (await asyncio.to_thread(asks.rule_results, directory / asks.ASKS)
                      if directory is not None and (directory / asks.ASKS).exists() else [])
+            restartable = directory is not None and (directory / asks.RESTARTABLE).exists()
             return JSONResponse({"asks": waiting, "ways": ways, "rules": rules,
+                                 "restartable": restartable,
                                  **({"signing": signing} if signing else {})})
         if (no := refused(request, "answer")) is not None:
             return no

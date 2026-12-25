@@ -654,7 +654,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 # Exploring a refusal waits for a person, as approvals do.
                 arguments=arguments(profile, options.approvals or rules.explore),
                 watch=new_watch(),
-                controls=controls_file.with_run(rules, added) or None, continues=continues)
+                controls=controls_file.with_run(rules, added) or None, continues=continues,
+                restartable=True)
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP

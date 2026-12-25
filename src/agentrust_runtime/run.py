@@ -330,6 +330,7 @@ class RecordedRun:
         parent: Mapping[str, str] | None = None,
         continues: Mapping[str, str] | None = None,
         delegate: Mapping[str, str] | None = None,
+        restartable: bool = False,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -416,6 +417,9 @@ class RecordedRun:
         self.stopped: str | None = None
         #: The rules a person restarted the run with, once they did.
         self.restart: list[str] | None = None
+        # A person may restart it from the dashboard: the launcher starts the
+        # agent again (asks.RESTARTABLE marks the run so).
+        self.restartable = restartable
         self._stop_lock = threading.Lock()  # the watcher's checks and the last one
         #: The agent's process, while run_agent runs one (stopped when an edge asks).
         self.agent: subprocess.Popen[bytes] | None = None
@@ -438,6 +442,8 @@ class RecordedRun:
         _write(directory / "commitment.key", _b64(commitment_key) + "\n", 0o600)
         # Every run: a person may revoke what the agent may do, with or without approvals.
         asks.create(directory / asks.ASKS)
+        if self.restartable:
+            _write(directory / asks.RESTARTABLE, "", 0o600)
         if watch is not None:
             # The watch holds what breaks a restriction, and keeps the agent off
             # the run's answers (with or without controls).
@@ -524,6 +530,9 @@ class RecordedRun:
                        "AGENTRUST_DELEGATE_TOKEN": self._delegate_token}
             if "cmcp" in self.edges:
                 assert self.cmcp_config is not None
+                # Tools cMCP starts may ask the person (agentrust-ask-tool): where the
+                # run's answers file is. The agent does not get it.
+                env = {**env, "AGENTRUST_RUN_DIR": str(self.directory)}
                 _start_cmcp(self.edges["cmcp"], self.cmcp_config, self.directory, env,
                             approvals=self._approval_rules is not None,
                             max_steps=limits.get("max_steps"),
@@ -783,6 +792,7 @@ def run_agent(
     watch: Watch | None = None,
     controls: Controls | None = None,
     continues: Mapping[str, str] | None = None,
+    restartable: bool = False,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -794,7 +804,8 @@ def run_agent(
     *watch*: record what the agent does on this machine, *controls*: the rules
     the person keeps for it (RecordedRun). *continues*, ``{"run", "by"}``: the
     run this one takes over from, which a person restarted with new rules; a
-    run a person restarts returns them (RunResult.restart)."""
+    run a person restarts returns them (RunResult.restart); only a *restartable*
+    run, whose caller starts the agent again, takes a restart."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
@@ -802,7 +813,7 @@ def run_agent(
                            keep_content=keep_content,
                            task=task, name=name, command=command, delegate=delegate,
                            approvals=approvals, watch=watch, controls=controls,
-                           continues=continues)
+                           continues=continues, restartable=restartable)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()

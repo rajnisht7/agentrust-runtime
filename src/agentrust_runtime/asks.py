@@ -82,6 +82,11 @@ import time
 from typing import Any
 
 ASKS = "approvals.jsonl"
+#: In a run's folder when the launcher started it and restarts it on request.
+RESTARTABLE = "restartable"
+#: Beside the answers file: the rules a person added during the run, as the
+#: model gateway signed them ({"block", "salt", "rule"}, 0600).
+RULES_KEPT = "rules-added.jsonl"
 #: What a person's answer may ask to remember for the rest of the run.
 REMEMBER = ("action", "tool")
 #: What a person may revoke during a run, and the edges that enforce each kind
@@ -167,7 +172,8 @@ HANDOVER = ("all", "none", "selected")
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
            explore: bool = False, handover: str | None = None,
            keep: list[str] | None = None, restore: bool = False, again: bool = False,
-           passkey: dict[str, str] | None = None, nonce: str | None = None) -> bool:
+           passkey: dict[str, str] | None = None, nonce: str | None = None,
+           input: dict[str, Any] | None = None) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
     Allowing an action that may have happened already (``maybe_done``), it is
     retried as the same operation, which a service with a Commit Guard does at
@@ -208,14 +214,20 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["restore"] = True
     if again:
         entry["again"] = True
+    if input is not None and (not allow or open_[ask].get("edge") != "person"):
+        raise ValueError("an input answers a question the agent asked, allowing it")
     if nonce is not None and (passkey is None or not (
-            "authority" in open_[ask] or open_[ask].get("edge") == "watch")):
+            "authority" in open_[ask] or open_[ask].get("edge") in ("watch", "person"))):
         raise ValueError("a nonce goes with a signed answer to a held use of what was revoked, "
                          "or to a call the watch held")
     if passkey is not None:
         entry["passkey"] = _passkey(passkey)
     if nonce is not None:
         entry["nonce"] = _nonce(nonce)
+    if input is not None:
+        if not isinstance(input, dict) or len(json.dumps(input)) > 16384:
+            raise ValueError("an input is an object of the fields asked for")
+        entry["input"] = input
     append(path, entry)
     return True
 
@@ -380,6 +392,9 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
         if (set(body) != {"restart"} or not isinstance(rules, list) or not 1 <= len(rules) <= 32
                 or not all(isinstance(r, str) and len(r) <= 1024 for r in rules)):
             return 400, {"error": 'send {"restart": [one to 32 rule lines]}'}
+        if not (path.parent / RESTARTABLE).exists():
+            return 409, {"error": "this run cannot be restarted: only a run `agentrust <agent>` "
+                                  "started is restarted with new rules"}
         try:
             from agentrust_runtime import controls
 
@@ -432,7 +447,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
                                                     "handover", "keep", "restore", "again",
-                                                    "passkey", "nonce"}
+                                                    "passkey", "nonce", "input"}
             or body.get("restore") not in (None, True)
             or body.get("again") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
@@ -447,7 +462,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
                       explore=body.get("explore") is True, handover=body.get("handover"),
                       keep=body.get("keep"), restore=body.get("restore") is True,
                       again=body.get("again") is True, passkey=body.get("passkey"),
-                      nonce=body.get("nonce"))
+                      nonce=body.get("nonce"), input=body.get("input"))
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

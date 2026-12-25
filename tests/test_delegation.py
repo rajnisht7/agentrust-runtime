@@ -307,8 +307,32 @@ def test_a_restricted_agent_is_refused_before_anything_is_sent(tmp_path: pathlib
     edge.peers = {"worker": "http://127.0.0.1:9", "x": "http://127.0.0.1:9"}
     edge.restricted = [("w*", "it is slow"), ("x", None)]
     edge.authority = None
+    edge.added_path = None
     ok, why = edge.delegate("worker", "find trees")
     assert not ok and why == ("handing tasks to worker breaks a rule the person running you set: "
                               "it is slow; do the task another way")
     ok, why = edge.delegate("x", "find trees")
     assert not ok and why.startswith("handing tasks to x breaks a rule") and "set;" in why
+
+
+def test_an_agent_a_rule_added_during_the_run_forbids_is_refused(tmp_path: pathlib.Path) -> None:
+    """The model gateway signs and keeps a rule a person adds mid-run
+    (RULES_KEPT); the edge reads it before each hand-off."""
+    from agentrust_runtime.model_gateway.approvals import RULES_KEPT
+
+    edge = delegation.DelegationEdge.__new__(delegation.DelegationEdge)
+    edge.peers = {"worker": "http://127.0.0.1:9", "planner": "http://127.0.0.1:9"}
+    edge.restricted = []
+    edge.authority = None
+    edge.added_path = tmp_path / RULES_KEPT
+    kept = [{"block": "sha256:" + "1" * 64, "salt": "c2FsdA", "rule": "prefer: be brief"},
+            {"block": "sha256:" + "2" * 64, "salt": "c2FsdA", "rule": "restrict tool worker"},
+            {"block": "sha256:" + "3" * 64, "salt": "c2FsdA",
+             "rule": "restrict agent work*: it costs too much"}]
+    edge.added_path.write_text("".join(json.dumps(k) + "\n" for k in kept) + "not json\n")
+    ok, why = edge.delegate("worker", "find trees")
+    assert not ok and why == ("handing tasks to worker breaks a rule the person running you set: "
+                              "it costs too much; do the task another way")
+    assert edge._added() == [("work*", "it costs too much")]  # a tool rule is not an agent's
+    edge.added_path.unlink()
+    assert edge._added() == []

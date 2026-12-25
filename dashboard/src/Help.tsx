@@ -42,6 +42,10 @@ export function Help({ onClose }: { onClose: () => void }) {
           <Word w="Approvals">Every action you allowed or denied, across runs, and how long agents waited.</Word>
           <Word w="Agents">Who each agent in the run is, what it may do and must ask; revoke and restore here.</Word>
           <Word w="Add to controls">Make a rule (restrict or prefer) of a step or the run, for the agent's next runs.</Word>
+          <Word w="Add a rule">While a run goes on: a rule for the rest of this run only, signed into its record. Or
+            restart the agent with new rules (runs <code>agentrust &lt;agent&gt;</code> started).</Word>
+          <Word w="The agent asks">A question the agent asks you (cMCP's person.ask tool): answer it in its form, or
+            decline. The agent waits for you, 5 minutes at most.</Word>
           <Word w="Details">What each step did, from its signed record and the content kept with it.</Word>
         </dl>
 

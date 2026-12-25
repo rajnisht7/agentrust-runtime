@@ -24,7 +24,7 @@ import { RulePicker } from "./RulePicker";
 import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
-import { addRule, answerAsk, checkedGuidance, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
+import { addRule, answerAsk, answerQuestion, checkedGuidance, questionInput, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -692,6 +692,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
           {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
                                       onChoose={(path) => void choose(selectedWays, path)} />
+            : selectedAsk?.question !== undefined ? <QuestionDetail key={selectedAsk.id} ask={selectedAsk}
+                                    left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(input) => void answering(selectedAsk.id,
+                                      answerQuestion(run.name, selectedAsk.id, input),
+                                      input === null ? "Declined the question" : "Answered the agent")} />
             : selectedAsk?.held ? <HeldDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow) => void answer(selectedAsk, allow)} />
             : selectedAsk?.authority ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
@@ -1566,6 +1571,22 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
       </div>
     );
   }
+  if (ask.question !== undefined) {
+    return (
+      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
+           className={`flex h-full w-full items-center gap-2 border-l-4 border-sky-500 bg-sky-50 px-2 text-xs dark:bg-sky-950 ${
+             selected ? "ring-1 ring-inset ring-sky-500" : ""}`}>
+        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                title="The agent asks you: choose to answer">
+          <span className="shrink-0 font-semibold text-sky-800 dark:text-sky-300">The agent asks:</span>
+          <span className="min-w-0 truncate" data-testid="ask-question">{ask.question}</span>
+        </button>
+        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
+        <button disabled={busy} onClick={() => onSelect(`ask:${ask.id}`)} data-testid="ask-answer"
+                className="shrink-0 rounded bg-sky-700 px-2 text-white hover:bg-sky-800 disabled:opacity-50">Answer</button>
+      </div>
+    );
+  }
   if (ask.authority) {
     const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
     return (
@@ -1750,7 +1771,70 @@ function WaysDetail({ ways, left, busy, onChoose }: {
   );
 }
 
-/** A held action in full, with every answer. */
+/** A question the agent asked you: a form of the fields it needs. */
+function QuestionDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (input: Record<string, unknown> | null) => void;
+}) {
+  const fields = ask.fields ?? [];
+  const [values, setValues] = useState<Record<string, string | boolean>>({});
+  const [problem, setProblem] = useState<string | null>(null);
+  const set = (name: string, value: string | boolean) => setValues((v) => ({ ...v, [name]: value }));
+  const box = "w-full rounded border border-neutral-300 bg-transparent px-1.5 py-1 dark:border-neutral-700";
+  return (
+    <form data-testid="question-detail" onSubmit={(e) => {
+      e.preventDefault();
+      const input = questionInput(fields, values);
+      if (typeof input === "string") return setProblem(input);
+      setProblem(null);
+      onAnswer(input);
+    }}>
+      <h3 className="mb-1 text-sm font-semibold">The agent asks you</h3>
+      <p className="mb-3 whitespace-pre-wrap" data-testid="question-text">{ask.question}</p>
+      {fields.map((field) => {
+        const label = field.label ?? field.name.replaceAll("_", " ");
+        const id = `q-${ask.id}-${field.name}`;
+        return (
+          <div key={field.name} className="mb-2">
+            {field.type === "yes_no" ? (
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={values[field.name] === true} data-testid={`question-${field.name}`}
+                       onChange={(e) => set(field.name, e.target.checked)} />
+                {label}
+              </label>
+            ) : (
+              <>
+                <label htmlFor={id} className="mb-0.5 block font-medium">{label}</label>
+                {field.type === "choice" ? (
+                  <select id={id} value={String(values[field.name] ?? "")} className={box}
+                          data-testid={`question-${field.name}`} onChange={(e) => set(field.name, e.target.value)}>
+                    <option value="" disabled>Choose…</option>
+                    {(field.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                ) : (
+                  <input id={id} type={field.type === "number" ? "number" : "text"} step="any" className={box}
+                         value={String(values[field.name] ?? "")} data-testid={`question-${field.name}`}
+                         onChange={(e) => set(field.name, e.target.value)} />
+                )}
+              </>
+            )}
+          </div>
+        );
+      })}
+      {problem && <p className="mb-2 text-red-700 dark:text-red-400" data-testid="question-problem">{problem}</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="submit" disabled={busy} data-testid="question-send"
+                className="rounded bg-sky-700 px-2 py-1 text-white hover:bg-sky-800 disabled:opacity-50">Send answer</button>
+        <button type="button" disabled={busy} onClick={() => onAnswer(null)} data-testid="question-decline"
+                className="rounded bg-neutral-500 px-2 py-1 text-white hover:bg-neutral-600 disabled:opacity-50">Decline</button>
+      </div>
+      <p className="mt-3 text-neutral-500">
+        Not answered in {left} s, the agent is told no one answered. cMCP records the question and your answer as the
+        tool's call and result.
+      </p>
+    </form>
+  );
+}
+
 /** A use of what a person revoked, held: what it is, and the three answers. */
 function HeldDetail({ ask, left, busy, onAnswer }: {
   ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean) => void;
@@ -2097,11 +2181,23 @@ function AddRuleMenu({ run }: { run: string }) {
 /** Restart the agent with new rules: this run stops, and the launcher starts
  * the agent again with them added as the new run's own (it names this run). */
 function RestartWith({ run }: { run: string }) {
+  const [restartable, setRestartable] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void fetch(`api/runs/${encodeURIComponent(run)}/asks`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((got: { restartable?: boolean } | null) => current && setRestartable(got?.restartable === true))
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [run]);
   const [open, setOpen] = useState(false);
   const [lines, setLines] = useState("");
   const [sure, setSure] = useState(false);
   const [said, setSaid] = useState<{ text: string; good: boolean } | null>(null);
   const rules = lines.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!restartable) return null;  // only a run the launcher started is restarted
   if (!open) {
     return (
       <button type="button" onClick={() => setOpen(true)} data-testid="restart-open"

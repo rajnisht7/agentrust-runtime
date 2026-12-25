@@ -569,6 +569,28 @@ delete or rename of `controls.md`, the requester key or the run's answers file
 (`controls_tampered`, hard). So an agent running as you cannot loosen its rules
 or answer its own approvals.
 
+### Rules for one run
+
+`agentrust --rule 'prefer: also give the chance of rain' <agent>` (repeatable)
+adds rules for this run only, on top of `controls.md`: a run rule can restrict
+more or prefer more, never loosen a rule kept there (`limit` and `explore` stay
+in `controls.md`). The contract shows them as the run's own (`layer: "run"`).
+
+While a run goes on, the dashboard's **Add a rule** adds one more for the rest
+of that run: a restrict rule on a tool, model, agent or command, or a prefer
+rule. The model gateway takes it, signs it into the record as a `rule` block
+(holding from there on), and adds it to every later model call's instructions;
+an agent rule is kept by the cA2A edge too, from its next hand-off.
+A path, host or program rule is not taken mid-run yet (the watch cannot be
+told). In a run that pins your passkeys, a rule counts only signed by one. To
+start a run whose rules cannot change, give `--lock-rules`; trace-spec flags a
+rule added to a locked run (`rule_not_allowed`, hard).
+
+**Restart with new rules** (in the same menu, for runs `agentrust <agent>`
+started) stops the run and starts the agent again with the same task and
+those rules as the new run's own. The new run's `run_start` names the old one
+(`continues`), and each run's page links to the other; each verifies on its own.
+
 The contract signs the rules: a tool, model or agent by its pattern, anything
 else by a salted commitment, and the text added to each call by a commitment;
 the patterns, reasons and salt are kept in the run folder (`controls.json`,
@@ -576,6 +598,27 @@ the patterns, reasons and salt are kept in the run folder (`controls.json`,
 model call that carried the text says `preferred`. trace-spec flags a
 restricted tool, model or agent used anyway (`restricted_used`) and a call
 without the text (`preferences_not_sent`).
+
+## When the agent asks you
+
+Give a run cMCP with the `person.ask` tool in its catalog, and the agent can
+ask you a question and wait for the answer:
+
+```yaml
+servers:
+  - name: Person
+    command: agentrust-ask-tool
+    measure_target: /path/to/agentrust_runtime/ask/tool.py
+```
+
+The agent names the fields it needs (`text`, `number`, `yes_no`, or `choice`
+with its options). The question shows in the dashboard as **The agent asks**;
+**Answer** opens a form of those fields, checked before it is sent, and
+**Decline** says no. The agent gets your answer as the tool's result, or that
+you declined, or, after 5 minutes (`AGENTRUST_ASK_SECONDS`), that no one
+answered. cMCP records the question and the answer as the tool's call and
+result, as for any tool. In a run that pins your passkeys, an answer counts only
+signed by one, over exactly what it answers and the question it answers.
 
 ## Dashboard
 
