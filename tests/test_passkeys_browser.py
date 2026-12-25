@@ -170,3 +170,82 @@ def test_on_an_ip_address_the_panel_says_where_passkeys_work(page: Any, tmp_path
     finally:
         stop()
     assert page.problems == []
+
+
+def _set_up_passkey(page: Any, here: str, app: Any, keys: pathlib.Path) -> dict[str, Any]:
+    page.goto(f"{here}/login?code={app.state.sign_in.code()}")
+    page.get_by_test_id("passkeys-open").click()
+    panel = page.get_by_test_id("passkeys")
+    panel.get_by_test_id("passkey-name").fill("this laptop")
+    panel.get_by_test_id("passkey-add").click()
+    sync_api.expect(panel.get_by_test_id("passkey")).to_have_count(1, timeout=15000)
+    panel.get_by_test_id("passkeys-close").click()
+    [mine] = passkeys.load(keys)
+    return mine
+
+
+def test_revoking_restoring_and_allowing_once_are_signed_too(page: Any, setup: dict[str, Any],
+                                                             tmp_path: pathlib.Path) -> None:
+    config = tmp_path / "config"
+    keys = config / "agentrust" / passkeys.FILE
+    runs = tmp_path / "runs"
+    runs.mkdir(mode=0o700)
+    app = create_app(runs, approvers=keys, poll=0.1)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")
+    process = None
+    try:
+        mine = _set_up_passkey(page, here, app, keys)
+        process, directory = _held(setup, runs, config)
+        page.goto(f"{here}/#run={directory.name}")
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=20000)
+        page.get_by_test_id("agents-open").click()
+
+        def control(kind: str, key: str) -> Any:
+            return page.locator(f'[data-testid="authority-control"][data-kind="{kind}"]'
+                                f'[data-key="{key}"]')
+
+        model, tool = control("model", "fake-agent"), control("tool", "weather.get")
+        model.click()  # signed by the passkey; the model gateway signs the revoke
+        sync_api.expect(model).to_have_text("Restore", timeout=15000)
+        tool.click()  # and cMCP the tool's
+        sync_api.expect(tool).to_have_text("Restore", timeout=15000)
+        # A restore without a signature (as any program could send): not taken, and said.
+        path = directory / asks.ASKS
+        cookie = page.context.cookies()[0]
+        sent = httpx.post(f"{url}/api/runs/{directory.name}/asks",
+                          content=json.dumps({"authority": "restore", "kind": "tool",
+                                              "name": "weather.get"}),
+                          headers={"content-type": "application/json", "origin": url},
+                          cookies={COOKIE: cookie["value"]})
+        assert sent.status_code == 200
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not [
+                e for e in asks.read(path)[0] if "unsigned_change" in e]:
+            time.sleep(0.1)
+        assert {"unsigned_change": None, "edge": "cmcp", "why": "missing"} in asks.read(path)[0]
+        page.wait_for_timeout(500)
+        sync_api.expect(tool).to_have_text("Restore")  # still revoked
+        model.click()  # restored from the panel, signed
+        sync_api.expect(model).to_have_text("Revoke", timeout=15000)
+        page.keyboard.press("Escape")
+        page.get_by_test_id("ask-allow").click()  # the held action, signed
+        sync_api.expect(page.get_by_test_id("ask-revoked")).to_contain_text(
+            "weather.get", timeout=20000)
+        page.get_by_test_id("ask-allow-once").click()  # cMCP's held call, signed
+        assert process.wait(60) == 0
+        bundle = json.loads((directory / "bundle.json").read_text())
+        changes = [b for b in bundle["blocks"] if b["kind"] == "authority"]
+        assert sorted((b["edge"], b["body"]["change"]) for b in changes) == [
+            ("cmcp", "allow_once"), ("cmcp", "revoke"),
+            ("model-gateway", "restore"), ("model-gateway", "revoke")]
+        for b in changes:  # each signed by the passkey, as both verifiers check it
+            assert answers.check_signed(b, [mine]) is None, b["body"]
+        report = run_report(bundle["blocks"], bundle["contract"])
+        assert [f for f in report["signals"] or [] if f["severity"] == "hard"] == []
+        assert _status(page, directory.name)[0] in ("info", "none")
+    finally:
+        if process is not None:
+            process.kill()
+        stop()
+    assert page.problems == []

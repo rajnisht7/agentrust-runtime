@@ -26,12 +26,12 @@ See docs/rfcs/run-groups.md in trace-spec for what the blocks mean.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import logging
 import os
 import pathlib
 import re
-import contextlib
-import logging
 import secrets
 import threading
 import time
@@ -45,6 +45,8 @@ from typing import Any, NamedTuple
 from agentrust_trace.behavior import block_digest
 from agentrust_trace.edge import ATTESTATION, RunContext, Sink, committer_for, open_edge
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from agentrust_runtime.signed_changes import Changes
 
 #: An agent name, as `agent:<name>` in a credential's scope and on the command line.
 AGENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -89,13 +91,15 @@ def write_delegate_file(
     asks_path: pathlib.Path | None = None,
     approvals: bool = False,
     restricted: Sequence[tuple[str, str | None]] = (),
+    approvers: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Issue the run's credential and write the edge's settings (0600). Returns
     the token the agent.delegate tool must present to the edge. *asks_path*:
     the run's approvals.jsonl, where a person may revoke an agent; *approvals*,
     whether the run also holds each action for a person (then each hand-off
     carries what of them the person handed over). *restricted*: agents the
-    run's controls forbid it to hand tasks to, each (pattern, reason)."""
+    run's controls forbid it to hand tasks to, each (pattern, reason).
+    *approvers*: the contract's, whose signatures a person's change needs."""
     from ca2a_runtime.delegation.credential import DelegationCredential
 
     for name, url in peers.items():
@@ -124,6 +128,7 @@ def write_delegate_file(
         "token": token,
         **({"asks": str(asks_path), "approvals": approvals} if asks_path is not None else {}),
         **({"restricted": [list(r) for r in restricted]} if restricted else {}),
+        **({"approvers": [dict(a) for a in approvers]} if approvers else {}),
     }
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -155,20 +160,24 @@ class AgentAuthority:
     WAIT_SECONDS = 300
     PERSON = "local-user"
 
-    def __init__(self, asks_path: pathlib.Path, sign: Callable[[str, str, str], str], *,
+    def __init__(self, asks_path: pathlib.Path, sign: Callable[..., str], *,
                  wait_seconds: float = WAIT_SECONDS,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 changes: Changes | None = None) -> None:
+        """*sign*: (how, name, by, signature) -> digest; *changes*: checks a
+        person's signed changes (none: every change counts)."""
         self.asks_path = asks_path
         self._sign_block = sign
+        self.changes = changes if changes is not None else Changes("")
         self.wait_seconds = wait_seconds
         self._clock = clock
         #: Held from deciding a hand-off to signing it, and while a change is signed.
         self.lock = threading.RLock()
         self._offset = 0
-        self._queue: list[tuple[str, str]] = []
+        self._queue: list[tuple[str, str, dict[str, Any]]] = []
         self._revoked: set[str] = set()
         self._once: Counter[str] = Counter()
-        self._answers: dict[str, tuple[bool, bool]] = {}
+        self._answers: dict[str, tuple[bool, bool, dict[str, Any]]] = {}
         self._stopping = threading.Event()
         self._watcher: threading.Thread | None = None
 
@@ -200,17 +209,25 @@ class AgentAuthority:
                 how, name = entry.get("authority"), entry.get("name")
                 if how in ("revoke", "restore") and entry.get("kind") == "agent" and (
                         isinstance(name, str) and name):
-                    self._queue.append((how, name))
+                    self._queue.append((how, name, entry))
                 ask = entry.get("answer")
                 if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                         ask not in self._answers):
                     allow = entry["allow"]
-                    self._answers[ask] = (allow, allow and entry.get("restore") is True)
+                    self._answers[ask] = (allow, allow and entry.get("restore") is True, entry)
             while self._queue:
-                how, name = self._queue[0]
+                how, name, entry = self._queue[0]
                 if (how == "revoke") != (name in self._revoked):
-                    self._sign(how, name, self.PERSON)
+                    signature = self.changes.members(entry)
+                    why = self.changes.why(self._body(how, name, signature))
+                    if why is None:
+                        self._sign(how, name, self.PERSON, signature)
+                    else:  # not the person's change: nothing changes
+                        Changes.refuse(self.asks_path, "ca2a", entry, why)
                 self._queue.pop(0)
+
+    def _body(self, how: str, name: str, signature: Mapping[str, Any]) -> dict[str, Any]:
+        return {"change": how, "kind": "agent", "name": name, "by": self.PERSON, **signature}
 
     def take(self, agent: str) -> bool:
         """Whether a hand-off to *agent* may be made now; call under ``lock``. A
@@ -239,16 +256,24 @@ class AgentAuthority:
                                      "authority": {"kind": "agent", "name": agent},
                                      "until": round(until, 3)})
         how: str | None
+        signature: dict[str, Any] = {}
         while True:
             self.sync()
             with self.lock:
                 given = self._answers.get(ask)
                 back = agent not in self._revoked
+                if given is not None and not back:
+                    how = "restore" if given[1] else "allow_once" if given[0] else "keep"
+                    signature = self.changes.members(given[2])
+                    why = self.changes.why(self._body(how, agent, signature))
+                    if why is not None:  # not the person's answer: the hand-off still waits
+                        del self._answers[ask]
+                        Changes.refuse(self.asks_path, "ca2a", given[2], why)
+                        given = None
             if back:
                 how, by = None, self.PERSON  # restored meanwhile: nothing to sign
                 break
             if given is not None:
-                how = "restore" if given[1] else "allow_once" if given[0] else "keep"
                 by = self.PERSON
                 break
             if self._clock() >= until:
@@ -258,14 +283,15 @@ class AgentAuthority:
         with self.lock:
             digest = None
             if how is not None and agent in self._revoked:
-                digest = self._sign(how, agent, by)
+                digest = self._sign(how, agent, by, signature if by == self.PERSON else None)
             asks.append(self.asks_path, {"closed": ask, "allow": how != "keep", "by": by,
                                          "authority": digest})
 
-    def _sign(self, how: str, name: str, by: str) -> str:
+    def _sign(self, how: str, name: str, by: str,
+              signature: Mapping[str, Any] | None = None) -> str:
         from agentrust_runtime import asks
 
-        digest = self._sign_block(how, name, by)
+        digest = self._sign_block(how, name, by, signature)
         if how == "revoke":
             self._revoked.add(name)
         elif how == "restore":
@@ -320,7 +346,9 @@ class DelegationEdge:
         self._commit = committer_for(run)
         # The quick tier attests nothing: this edge's key was made for the run.
         self._live = open_edge(run, "ca2a", sink=sink, timer=timer, ext={ATTESTATION: "none"})
-        self.authority = (AgentAuthority(self.asks_path, self._sign_authority)
+        self.authority = (AgentAuthority(self.asks_path, self._sign_authority,
+                                         changes=Changes(self.run_id,
+                                                         settings.get("approvers", ())))
                           if self.asks_path is not None else None)
         if self.authority is not None:
             self.authority.start()
@@ -331,9 +359,10 @@ class DelegationEdge:
             self.authority.stop()
         self._live.close()
 
-    def _sign_authority(self, how: str, name: str, by: str) -> str:
+    def _sign_authority(self, how: str, name: str, by: str,
+                        signature: Mapping[str, Any] | None = None) -> str:
         block = self._live.append("authority", {"change": how, "kind": "agent", "name": name,
-                                                "by": by})
+                                                "by": by, **(signature or {})})
         return block_digest(block)
 
     def delegate(self, agent: str, task: str) -> tuple[bool, str]:

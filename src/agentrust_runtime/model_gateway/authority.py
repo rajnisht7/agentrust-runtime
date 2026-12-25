@@ -27,11 +27,12 @@ import secrets
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from agentrust_runtime import asks
 from agentrust_runtime.model_gateway.edge import ModelEdge
+from agentrust_runtime.signed_changes import Changes
 
 logger = logging.getLogger(__name__)
 
@@ -74,19 +75,25 @@ class Authority:
         *,
         wait_seconds: int = HOLD_SECONDS,
         clock: Callable[[], float] = time.time,
+        approvers: Sequence[Mapping[str, Any]] = (),
     ) -> None:
+        """*approvers*: the contract's; with them, a person's change counts only
+        signed by one (signed_changes)."""
         self.asks_path = asks_path
         self.edge = edge
+        self.changes = Changes(edge.run_id, approvers)
         self.wait_seconds = min(wait_seconds, self.HOLD_SECONDS)
         self._clock = clock
         #: Held while anything is signed whose meaning depends on what is revoked.
         self.lock = threading.RLock()
         self._offset = 0
-        self._queue: list[tuple[str, str, str]] = []  # (revoke|restore, kind, key), in order
+        # (revoke|restore, kind, key, the answers-file line), in order.
+        self._queue: list[tuple[str, str, str, dict[str, Any]]] = []
         self._revoked: set[tuple[str, str]] = set()
         # Each revoke and restore signed: (seq on the chain, how, kind, key).
         self._history: list[tuple[int, str, str, str]] = []
-        self._answers: dict[str, tuple[bool, bool]] = {}  # ask -> (allow, restore)
+        # ask -> (allow, restore, the answers-file line).
+        self._answers: dict[str, tuple[bool, bool, dict[str, Any]]] = {}
         self._flying: Counter[str] = Counter()  # model asked for -> calls not yet recorded
         self._resolves: defaultdict[str, set[str]] = defaultdict(set)  # recorded -> asked for
         self._run_stopped = False  # the wrapper wrote that the run is stopped
@@ -102,23 +109,40 @@ class Authority:
                 key = entry.get("approval") if kind == "allowance" else entry.get("name")
                 if how in ("revoke", "restore") and kind in self.KINDS and isinstance(key, str) \
                         and key:
-                    self._queue.append((how, kind, key))
+                    self._queue.append((how, kind, key, entry))
                 if isinstance(entry.get("stopped"), str):
                     self._run_stopped = True
                 ask = entry.get("answer")
                 if isinstance(ask, str) and isinstance(entry.get("allow"), bool) and (
                         ask not in self._answers):
                     allow = entry["allow"]
-                    self._answers[ask] = (allow, allow and entry.get("restore") is True)
+                    self._answers[ask] = (allow, allow and entry.get("restore") is True, entry)
             while self._queue:
-                how, kind, key = self._queue[0]
+                how, kind, key, entry = self._queue[0]
                 if how == "revoke" and (kind, key) not in self._revoked:
                     if kind == "model" and self._in_flight(key):
                         return
-                    self._sign("revoke", kind, key, PERSON)
+                    self._take(how, kind, key, entry)
                 elif how == "restore" and (kind, key) in self._revoked:
-                    self._sign("restore", kind, key, PERSON)
+                    self._take(how, kind, key, entry)
                 self._queue.pop(0)
+
+    def _take(self, how: str, kind: str, key: str, entry: dict[str, Any]) -> bool:
+        """Sign a person's change, if it counts (signed, when the run pins
+        approvers); else say it was not taken. Whether it was signed."""
+        signature = self.changes.members(entry)
+        why = self.changes.why(self._body(how, kind, key, signature))
+        if why is not None:
+            Changes.refuse(self.asks_path, EDGE, entry, why)
+            return False
+        self._sign(how, kind, key, PERSON, signature)
+        return True
+
+    def _body(self, how: str, kind: str, key: str, signature: Mapping[str, Any]
+              ) -> dict[str, Any]:
+        return self.edge.authority_body(
+            how, kind, PERSON, signature=signature,
+            **({"approval": key} if kind == "allowance" else {"name": key}))
 
     def run_stopped(self) -> bool:
         """Whether the wrapper stopped the run: no more model calls then."""
@@ -206,9 +230,17 @@ class Authority:
                 with self.lock:
                     given = self._answers.get(ask)
                     back = ("model", target) not in self._revoked
+                    signature: dict[str, Any] = {}
+                    if given is not None:
+                        how = "restore" if given[1] else "allow_once" if given[0] else "keep"
+                        signature = self.changes.members(given[2])
+                        why = self.changes.why(self._body(how, "model", target, signature))
+                        if why is not None:  # not the person's answer: the use still waits
+                            del self._answers[ask]
+                            Changes.refuse(self.asks_path, EDGE, given[2], why)
+                            given = None
                 if back or given is not None:
-                    how, by = ("restore" if given[1] else "allow_once" if given[0] else "keep",
-                               PERSON) if given is not None else ("allow_once", PERSON)
+                    how, by = (how, PERSON) if given is not None else ("allow_once", PERSON)
                     break
                 if self._clock() >= until:
                     how, by = "keep", TIMEOUT
@@ -224,9 +256,10 @@ class Authority:
             except Exception:
                 logger.exception("authority: could not sign a shutdown keep")
             raise
-        return await asyncio.to_thread(self._settle, ask, model, target, how, by)
+        return await asyncio.to_thread(self._settle, ask, model, target, how, by, signature)
 
-    def _settle(self, ask: str, model: str, target: str, how: str, by: str) -> Ticket | None:
+    def _settle(self, ask: str, model: str, target: str, how: str, by: str,
+                signature: Mapping[str, Any] | None = None) -> Ticket | None:
         """Sign the answer to a held use and let the call go ahead or not. When a
         person restored the model meanwhile, nothing is signed for this use."""
         with self.lock:
@@ -238,7 +271,7 @@ class Authority:
                 if revoked:
                     digest = self._sign("keep", "model", target, by)
             elif revoked:
-                digest = self._sign(how, "model", target, by)
+                digest = self._sign(how, "model", target, by, signature)
                 go = how != "keep"
             else:
                 # Restored meanwhile: it goes ahead, unless the person refused this use.
@@ -249,9 +282,11 @@ class Authority:
                                          "authority": digest})
             return Ticket(self, model) if go else None
 
-    def _sign(self, how: str, kind: str, key: str, by: str) -> str:
+    def _sign(self, how: str, kind: str, key: str, by: str,
+              signature: Mapping[str, Any] | None = None) -> str:
         digest, seq = self.edge.authority(
-            how, kind, by, **({"approval": key} if kind == "allowance" else {"name": key}))
+            how, kind, by, signature=signature,
+            **({"approval": key} if kind == "allowance" else {"name": key}))
         if how == "revoke":
             self._revoked.add((kind, key))
         elif how == "restore":
@@ -274,7 +309,7 @@ class Authority:
         """Whether a revoke of *model* waits for calls in flight."""
         return any(how == "revoke" and kind == "model"
                    and (key == model or model in self._resolves[key])
-                   for how, kind, key in self._queue)
+                   for how, kind, key, _ in self._queue)
 
     def _in_flight(self, model: str) -> bool:
         return any(self._flying[asked] for asked in {model, *self._resolves[model]})

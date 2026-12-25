@@ -6,6 +6,7 @@
 // that call: where the action's own block appears once it is approved.
 
 import { checkedTask } from "./naming";
+import { encodeBase64url } from "@agentrust-io/trust-record-verify";
 import { signAnswer, type Approver, type PasskeySignature } from "./passkeys";
 
 export interface Ask {
@@ -65,10 +66,38 @@ export async function authorityState(run: string): Promise<AuthorityState | null
 }
 
 /** Revoke or restore what the agent may do: *key* names it (for an allowance,
- * the approval digest that allowed it for the run). Null, or what went wrong. */
+ * the approval digest that allowed it for the run). Null, or what went wrong.
+ * Once a passkey is set up, signed as the edges record it. */
 export async function changeAuthority(run: string, how: "revoke" | "restore", kind: AuthorityKind,
                                       key: string): Promise<string | null> {
-  return post(run, { authority: how, kind, ...(kind === "allowance" ? { approval: key } : { name: key }) });
+  const nonce = freshNonce();
+  const passkey = await signed(run, async () => ["authority", await authorityMembers(how, kind, key, nonce)]);
+  if (typeof passkey === "string") return passkey;
+  return post(run, { authority: how, kind, ...(kind === "allowance" ? { approval: key } : { name: key }),
+                     ...(passkey ? { nonce, passkey } : {}) });
+}
+
+/** A value fresh for each change a person signs (docs/rfcs/signed-answers.md). */
+export function freshNonce(): string {
+  return encodeBase64url(crypto.getRandomValues(new Uint8Array(18)));
+}
+
+/** What an edge's authority block records of a person's change, as they sign it
+ * (the name as the edge records it: itself, or the hash of one that is not a
+ * block identifier). */
+export async function authorityMembers(change: string, kind: string, key: string, nonce: string
+                                       ): Promise<Record<string, unknown>> {
+  return { change, kind, nonce, ...(kind === "allowance" ? { approval: key } : { name: await recordedName(key) }) };
+}
+
+const IDENTIFIER = /^[A-Za-z0-9._:/@+-]{1,256}$/;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/** *name* as a block records it (agentrust_trace.edge.identifier). */
+export async function recordedName(name: string): Promise<string> {
+  if (IDENTIFIER.test(name) && !DIGEST.test(name)) return name;
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(name)));
+  return `sha256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 /** The words for a held use of what was revoked. */
@@ -134,12 +163,14 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
+type Signed = [kind: "approval" | "path_choice" | "authority", members: Record<string, unknown>] | null;
+
 async function signed(run: string, make: (s: Signing, now: { asks: Ask[]; ways: Ways[] }) =>
-  [kind: "approval" | "path_choice", members: Record<string, unknown>] | null,
+  Signed | Promise<Signed>,
 ): Promise<PasskeySignature | null | string> {
   const now = await waitingIn(run);
   if (!now?.signing) return null;
-  const what = make(now.signing, now);
+  const what = await make(now.signing, now);
   if (what === null) return null;
   try {
     return await signAnswer(what[0], now.signing.run_id, what[1], now.signing.approvers);
@@ -156,10 +187,18 @@ async function signed(run: string, make: (s: Signing, now: { asks: Ask[]; ways: 
 export async function answerAsk(run: string, id: string, allow: boolean, remember?: Remember,
                                 explore = false, handover?: Handover, keep?: string[],
                                 restore = false, again = false): Promise<string | null> {
-  // An action the model gateway holds is an approval: signed as it will record it.
-  const passkey = await signed(run, (_s, now) => {
+  // An action the model gateway holds is an approval: signed as it will record it;
+  // a held use of what was revoked, the change it makes (allow once, restore, keep).
+  const nonce = freshNonce();
+  let change = false;
+  const passkey = await signed(run, async (_s, now) => {
     const ask = now.asks.find((a) => a.id === id);
-    if (!ask || ask.edge !== "model-gateway" || ask.authority || ask.call === null || ask.index === null) {
+    if (ask?.authority) {
+      change = true;
+      return ["authority", await authorityMembers(allow ? (restore ? "restore" : "allow_once") : "keep",
+                                                  ask.authority.kind, ask.authority.name, nonce)];
+    }
+    if (!ask || ask.edge !== "model-gateway" || ask.call === null || ask.index === null) {
       return null;
     }
     return ["approval", approvalMembers(ask, allow, remember, explore, handover)];
@@ -168,7 +207,7 @@ export async function answerAsk(run: string, id: string, allow: boolean, remembe
   return post(run, { id, allow, ...(remember ? { remember } : {}), ...(explore ? { explore } : {}),
                      ...(handover ? { handover } : {}), ...(handover === "selected" ? { keep: keep ?? [] } : {}),
                      ...(restore ? { restore } : {}), ...(again ? { again } : {}),
-                     ...(passkey ? { passkey } : {}) });
+                     ...(passkey ? { passkey, ...(change ? { nonce } : {}) } : {}) });
 }
 
 /** What the gateway's approval of *ask* records of the person's answer, as it

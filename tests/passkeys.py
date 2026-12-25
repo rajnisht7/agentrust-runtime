@@ -33,6 +33,14 @@ class Passkey:
         """The assertion over the statement of an answer of *kind* with *members*
         (approves, index, tool, decision, ...; alternatives, decision, index), as
         a page makes it before the answer's block exists."""
+        return self.sign_body(kind, run_id, members, flags=flags)
+
+    def sign_change(self, run_id: str, **members: Any) -> dict[str, str]:
+        """The assertion over a change of authority (change, kind, name, nonce)."""
+        return self.sign_body("authority", run_id, members)
+
+    def sign_body(self, kind: str, run_id: str, members: dict[str, Any], *,
+                  flags: int = 0x05) -> dict[str, str]:
         block = {"run_id": run_id, "kind": kind, "body": members}
         challenge = answers.challenge(answers.statement(block))
         client = json.dumps({"type": "webauthn.get", "challenge": challenge,

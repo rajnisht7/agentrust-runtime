@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         authority = Authority(args.asks, edge, wait_seconds=(
             rules.timeout_seconds if rules is not None and rules.ask
-            else Authority.HOLD_SECONDS))
+            else Authority.HOLD_SECONDS), approvers=rules.approvers if rules is not None else ())
         if rules is not None:
             gate = Gate(rules, args.asks, edge, authority=authority)
             if rules.instructions:

@@ -40,14 +40,19 @@ line, only ever appended to:
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
 - ``{"authority": "revoke" | "restore", "kind", "name"}`` (or ``"approval"``, a
   digest, for an ``allowance``): a person takes back, or gives back, what the
-  agent may do (``AUTHORITY``). Each edge enforcing that kind acts on it.
+  agent may do (``AUTHORITY``). Each edge enforcing that kind acts on it. With
+  ``"nonce"`` and ``"passkey"``: signed by the person (docs/rfcs/signed-answers.md
+  in trace-spec); an edge whose run pins approvers takes only a change it can
+  check, and writes ``{"unsigned_change": nonce, "edge", "why"}`` for one it
+  cannot (a change without a nonce: ``"unsigned_change": null``).
 - ``{"signed": change, "edge", "kind", "name" | "approval", "by", "block"}``: an
   edge signed an ``authority`` block (``revoke``, ``restore``, ``allow_once``,
   ``keep``).
 - ``{"ask": id, "edge", "authority": {"kind", "name"}, "until"}``: the agent
   needs what was revoked; the edge holds that use. Answered ``{"answer": id,
   "allow": bool}``, with ``"restore": true`` to give it back for the rest of
-  the run; not allowing keeps it revoked.
+  the run; not allowing keeps it revoked. Signed, with ``"nonce"`` and
+  ``"passkey"``; an answer the edge cannot check is ``unsigned`` as above.
 
 In the quick tier the agent runs as the same user and could write here too; the
 confined tier keeps the run directory from it.
@@ -58,6 +63,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import stat
 import time
 from typing import Any
@@ -144,7 +150,7 @@ HANDOVER = ("all", "none", "selected")
 def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = None,
            explore: bool = False, handover: str | None = None,
            keep: list[str] | None = None, restore: bool = False, again: bool = False,
-           passkey: dict[str, str] | None = None) -> bool:
+           passkey: dict[str, str] | None = None, nonce: str | None = None) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
     Allowing an action that may have happened already (``maybe_done``), it is
     retried as the same operation, which a service with a Commit Guard does at
@@ -185,10 +191,24 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["restore"] = True
     if again:
         entry["again"] = True
+    if nonce is not None and (passkey is None or "authority" not in open_[ask]):
+        raise ValueError("a nonce goes with a signed answer to a held use of what was revoked")
     if passkey is not None:
         entry["passkey"] = _passkey(passkey)
+    if nonce is not None:
+        entry["nonce"] = _nonce(nonce)
     append(path, entry)
     return True
+
+
+_NONCE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+
+
+def _nonce(given: Any) -> str:
+    """*given*, if it has the shape of a change's nonce; else ValueError."""
+    if not (isinstance(given, str) and _NONCE.fullmatch(given)):
+        raise ValueError("a nonce is 16 to 64 base64url characters")
+    return given
 
 
 #: A passkey signature's members, and the longest each may be (as the block schema).
@@ -209,10 +229,13 @@ def _passkey(given: Any) -> dict[str, str]:
 
 
 def change(path: pathlib.Path, how: str, kind: str, name: str | None = None,
-           approval: str | None = None) -> None:
+           approval: str | None = None, nonce: str | None = None,
+           passkey: dict[str, str] | None = None) -> None:
     """A person revokes (*how* ``revoke``) or restores what the agent may do: a
     *kind* of ``AUTHORITY`` named *name*, or for an ``allowance`` the *approval*
-    (digest) that allowed it for the run."""
+    (digest) that allowed it for the run; with *nonce* and *passkey*, signed."""
+    if (nonce is None) != (passkey is None):
+        raise ValueError("a signed change has both a nonce and a passkey signature")
     if how not in ("revoke", "restore"):
         raise ValueError("revoke or restore")
     if kind not in AUTHORITY:
@@ -222,7 +245,9 @@ def change(path: pathlib.Path, how: str, kind: str, name: str | None = None,
     if not isinstance(given, str) or not given or other is not None:
         raise ValueError("an allowance names its approval; any other kind, its name")
     append(path, {"authority": how, "kind": kind,
-                  **({"approval": approval} if kind == "allowance" else {"name": name})})
+                  **({"approval": approval} if kind == "allowance" else {"name": name}),
+                  **({"nonce": _nonce(nonce), "passkey": _passkey(passkey)}
+                     if nonce is not None else {})})
 
 
 def revoked(path: pathlib.Path) -> dict[str, list[dict[str, str]]]:
@@ -300,13 +325,14 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
     if isinstance(body, dict) and "authority" in body:
-        if not set(body) <= {"authority", "kind", "name", "approval"} or not all(
+        if not set(body) <= {"authority", "kind", "name", "approval", "nonce",
+                             "passkey"} or not all(
                 isinstance(body.get(k), str) for k in ("authority", "kind")):
             return 400, {"error": 'send {"authority": "revoke" or "restore", "kind": text, '
                                   '"name": text} (an allowance: "approval": its digest)'}
         try:
             change(path, body["authority"], body["kind"], body.get("name"),
-                   body.get("approval"))
+                   body.get("approval"), body.get("nonce"), body.get("passkey"))
         except ValueError as exc:
             return 400, {"error": str(exc)}
         except OSError:
@@ -328,7 +354,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
                                                     "handover", "keep", "restore", "again",
-                                                    "passkey"}
+                                                    "passkey", "nonce"}
             or body.get("restore") not in (None, True)
             or body.get("again") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
@@ -342,7 +368,8 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
         done = answer(path, body["id"], body["allow"], body.get("remember"),
                       explore=body.get("explore") is True, handover=body.get("handover"),
                       keep=body.get("keep"), restore=body.get("restore") is True,
-                      again=body.get("again") is True, passkey=body.get("passkey"))
+                      again=body.get("again") is True, passkey=body.get("passkey"),
+                      nonce=body.get("nonce"))
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

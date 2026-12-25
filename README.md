@@ -325,8 +325,16 @@ server included, can answer for you. `agentrust approve` refuses such runs and
 points to the dashboard. The public keys are kept in
 `~/.config/agentrust/approvers.json`, which a watched agent may not change;
 `agentrust connect` copies them to each server, and the dashboard sends each
-change on. Answers to a change of authority (revoke, stop) and to a call the
-watch held are not signed yet.
+change on.
+
+What you revoke or restore in the agents panel, and your answer when the agent
+needs it (Allow once, Restore, Keep revoked), is signed the same way, with a
+fresh nonce: the edge that enforces it (the model gateway for models and
+allowances, cMCP for tools and exceptions, the cA2A edge for agents) takes the
+change only if your passkey signed exactly it, and never the same signed change
+twice. A change the agent writes itself is not taken. A stop is not signed: it
+only takes everything away, and the edges and the wrapper make it. A call the
+watch held is not signed yet.
 
 ## Handing tasks to other agents
 

@@ -20,9 +20,11 @@ class Signed:
 
     def __init__(self) -> None:
         self.blocks: list[tuple[str, str, str]] = []
+        self.signatures: list[Any] = []
 
-    def __call__(self, how: str, name: str, by: str) -> str:
+    def __call__(self, how: str, name: str, by: str, signature: Any = None) -> str:
         self.blocks.append((how, name, by))
+        self.signatures.append(signature)
         return f"sha256:{len(self.blocks):064x}"
 
 

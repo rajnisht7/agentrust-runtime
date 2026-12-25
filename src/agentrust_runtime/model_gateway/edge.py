@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -243,20 +244,31 @@ class ModelEdge:
     def _text(self, text: str) -> str:
         return self._commit.bytes(text.encode("utf-8", "surrogatepass"))
 
-    def authority(self, change: str, kind: str, by: str, *, name: str | None = None,
-                  approval: str | None = None) -> tuple[str, int]:
-        """Sign a change to what the agent may do (an ``authority`` block): *name*
-        the model or excepted tool, or for an allowance its *approval* (digest).
-        Returns the block digest and its seq."""
+    @staticmethod
+    def authority_body(change: str, kind: str, by: str, *, name: str | None = None,
+                       approval: str | None = None, signature: Mapping[str, Any] | None = None
+                       ) -> dict[str, Any]:
+        """The body of an ``authority`` block for a change (*signature*: the
+        person's ``nonce`` and ``signed``, docs/rfcs/signed-answers.md)."""
         body: dict[str, Any] = {"change": change, "kind": kind, "by": by}
-        provenance: dict[str, str] = {}
         if approval is not None:
             body["approval"] = approval
         else:
-            body["name"], hashed = identifier(name or "")
-            if hashed:
-                provenance["/body/name"] = "derived"
-        block = self._live.append("authority", body, provenance=provenance or None)
+            body["name"] = identifier(name or "")[0]
+        body.update(signature or {})
+        return body
+
+    def authority(self, change: str, kind: str, by: str, *, name: str | None = None,
+                  approval: str | None = None, signature: Mapping[str, Any] | None = None
+                  ) -> tuple[str, int]:
+        """Sign a change to what the agent may do (an ``authority`` block): *name*
+        the model or excepted tool, or for an allowance its *approval* (digest);
+        *signature*, the person's. Returns the block digest and its seq."""
+        body = self.authority_body(change, kind, by, name=name, approval=approval,
+                                   signature=signature)
+        hashed = approval is None and identifier(name or "")[1]
+        block = self._live.append("authority", body,
+                                  provenance={"/body/name": "derived"} if hashed else None)
         return block_digest(block), block["seq"]
 
     @staticmethod
