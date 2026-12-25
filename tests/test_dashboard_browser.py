@@ -368,6 +368,11 @@ def test_a_long_run_draws_a_window_and_renders_only_rows_in_view(page: Any,
     page.get_by_test_id("open-bundle").set_input_files(str(bundle))
     assert _status(page)[0] == "info"  # first_touch.model, once
     assert "Steps (3002)" in page.get_by_test_id("tab-steps").inner_text()
+    # The same step, again and again: one line until opened; opened, only the
+    # rows in view are drawn.
+    group = page.get_by_test_id("step-group")
+    sync_api.expect(group).to_have_count(1)
+    group.click()
     assert page.get_by_test_id("steps").locator("li").count() < 60
     window = page.get_by_test_id("graph-window").inner_text()
     assert "positions 0 to 449 of 3000" in window

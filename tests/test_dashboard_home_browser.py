@@ -421,3 +421,137 @@ def test_a_step_is_reviewed_and_the_incidents_count_and_filter_by_review(
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Repeats folded ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def repeating(setup: dict[str, Any]) -> pathlib.Path:
+    """A finished run that does the same kind of thing five times: a model call,
+    then the same tool for another city (the same call each time would be
+    flagged as repeating itself, and flagged steps never fold)."""
+    plan = [step for city in ("Paris", "Tokyo", "Lima", "Oslo", "Cairo")
+            for step in (["model", "fake-text"],
+                         ["tool", "weather.get", {**WEATHER, "city": city}])]
+    return _go(setup, plan).directory
+
+
+def test_steps_that_repeat_are_one_line_until_opened(page: Any, repeating: pathlib.Path) -> None:
+    from tests.test_dashboard_browser import _open_run
+
+    url, stop = serve(create_app(repeating.parent))
+    try:
+        _open_run(page, url, repeating.name)
+        _status(page)
+        steps = page.get_by_test_id("steps")
+        groups = steps.get_by_test_id("step-group")
+        sync_api.expect(groups).to_have_count(1)
+        group = groups.first
+        # The first time is flagged (first use) and shown; the four after it fold,
+        # read from the model call.
+        assert group.get_by_test_id("step-group-count").inner_text() == "×4"
+        text = group.inner_text()
+        assert "model fake-text" in text.split("→")[0] and "weather.get: allow" in text
+        assert text.rstrip().endswith("12 steps")
+        assert group.get_attribute("aria-expanded") == "false"
+        shown = steps.locator("li").count()
+        group.click()
+        sync_api.expect(steps.locator("li")).to_have_count(shown + 12)
+        group.click()
+        sync_api.expect(steps.locator("li")).to_have_count(shown)
+        # A step inside the group, chosen from elsewhere (a link to the last tool
+        # call), opens it, and is the one chosen.
+        import json
+
+        from agentrust_trace.behavior import block_digest
+
+        blocks = json.loads((repeating / "bundle.json").read_text())["blocks"]
+        last = block_digest([b for b in blocks if b["kind"] == "tool_call"][-1])
+        page.goto(f"{url}/#run={repeating.name}&step={last}")
+        page.reload()  # as someone opening the link
+        _status(page)
+        sync_api.expect(group).to_have_attribute("aria-expanded", "true")
+        chosen = steps.locator("li button[aria-current='true']")
+        sync_api.expect(chosen).to_contain_text("weather.get: allow")
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_turns_that_repeat_are_one_card_in_the_list(page: Any, repeating: pathlib.Path) -> None:
+    from tests.test_dashboard_browser import _open_run
+
+    url, stop = serve(create_app(repeating.parent))
+    try:
+        _open_run(page, url, repeating.name)
+        _status(page)
+        page.get_by_test_id("view-list").click()
+        repeat = page.get_by_test_id("list-repeat")
+        sync_api.expect(repeat).to_have_count(1)
+        assert repeat.get_by_test_id("list-repeat-count").inner_text() == "×4"
+        assert "4 turns alike" in repeat.inner_text() and "12 steps" in repeat.inner_text()
+        cards = page.get_by_test_id("list-turns").locator(":scope > li")
+        before = cards.count()
+        repeat.get_by_test_id("list-repeat-toggle").click()
+        sync_api.expect(cards).to_have_count(before + 4)
+        page.get_by_test_id("list-collapse-all").click()
+        sync_api.expect(cards).to_have_count(before)
+        page.get_by_test_id("list-expand-all").click()
+        sync_api.expect(cards).to_have_count(before + 4)
+        page.get_by_test_id("list-collapse-all").click()
+        # Searching shows every turn, folded or not.
+        page.get_by_test_id("list-search").fill("weather.get")
+        sync_api.expect(repeat).to_have_count(0)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_live_run_folds_nothing_until_it_ends(page: Any, setup: dict[str, Any]) -> None:
+    """Live, the latest turns stay in view as they come; once the run has ended,
+    its turns alike fold."""
+    import json
+    import subprocess
+    import time
+
+    from cryptography.hazmat.primitives import serialization
+
+    from tests.test_dashboard_browser import _open_run
+    from tests.test_e2e_agents import CLI
+    from tests.test_wrapper import AGENT, _template
+
+    tmp, runs = setup["tmp"], setup["tmp"] / "runs"
+    key = tmp / "requester.pem"
+    key.write_bytes(setup["requester"].private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp / "task.json"
+    task.write_text(json.dumps(_template()))
+    plan = [step for city in ("Paris", "Tokyo", "Lima", "Oslo", "Cairo")
+            for step in (["model", "fake-text"],
+                         ["tool", "weather.get", {**WEATHER, "city": city}])] + [["sleep", 6]]
+    process = subprocess.Popen(
+        [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+         "--cmcp-config", str(setup["cmcp_config"]), "--", *AGENT],
+        env={**os.environ, "AGENT_PLAN": json.dumps(plan)},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url, stop = serve(create_app(runs, poll=0.1))
+    try:
+        deadline = time.monotonic() + 60
+        while not (runs.exists() and any(runs.iterdir())) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        _open_run(page, url, directory.name)
+        page.get_by_test_id("view-list").click()
+        turns = page.get_by_test_id("list-turns").locator(":scope > li")
+        sync_api.expect(turns).to_have_count(6, timeout=30000)  # start, then five turns
+        assert page.get_by_test_id("list-repeat").count() == 0  # live: nothing folded
+        assert process.wait(60) == 0
+        sync_api.expect(page.get_by_test_id("list-repeat")).to_have_count(1, timeout=15000)
+        assert page.get_by_test_id("list-repeat-count").inner_text() == "×4"
+    finally:
+        process.kill()
+        stop()
+    assert page.problems == []

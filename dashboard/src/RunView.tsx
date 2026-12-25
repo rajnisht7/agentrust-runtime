@@ -8,6 +8,7 @@ import { RunList, ViewSwitch } from "./RunList";
 import { linkTo, placeInLink, runInLink } from "./link";
 import { plainGroups, type PlainGroup } from "./signals";
 import { runBrief, type Figure, type Go } from "./brief";
+import { foldRepeats } from "./repeats";
 import { keepsReview, loadReviews, MARK_WORD, reviewCounts, saveReview, type Mark, type Review,
          type ReviewFilter, type Reviews } from "./reviews";
 import { sinceStart } from "./list";
@@ -376,6 +377,32 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // for it: where the action's own block comes once it is approved.
   const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
   const attention = useMemo(() => rows.filter((r) => !("node" in r)).map(rowKey), [rows]);
+  // Steps as shown: each row's text, and a sequence that repeats three times or
+  // more in a row folded into one line until opened; not while the run is live,
+  // so its latest steps stay in view as they come.
+  const stepText = (r: Row) => "node" in r
+    ? (details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks) : "";
+  const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
+  const stepItems = useMemo((): StepItem[] => {
+    const segments = analysis?.open ? rows.map((one) => ({ one }))
+      : foldRepeats(rows, (r) => ("node" in r && !r.node.missing && !r.node.reasons.length
+        ? `${r.node.block.edge}\u0000${stepText(r)}` : null),
+        { maxPeriod: 8, min: 3, startsWell: (r) => "node" in r && r.node.block.kind === "model_call" });
+    return segments.flatMap((s): StepItem[] => {
+      if ("one" in s) return [{ row: s.one, inGroup: false }];
+      const key = `group:${rowKey(s.repeat[0]?.[0] as Row)}`;
+      const open = openGroups.has(key);
+      return [{ group: key, runs: s.repeat, open },
+              ...(open ? s.repeat.flat().map((row) => ({ row, inGroup: true })) : [])];
+    });
+  }, [rows, openGroups, details, context, blocks, analysis]); // eslint-disable-line react-hooks/exhaustive-deps -- stepText reads these
+  // A step chosen inside a folded group (from the graph, the brief or a link) opens it.
+  useEffect(() => {
+    if (!selected) return;
+    const closed = stepItems.find((i): i is Extract<StepItem, { group: string }> => "group" in i && !i.open
+      && i.runs.some((run) => run.some((r) => rowKey(r) === selected)));
+    if (closed) setOpenGroups((old) => new Set([...old, closed.group]));
+  }, [selected, stepItems]);
   const selectedAsk = selected?.startsWith("ask:") ? asks.find((a) => `ask:${a.id}` === selected) ?? null : null;
   const selectedWays = selected?.startsWith("ways:") ? ways.find((w) => `ways:${w.id}` === selected) ?? null : null;
   // Ways just proposed open for choosing, unless the person is looking at something else.
@@ -535,9 +562,16 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             ) : tab === "policies" ? (
               <PoliciesPanel view={policies} verified={analysis} served={served} onSelect={setSelected} />
             ) : tab === "steps" ? (
-              <VirtualList testId="steps" items={rows} selected={selected} keyOf={rowKey}
+              <VirtualList testId="steps" items={stepItems} selected={selected} keyOf={stepKey}
                 follow={Boolean(analysis.open)} attention={attention}
-                render={(r) => "ask" in r ? (
+                render={(item) => "group" in item ? (
+                  <GroupRow runs={item.runs} open={item.open} text={stepText}
+                    onToggle={() => setOpenGroups((old) => {
+                      const next = new Set(old);
+                      if (next.has(item.group)) next.delete(item.group); else next.add(item.group);
+                      return next;
+                    })} />
+                ) : ((r: Row, inGroup: boolean) => "ask" in r ? (
                   <AskRow ask={r.ask} left={left(r.ask)} busy={busy.has(r.ask.id)} selected={selected === rowKey(r)}
                     onSelect={setSelected} onAnswer={(allow, explore, restore) =>
                       void answer(r.ask, allow, undefined, explore, undefined, undefined, restore)} />
@@ -546,10 +580,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                     onSelect={setSelected} onDecline={() => void choose(r.ways, null)} />
                 ) : (
                   <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
-                    text={(details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks)}
+                    text={stepText(r)} inGroup={inGroup}
                     onHover={(x, y) => setHovered(details ? { digest: r.node.digest, x, y } : null)}
                     onLeave={() => setHovered(null)} start={runStart} review={reviews?.[r.node.digest]} />
-                )} />
+                ))(item.row, item.inGroup)} />
             ) : analysis.incidents.length && !shownIncidents.length ? (
               <p className="p-3 text-xs text-neutral-500" data-testid="incidents">
                 None here. <button type="button" className="underline" onClick={() => setReviewFilter("all")}>Show all</button>
@@ -1396,6 +1430,32 @@ export function waitingAside(verified: Verified, asks: readonly Ask[]): Verified
 }
 export type Row = { node: Node } | { ask: Ask } | { ways: Ways };
 const rowKey = (r: Row) => ("ask" in r ? `ask:${r.ask.id}` : "ways" in r ? `ways:${r.ways.id}` : r.node.digest);
+/** A step as listed: a row (inside an opened group, or not), or a folded group of repeats. */
+type StepItem = { row: Row; inGroup: boolean } | { group: string; runs: Row[][]; open: boolean };
+const stepKey = (i: StepItem) => ("group" in i ? i.group : rowKey(i.row));
+
+/** A sequence of steps that came again and again, as one line: how many times, and what. */
+function GroupRow({ runs, open, text, onToggle }: {
+  runs: Row[][]; open: boolean; text: (r: Row) => string; onToggle: () => void;
+}) {
+  const once = runs[0] ?? [];
+  const what = once.map(text).join(" → ");
+  const edges = [...new Set(once.map((r) => ("node" in r ? r.node.block.edge : "")))].join(", ");
+  return (
+    <button type="button" onClick={onToggle} aria-expanded={open} data-testid="step-group"
+      title={`${runs.length} times in a row: ${what}`}
+      className="flex h-full w-full items-center gap-2 bg-neutral-50 px-3 text-left text-xs hover:bg-neutral-100 dark:bg-neutral-900/60 dark:hover:bg-neutral-900">
+      <span className="flex w-24 shrink-0 items-center gap-1 truncate text-neutral-500">
+        <span aria-hidden className={`inline-block text-[9px] transition-transform ${open ? "rotate-90" : ""}`}>▶</span>
+        <span className="truncate">{edges}</span>
+      </span>
+      <span className="shrink-0 rounded bg-violet-100 px-1.5 font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-300"
+            data-testid="step-group-count">×{runs.length}</span>
+      <span className="min-w-0 flex-1 truncate">{what}</span>
+      <span className="shrink-0 text-neutral-500">{once.length * runs.length} steps</span>
+    </button>
+  );
+}
 
 /** The steps, each held action right after the model call that asked for it
  * (one whose call is not shown yet, at the end), and ways waiting for a choice
@@ -1731,9 +1791,11 @@ function AskDetail({ ask, left, busy, onAnswer }: {
   );
 }
 
-function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, review }: {
+function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, review, inGroup = false }: {
   node: Node; selected: boolean; onSelect: (d: string) => void; text: string | null;
   onHover: (x: number, y: number) => void; onLeave: () => void; review?: Review;
+  /** Shown inside an opened group of repeats: set in a little. */
+  inGroup?: boolean;
   /** When the run started (ms), for the time column; null if not known. */
   start: number | null;
 }) {
@@ -1742,8 +1804,8 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, revi
     <button onClick={() => onSelect(node.digest)} aria-current={selected || undefined}
       onMouseMove={(e) => onHover(e.clientX, e.clientY)} onMouseLeave={onLeave}
       className={`flex h-full w-full items-center gap-2 px-3 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${
-        selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
-      <span className="w-24 shrink-0 truncate text-neutral-500">{node.block.edge}</span>
+        selected ? "bg-neutral-100 dark:bg-neutral-900" : ""} ${inGroup ? "border-l-2 border-violet-200 dark:border-violet-900" : ""}`}>
+      <span className={`w-24 shrink-0 truncate text-neutral-500 ${inGroup ? "pl-3" : ""}`}>{node.block.edge}</span>
       <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
       <ReasonBadges reasons={node.reasons} />
       {review && <ReviewMark review={review} />}

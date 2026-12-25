@@ -7,6 +7,7 @@ import {
 } from "./list";
 import { describe, failedBlock, type Analysis, type Node } from "./model";
 import { plainGroups } from "./signals";
+import { foldRepeats } from "./repeats";
 
 const NO_ASKS: readonly Ask[] = [];
 /** A step that failed or ended badly, as the graph marks it. */
@@ -112,6 +113,22 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
   const searching = filter !== "all" || Boolean(query.trim());
   // The watch's batches, folded into one line per run of them, open on a click.
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  // Turns that come again and again alike (three times or more in a row), as one
+  // card until opened; never while searching or while the run is live, never a
+  // turn with anything to look at.
+  const turnSig = useCallback((v: { turn: Turn; items: Item[] }): string | null => {
+    const c = v.turn.counts;
+    if (c.problems || c.signals || c.waiting || !v.items.length) return null;
+    const parts: string[] = [];
+    for (const i of v.items) {
+      if (i.type !== "block" || i.node.missing) return null;
+      parts.push(`${i.node.block.edge}\u0000${textFor(i.node)}`);
+    }
+    return parts.join("\u0001");
+  }, [textFor]);
+  const segments = useMemo(() => (searching || analysis.open ? visible.map((one) => ({ one }))
+    : foldRepeats(visible, turnSig, { maxPeriod: 4, min: 3 })), [visible, searching, turnSig, analysis.open]);
+  const [alike, setAlike] = useState<ReadonlySet<string>>(new Set());
 
   // ── Moving around ─────────────────────────────────────────────────────────
   const box = useRef<HTMLDivElement>(null);
@@ -130,9 +147,11 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
     window.setTimeout(() => setFlash((f) => (f === key ? null : f)), 1200);
   }, [onSelect, reveal]);
   // The steps a reader moves through with the keys, in order, as shown.
-  const order = useMemo(() => visible.flatMap((v) => (folded.has(v.turn.key) && !searching ? [] : v.items))
+  const order = useMemo(() => segments
+    .flatMap((s) => ("one" in s ? [s.one] : alike.has(s.repeat[0]?.[0]?.turn.key ?? "") ? s.repeat.flat() : []))
+    .flatMap((v) => (folded.has(v.turn.key) && !searching ? [] : v.items))
     .flatMap((i) => (i.type === "block" && !i.node.missing) || i.type === "ask" || i.type === "ways" ? [i.key] : []),
-  [visible, folded, searching]);
+  [segments, alike, folded, searching]);
   const problems = useMemo(() => items.filter((i) => isProblem(i, failedNode)).map((i) => i.key), [items]);
   const nextProblem = () => {
     if (!problems.length) return;
@@ -177,6 +196,37 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
       });
     }
   };
+
+  const turnCard = ({ turn, items: shown }: { turn: Turn; items: Item[] }) => (
+      <TurnCard key={turn.key} turn={turn} runStart={runStart} folded={folded.has(turn.key) && !searching}
+                onToggle={() => toggle(turn.key)}
+                colour={turn.agent ? agentColour(agents.indexOf(turn.agent)) : undefined}>
+        {unitsOf(shown, !searching).map((unit) => {
+          if (unit.type === "item") return cell(unit.item);
+          const open = opened.has(unit.key) || unit.items.some((i) => i.key === selected || i.key === flash);
+          return (
+            <li key={unit.key} data-key={unit.key}>
+              <Rail category="machine">
+                <button type="button" data-testid="list-machine" aria-expanded={open}
+                        onClick={() => setOpened((o) => {
+                          const next = new Set(o);
+                          if (next.has(unit.key)) next.delete(unit.key); else next.add(unit.key);
+                          return next;
+                        })}
+                        className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left hover:bg-neutral-50 dark:hover:bg-neutral-900">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-neutral-500">On the machine</span>
+                  <span className="text-sm text-neutral-800 dark:text-neutral-200">
+                    {unit.items.length} batches · {unit.calls.toLocaleString()} calls</span>
+                  <span className="ml-auto text-xs text-neutral-500">{open ? "hide ▴" : "show ▾"}</span>
+                </button>
+              </Rail>
+              {open && <ol className="ml-6 border-l border-dashed border-neutral-300 dark:border-neutral-700">
+                {unit.items.map(cell)}</ol>}
+            </li>
+          );
+        })}
+      </TurnCard>
+  );
 
   // ── A live run ────────────────────────────────────────────────────────────
   const atEnd = useRef(true);
@@ -430,9 +480,15 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
           <button type="button" onClick={nextProblem} disabled={!problems.length} data-testid="list-next-problem"
                   className="rounded-md border border-neutral-300 px-2 py-0.5 text-xs disabled:opacity-40 dark:border-neutral-700"
                   title="Go to the next problem ( n )">Next problem ↓</button>
-          <button type="button" onClick={() => setFolded(new Set())} data-testid="list-expand-all"
+          <button type="button" data-testid="list-expand-all" onClick={() => {
+            setFolded(new Set());
+            setAlike(new Set(segments.flatMap((s) => ("repeat" in s ? [s.repeat[0]?.[0]?.turn.key ?? ""] : []))));
+          }}
                   className="rounded-md border border-neutral-300 px-2 py-0.5 text-xs dark:border-neutral-700">Expand all</button>
-          <button type="button" onClick={() => setFolded(new Set(turns.map((t) => t.key)))} data-testid="list-collapse-all"
+          <button type="button" data-testid="list-collapse-all" onClick={() => {
+            setFolded(new Set(turns.map((t) => t.key)));
+            setAlike(new Set());
+          }}
                   className="rounded-md border border-neutral-300 px-2 py-0.5 text-xs dark:border-neutral-700">Collapse all</button>
           <ListLegend />
           {corner}
@@ -450,36 +506,38 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
             <p className="py-8 text-center text-sm text-neutral-500" data-testid="list-empty">No step matches.</p>
           )}
           <ol className="mx-auto flex max-w-4xl flex-col gap-3" data-testid="list-turns">
-            {visible.map(({ turn, items: shown }) => (
-              <TurnCard key={turn.key} turn={turn} runStart={runStart} folded={folded.has(turn.key) && !searching}
-                        onToggle={() => toggle(turn.key)}
-                        colour={turn.agent ? agentColour(agents.indexOf(turn.agent)) : undefined}>
-                {unitsOf(shown, !searching).map((unit) => {
-                  if (unit.type === "item") return cell(unit.item);
-                  const open = opened.has(unit.key) || unit.items.some((i) => i.key === selected || i.key === flash);
-                  return (
-                    <li key={unit.key} data-key={unit.key}>
-                      <Rail category="machine">
-                        <button type="button" data-testid="list-machine" aria-expanded={open}
-                                onClick={() => setOpened((o) => {
-                                  const next = new Set(o);
-                                  if (next.has(unit.key)) next.delete(unit.key); else next.add(unit.key);
-                                  return next;
-                                })}
-                                className="flex w-full items-center gap-2 rounded-md px-3 py-2 text-left hover:bg-neutral-50 dark:hover:bg-neutral-900">
-                          <span className="text-xs font-semibold uppercase tracking-wide text-neutral-500">On the machine</span>
-                          <span className="text-sm text-neutral-800 dark:text-neutral-200">
-                            {unit.items.length} batches · {unit.calls.toLocaleString()} calls</span>
-                          <span className="ml-auto text-xs text-neutral-500">{open ? "hide ▴" : "show ▾"}</span>
-                        </button>
-                      </Rail>
-                      {open && <ol className="ml-6 border-l border-dashed border-neutral-300 dark:border-neutral-700">
-                        {unit.items.map(cell)}</ol>}
-                    </li>
-                  );
-                })}
-              </TurnCard>
-            ))}
+            {segments.flatMap((segment) => {
+              if ("one" in segment) return [turnCard(segment.one)];
+              const first = segment.repeat[0]?.[0] as { turn: Turn; items: Item[] };
+              const inside = segment.repeat.flat();
+              const open = alike.has(first.turn.key)
+                || inside.some((v) => v.items.some((i) => i.key === selected || i.key === flash));
+              const steps = inside.reduce((sum, v) => sum + v.turn.counts.steps, 0);
+              const what = (segment.repeat[0] ?? []).flatMap((v) => v.items)
+                .map((i) => (i.type === "block" ? textFor(i.node) : "")).join(" → ");
+              return [
+                <li key={`alike:${first.turn.key}`} data-testid="list-repeat">
+                  <button type="button" aria-expanded={open} data-testid="list-repeat-toggle"
+                          title={`${segment.repeat.length} times in a row: ${what}`}
+                          onClick={() => setAlike((a) => {
+                            const next = new Set(a);
+                            if (next.has(first.turn.key)) next.delete(first.turn.key); else next.add(first.turn.key);
+                            return next;
+                          })}
+                          className="flex w-full items-center gap-3 rounded-lg border border-dashed border-violet-300 bg-white px-4 py-2.5 text-left shadow-sm hover:bg-violet-50 dark:border-violet-800 dark:bg-neutral-900 dark:hover:bg-violet-950/40">
+                    <span className="rounded bg-violet-100 px-2 py-0.5 text-sm font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-300"
+                          data-testid="list-repeat-count">×{segment.repeat.length}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                        {segment.repeat.length} turns alike, in a row</span>
+                      <span className="block truncate text-xs text-neutral-600 dark:text-neutral-400">{what}</span>
+                    </span>
+                    <span className="shrink-0 text-xs text-neutral-500">{steps} steps · {open ? "hide ▴" : "show ▾"}</span>
+                  </button>
+                </li>,
+                ...(open ? inside.map(turnCard) : []),
+              ];
+            })}
           </ol>
           {follow && analysis.open && (
             <p className="mx-auto mt-3 flex max-w-4xl items-center gap-2 px-1 text-sm text-neutral-500" data-testid="list-running">
