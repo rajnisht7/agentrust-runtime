@@ -781,8 +781,13 @@ def test_two_runs_are_compared_side_by_side(page: Any, two: pathlib.Path) -> Non
         tools = compare.get_by_test_id("compare-tools")
         weather = tools.locator('[data-name="weather.get"]').locator("td").all_inner_texts()
         assert weather[1:] == ["0", "1"]
-        # Their contracts differ in scope (B may use weather.get).
-        assert "scope.tools" in compare.get_by_test_id("compare-contract").inner_text()
+        # Their contracts differ in scope (B may use weather.get); their keys, as
+        # any two runs' do, in one line rather than in the table.
+        contract = compare.get_by_test_id("compare-contract")
+        assert "scope.tools" in contract.inner_text()
+        keys = contract.get_by_test_id("compare-keys")
+        sync_api.expect(keys).to_contain_text("signing keys differ")
+        assert "edge_keys" not in contract.locator("table").inner_text()
         # Where they part opens that step in its run.
         part = compare.get_by_test_id("compare-part")
         assert part.get_by_test_id("compare-part-step").count() == 2
@@ -941,6 +946,9 @@ def test_back_and_forward_move_between_the_pages(page: Any, two: pathlib.Path) -
         sync_api.expect(find.get_by_test_id("find-hit").first).to_be_visible(timeout=15000)
         find.get_by_test_id("find-open").first.click()
         sync_api.expect(page.get_by_test_id("run-view")).to_be_visible()
+        # The run list is the run list again, not emptied by the search.
+        assert page.get_by_test_id("runs-search").input_value() == ""
+        assert page.get_by_role("navigation", name="Runs").get_by_test_id("run-row").count() == 2
         page.go_back()
         sync_api.expect(page.get_by_test_id("find-input")).to_have_value("weather")
         # The approval history has its own link too.

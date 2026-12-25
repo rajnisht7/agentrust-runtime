@@ -98,7 +98,8 @@ export function Answers({ answers, titleOf, left, onOpen, onBack, now }: {
                   </td>
                   <td className="px-3 py-2 font-mono text-xs">{a.tool ?? (a.way !== null ? `way ${a.way}` : "")}</td>
                   <td className="max-w-xs truncate px-3 py-2">
-                    <button type="button" className="truncate text-left hover:underline" data-testid="answer-open"
+                    <button type="button" className="block w-full truncate text-left hover:underline" data-testid="answer-open"
+                            title={titleOf(a.run)}
                             onClick={(e) => {
                               e.stopPropagation();
                               onOpen(a);

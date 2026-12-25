@@ -587,7 +587,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
               {tab === "steps" ? (
                 <>
-                  <span className="shrink-0">in signed-link order</span>
+                  <span className="hidden shrink-0 xl:inline" title="Steps are listed in the order their signed links fix">in signed-link order</span>
                   <input type="search" value={stepQuery} onChange={(e) => setStepQuery(e.target.value)}
                          placeholder="Search the steps" aria-label="Search the steps" data-testid="steps-search"
                          className="min-w-0 flex-1 rounded border border-neutral-300 bg-transparent px-1.5 py-0.5 text-xs text-neutral-900 dark:border-neutral-700 dark:text-neutral-100" />

@@ -61,6 +61,9 @@ async function call(request: Promise<Response>): Promise<ControlsResult> {
     const r = await request;
     const got = (await r.json().catch(() => null)) as
       (ControlsState & { error?: string; problems?: ControlsProblem[] }) | null;
+    if (r.ok && (got as { available?: unknown } | null)?.available === false) {
+      return { state: null, error: "this dashboard has no rules file", problems: [] };
+    }
     if (r.ok && got) return { state: got, error: null, problems: [] };
     return {
       state: null,

@@ -125,6 +125,12 @@ export function App() {
   const [answersOpen, setAnswersOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "answers");
   // Searching every run (a page of its own too), from the run list's search.
   const [findOpen, setFindOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "find");
+  // What the search page searches for: handed over from the run list's box, which
+  // then filters the list again (by run name), not left emptied by the search.
+  const [findQuery, setFindQuery] = useState(() => {
+    const page = SERVED ? pageInLink(location.hash) : null;
+    return page?.kind === "find" ? page.query : "";
+  });
   // Two runs side by side: the run it was opened from, and the one chosen.
   const [compare, setCompare] = useState<{ a: string; b: string | null } | null>(() => {
     const page = SERVED ? pageInLink(location.hash) : null;
@@ -158,7 +164,7 @@ export function App() {
     setOpened(null);
     setSelected(page.kind === "run" ? page.run : null);
     setFindOpen(page.kind === "find");
-    if (page.kind === "find" && page.query) setQuery(page.query);
+    if (page.kind === "find") setFindQuery(page.query);
     setAnswersOpen(page.kind === "answers");
     setCompare(page.kind === "compare" ? { a: page.a, b: page.b } : null);
   }, []);
@@ -395,12 +401,18 @@ export function App() {
                 <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
                        data-testid="runs-search" aria-label="Search the runs"
                        onKeyDown={(e) => {
-                         if (e.key === "Enter" && query.trim().length >= 2) go({ kind: "find", query: query.trim() });
+                         if (e.key === "Enter" && query.trim().length >= 2) {
+                           go({ kind: "find", query: query.trim() });
+                           setQuery("");
+                         }
                        }}
                        className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-white px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900" />
                 <button type="button" data-testid="find-open-page"
                         title="Search inside every run: tools, signals, answers, commands, files, addresses (Enter)"
-                        onClick={() => go({ kind: "find", query: query.trim() })}
+                        onClick={() => {
+                          go({ kind: "find", query: query.trim() });
+                          setQuery("");
+                        }}
                         className="shrink-0 rounded-md border border-neutral-300 px-2 text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
                   Inside runs</button>
               </div>
@@ -532,7 +544,8 @@ export function App() {
                      show({ kind: "run", run });
                    }} />
         ) : SERVED && findOpen ? (
-          <Find runs={searchable} initial={query} onBack={() => go({ kind: "home" })}
+          <Find runs={searchable} initial={findQuery} onBack={() => go({ kind: "home" })}
+                onQuery={(q) => go({ kind: "find", query: q }, true)}
                 left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
                         failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
                 onOpen={(run, step) => {

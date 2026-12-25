@@ -1310,6 +1310,9 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         it whole, if it has no problems and did not change since it was read;
         ``{"section", "rule"}``: add one rule to a section. From the page only."""
         if controls is None:
+            # Asked for, not an error: the page says how to get a rules file.
+            if request.method == "GET":
+                return JSONResponse({"available": False})
             return JSONResponse({"error": "this dashboard has no rules file"}, 404)
         if request.method == "GET":
             status, state = await asyncio.to_thread(controls_state)

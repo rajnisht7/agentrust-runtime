@@ -42,3 +42,15 @@ group("compare", () => {
     expect(shorter?.a).toBeNull();
   });
 });
+
+group("key material", () => {
+  it("knows each run's own keys from the rest of the contract", async () => {
+    const { isKeyMaterial } = await import("../src/compare");
+    for (const p of ["edge_keys.cmcp[0].x", "edge_keys.ca2a[0].kty", "requester.key.x", "requester.key"]) {
+      expect(isKeyMaterial(p)).toBe(true);
+    }
+    for (const p of ["scope.tools[0]", "requester.id", "approvals.approvers[0].key.x", "edge_keysx"]) {
+      expect(isKeyMaterial(p)).toBe(false);
+    }
+  });
+});

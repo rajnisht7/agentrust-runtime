@@ -26,7 +26,23 @@ export function Help({ onClose }: { onClose: () => void }) {
           <Key k="← →">in the list view: fold or unfold the step's turn</Key>
           <Key k="n">in the list view: the next problem</Key>
           <Key k="/">in the list view: search the steps</Key>
-          <Key k="↑ ↓">on the bar above the panel: make the panel taller or shorter</Key>
+          <Key k="↑ ↓">on the bar above the panel: make the panel taller or shorter (or drag it)</Key>
+          <Key k="Ctrl + wheel">in the timeline: zoom where the pointer is; drag the chart to move along the run</Key>
+          <Key k="Alt + ← →">the browser's Back and Forward: every page here has its own link</Key>
+        </dl>
+
+        <h3 className="mb-1 mt-4 font-semibold">What you can do</h3>
+        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1.5" data-testid="help-actions">
+          <Word w="Graph · List · Timeline">Three ways to read a run: the steps and their signed links, turn by turn
+            top to bottom, or on a time axis with where the time went.</Word>
+          <Word w="Replay">Play a run back step by step, by its own timing or at a steady pace.</Word>
+          <Word w="Compare">Two runs side by side: figures, contracts, tools, signals, and where they part.</Word>
+          <Word w="Export">A run as evidence: one HTML page that verifies it again offline, or JSON.</Word>
+          <Word w="Inside runs">Search every run: tools, signals, your answers, commands, files, addresses.</Word>
+          <Word w="Approvals">Every action you allowed or denied, across runs, and how long agents waited.</Word>
+          <Word w="Agents">Who each agent in the run is, what it may do and must ask; revoke and restore here.</Word>
+          <Word w="Add to controls">Make a rule (restrict or prefer) of a step or the run, for the agent's next runs.</Word>
+          <Word w="Details">What each step did, from its signed record and the content kept with it.</Word>
         </dl>
 
         <h3 className="mb-1 mt-4 font-semibold">Words</h3>

@@ -1,8 +1,8 @@
 // Comparing two runs side by side, each verified here first.
 
 import { useEffect, useState } from "react";
-import { contractDifferences, countRows, figuresOf, firstDifference, signalCounts, stepKey, toolCounts,
-         type Figures } from "./compare";
+import { contractDifferences, countRows, figuresOf, firstDifference, isKeyMaterial, signalCounts, stepKey,
+         toolCounts, type Figures } from "./compare";
 import { took } from "./list";
 import { verify, type RunData, type Verified } from "./model";
 
@@ -106,7 +106,9 @@ function Sides({ l, r, a, b, onOpen }: {
 }) {
   const fa = figuresOf(a, l.v);
   const fb = figuresOf(b, r.v);
-  const contract = contractDifferences(l.run.contract, r.run.contract);
+  const differences = contractDifferences(l.run.contract, r.run.contract);
+  const contract = differences.filter((d) => !isKeyMaterial(d.path));
+  const keys = differences.length - contract.length;
   const tools = countRows(toolCounts(l.v.blocks), toolCounts(r.v.blocks));
   const signals = countRows(signalCounts(l.v), signalCounts(r.v));
   const part = firstDifference(l.v, r.v);
@@ -148,7 +150,11 @@ function Sides({ l, r, a, b, onOpen }: {
         )}
       </Section>
       <Section title="How their contracts differ" testId="compare-contract">
-        {contract.length === 0 ? <p className="text-sm text-neutral-500">The same contract.</p> : (
+        {keys > 0 && (
+          <p className="mb-1.5 text-xs text-neutral-500" data-testid="compare-keys">
+            Their signing keys differ ({keys} members), as any two runs' do: each run's edges have keys of their own.
+          </p>)}
+        {contract.length === 0 ? <p className="text-sm text-neutral-500">Otherwise the same contract.</p> : (
           <table className="w-full table-fixed text-left text-xs">
             <thead><tr><th className="w-1/3 px-2 font-semibold">member</th><th className="px-2 font-semibold">A</th><th className="px-2 font-semibold">B</th></tr></thead>
             <tbody>{contract.slice(0, 60).map((d) => (

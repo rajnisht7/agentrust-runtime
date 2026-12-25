@@ -120,3 +120,9 @@ export function firstDifference(a: Pick<Verified, "blocks" | "digests">, b: Pick
   }
   return null;
 }
+
+/** Whether a contract member is key material: each run's edges and requester
+ * have keys of their own, so these differ between any two runs. */
+export function isKeyMaterial(path: string): boolean {
+  return /^edge_keys(\.|\[)/.test(path) || /^requester\.key(\.|$)/.test(path);
+}

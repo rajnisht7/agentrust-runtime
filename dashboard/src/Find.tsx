@@ -24,9 +24,11 @@ interface Found {
 
 /** Every run, searched: what the verified records say, and what was kept of
  * what they commit to, checked before it is shown. */
-export function Find({ runs, initial, onOpen, onBack, left }: {
+export function Find({ runs, initial, onOpen, onBack, left, onQuery }: {
   runs: readonly Searchable[];
   initial: string;
+  /** The search as typed, once it settles (the page keeps it in its link). */
+  onQuery?: (query: string) => void;
   onOpen: (run: string, step: string | null) => void;
   onBack: () => void;
   /** Runs not searched: still being checked, or whose record did not verify. */
@@ -46,6 +48,7 @@ export function Find({ runs, initial, onOpen, onBack, left }: {
     }
     let current = true;
     const timer = window.setTimeout(() => {
+      onQuery?.(wanted);
       setSearching(true);
       void fetch(`api/search?q=${encodeURIComponent(wanted)}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : { results: [] }))

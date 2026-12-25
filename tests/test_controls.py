@@ -354,7 +354,8 @@ def test_a_dashboard_with_no_rules_file(tmp_path: pathlib.Path) -> None:
     (tmp_path / "runs").mkdir()
     url, stop = serve(create_app(tmp_path / "runs", static=tmp_path / "static"))
     try:
-        assert httpx.get(url + "/api/controls").status_code == 404
+        # Read: not an error (the page says how to get one); a save is refused.
+        assert httpx.get(url + "/api/controls").json() == {"available": False}
         assert _post(url, {"text": FILE, "version": None}).status_code == 404
     finally:
         stop()
