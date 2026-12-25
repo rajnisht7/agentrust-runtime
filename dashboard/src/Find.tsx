@@ -104,18 +104,21 @@ export function Find({ runs, initial, onOpen, onBack, left }: {
               <button type="button" onClick={() => onOpen(f.run, null)} className="text-left text-sm font-semibold hover:underline">
                 {f.title}</button>
               <ul className="mt-1.5 space-y-1">
-                {f.hits.slice(0, 12).map((h, i) => (
+                {alike(f.hits).slice(0, 12).map(({ hit: h, times }, i) => (
                   <li key={i} className="flex items-baseline gap-2 text-sm" data-testid="find-hit" data-kind={h.kind}>
                     <span className="w-28 shrink-0 text-xs text-neutral-500">{h.where ?? WORD[h.kind]}</span>
                     <span className="min-w-0 flex-1 truncate font-mono text-xs" title={h.text}>
                       <Marked text={h.text} wanted={wanted} /></span>
+                    {times > 1 && <span className="shrink-0 rounded bg-violet-100 px-1.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-300"
+                                        data-testid="find-times" title={`${times} times in this run; the first opens`}>×{times}</span>}
                     {h.step && (
                       <button type="button" onClick={() => onOpen(f.run, h.step)} data-testid="find-open"
                               className="shrink-0 text-xs text-violet-700 hover:underline dark:text-violet-300">open step</button>
                     )}
                   </li>
                 ))}
-                {f.hits.length > 12 && <li className="text-xs text-neutral-500">and {f.hits.length - 12} more</li>}
+                {alike(f.hits).length > 12 && (
+                  <li className="text-xs text-neutral-500">and {alike(f.hits).length - 12} more</li>)}
               </ul>
             </li>
           ))}
@@ -123,6 +126,18 @@ export function Find({ runs, initial, onOpen, onBack, left }: {
       </div>
     </div>
   );
+}
+
+/** *hits* with the same kind, place and text once each, counted (the first kept). */
+export function alike(hits: readonly Fact[]): { hit: Fact; times: number }[] {
+  const out = new Map<string, { hit: Fact; times: number }>();
+  for (const hit of hits) {
+    const key = `${hit.kind}\u0000${hit.where ?? ""}\u0000${hit.text}`;
+    const known = out.get(key);
+    if (known) known.times += 1;
+    else out.set(key, { hit, times: 1 });
+  }
+  return [...out.values()];
 }
 
 /** *text* with each place it holds *wanted* marked. */

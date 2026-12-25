@@ -51,4 +51,11 @@ group("searching every run", () => {
     expect(got).toEqual([{ kind: "kept", text: "git push --force origin main", step: "d7", where: "command" }]);
     expect(await checkedKept("not a key!", [], committed, "x")).toEqual([]);
   });
+
+  it("counts the same hit once", async () => {
+    const { alike } = await import("../src/Find");
+    const hit = (text: string, step: string) => ({ kind: "tool" as const, text, step });
+    expect(alike([hit("a: allow", "s1"), hit("a: deny", "s2"), hit("a: allow", "s3")]))
+      .toEqual([{ hit: hit("a: allow", "s1"), times: 2 }, { hit: hit("a: deny", "s2"), times: 1 }]);
+  });
 });
