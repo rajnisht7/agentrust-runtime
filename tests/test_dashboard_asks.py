@@ -293,3 +293,19 @@ def test_the_page_revokes_and_restores(dashboard):
                    origin="http://evil.example").status_code == 403
     assert asks.read(directory / asks.ASKS)[0] == [
         {"authority": "revoke", "kind": "model", "name": "m"}]
+
+
+def test_a_restart_names_rules_the_run_takes(tmp_path):
+    from agentrust_runtime import asks
+
+    path = tmp_path / asks.ASKS
+    asks.create(path)
+    assert asks.reply(path, {"restart": ["prefer: be brief", "restrict tool rm"]}) == (
+        200, {"restart": 2})
+    assert asks.read(path)[0] == [{"restart": ["prefer: be brief", "restrict tool rm"]}]
+    for bad in ({"restart": []}, {"restart": ["limit 2"]}, {"restart": [5]},
+                {"restart": ["prefer: x"], "other": 1}, {"restart": "prefer: x"},
+                {"restart": ["prefer: x"] * 33}):
+        status, said = asks.reply(path, bad)
+        assert status == 400, bad
+    assert len(asks.read(path)[0]) == 1  # nothing else written

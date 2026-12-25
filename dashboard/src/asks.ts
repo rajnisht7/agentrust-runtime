@@ -112,6 +112,12 @@ export async function addRule(run: string, line: string): Promise<string | null>
   return post(run, { rule: line, salt: salt.text, ...(passkey ? { nonce, passkey } : {}) });
 }
 
+/** Restart *run*'s agent with *rules* (controls.md lines) added as the new
+ * run's own: the run stops, the launcher starts the next. Null, or what went wrong. */
+export async function restartWith(run: string, rules: string[]): Promise<string | null> {
+  return post(run, { restart: rules });
+}
+
 /** A value fresh for each change a person signs (docs/rfcs/signed-answers.md). */
 export function freshNonce(): string {
   return encodeBase64url(crypto.getRandomValues(new Uint8Array(18)));

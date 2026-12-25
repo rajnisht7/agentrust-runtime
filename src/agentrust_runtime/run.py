@@ -94,6 +94,8 @@ _AGENT_GRACE = 10.0
 #: The gateway's approvals rules, with the guidance texts (0600; the agent may
 #: read them in the quick tier: they are what it is told on a denial anyway).
 APPROVALS_RULES = "approvals-rules.json"
+#: Who a person is, as the run's blocks name the one running it.
+PERSON = "local-user"
 #: The rules of the run's controls as written (patterns, reasons, the text added
 #: to each model call) and the salt of their commitments: for the run's owner only.
 CONTROLS_FILE = "controls.json"
@@ -152,6 +154,10 @@ class RunResult:
     bundle: pathlib.Path | None
     report: dict[str, Any] | None
     notes: list[str] = field(default_factory=list)
+    #: The run's id (its run_start's digest), when it started.
+    run_id: str | None = None
+    #: A person stopped the run to restart it with these rules (its own, added).
+    restart: list[str] | None = None
 
 
 def prepare_contract(
@@ -322,6 +328,7 @@ class RecordedRun:
         name: str | None = None,
         command: list[str] | None = None,
         parent: Mapping[str, str] | None = None,
+        continues: Mapping[str, str] | None = None,
         delegate: Mapping[str, str] | None = None,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
@@ -407,6 +414,8 @@ class RecordedRun:
         self._lock: int | None = None
         #: Why an edge asked to stop the run, once one has.
         self.stopped: str | None = None
+        #: The rules a person restarted the run with, once they did.
+        self.restart: list[str] | None = None
         self._stop_lock = threading.Lock()  # the watcher's checks and the last one
         #: The agent's process, while run_agent runs one (stopped when an edge asks).
         self.agent: subprocess.Popen[bytes] | None = None
@@ -456,6 +465,7 @@ class RecordedRun:
             manifest=self.contract.get("manifest"),
             command=committer.json(command) if command is not None else None,
             parent=parent,
+            continues=continues,
             watch={"mechanism": MECHANISM, "area": watch.area_commitment(committer)}
             if watch is not None else None,
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
@@ -581,6 +591,17 @@ class RecordedRun:
             return
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
         for entry in entries:
+            restart = entry.get("restart")
+            if isinstance(restart, list) and restart and all(isinstance(r, str) for r in restart):
+                # A person restarts the run with new rules: this run stops, and the
+                # launcher starts the agent again with them (run_start continues).
+                why = "you restarted it with new rules"
+                self.restart = list(restart)
+                self.stopped = f"{PERSON} stopped the run: {why}"
+                self.notes.append(self.stopped)
+                self.say_stopped(why, PERSON)
+                self.stop_agent()
+                return
             if isinstance(entry.get("stop"), str):
                 if entry["stop"] == "deny_limit":
                     why = f"{entry.get('denied')} actions were not approved (the deny limit)"
@@ -761,6 +782,7 @@ def run_agent(
     arguments: Callable[[Mapping[str, str]], Sequence[str]] | None = None,
     watch: Watch | None = None,
     controls: Controls | None = None,
+    continues: Mapping[str, str] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -770,14 +792,17 @@ def run_agent(
     to put after the program's name, such as a setting that points the agent at
     the model gateway; run_start's command is the command as given, without them.
     *watch*: record what the agent does on this machine, *controls*: the rules
-    the person keeps for it (RecordedRun)."""
+    the person keeps for it (RecordedRun). *continues*, ``{"run", "by"}``: the
+    run this one takes over from, which a person restarted with new rules; a
+    run a person restarts returns them (RunResult.restart)."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
                            model_upstream=model_upstream, cmcp_config=cmcp_config,
                            keep_content=keep_content,
                            task=task, name=name, command=command, delegate=delegate,
-                           approvals=approvals, watch=watch, controls=controls)
+                           approvals=approvals, watch=watch, controls=controls,
+                           continues=continues)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -809,12 +834,13 @@ def run_agent(
             # An edge asks to stop before it answers the agent, so by now every
             # request is written; the watcher may not have read it yet.
             recorded._check_stop()
-            if recorded.stopped is not None:
+            if recorded.stopped is not None and recorded.restart is None:
                 outcome = "blocked"
         finally:
             recorded.finish(outcome, returned)
     return RunResult(exit_code=exit_code, directory=recorded.directory, bundle=recorded.bundle,
-                     report=recorded.report, notes=recorded.notes)
+                     report=recorded.report, notes=recorded.notes,
+                     run_id=getattr(recorded, "run_id", None), restart=recorded.restart)
 
 
 @contextlib.contextmanager

@@ -816,3 +816,46 @@ def test_rules_for_this_run_are_options_of_their_own() -> None:
     assert options.words()[-4:] == ["--rule", "restrict tool rm", "--rule", "prefer: be brief"]
     with pytest.raises(ValueError, match="needs a rule"):
         launch.parse(["--rule"])
+
+
+def test_a_person_restarts_the_agent_with_new_rules(home, upstream):
+    """Restarted from the dashboard (its answers-file line): the run stops, the
+    launcher starts the agent again with the rules as the new run's own, and the
+    new run names the one it takes over from."""
+    import threading
+    import time
+
+    from agentrust_runtime import asks
+
+    runs = launch.data_dir(home) / "runs"
+
+    def restart() -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for gateway in (runs.glob("*/blocks/model-gateway.jsonl") if runs.exists() else []):
+                if '"model_call"' in gateway.read_text():
+                    asks.reply(gateway.parent.parent / asks.ASKS,
+                               {"restart": ["prefer: say the date too"]})
+                    return
+            time.sleep(0.1)
+
+    threading.Thread(target=restart, daemon=True).start()
+    plan = [["model", "fake-text"], ["sleep", 4], ["model", "fake-text"]]
+    code, said = _run({**home, "ANTHROPIC_BASE_URL": upstream}, "--no-open", *AGENT,
+                      plan=plan)
+    assert code == 0, said
+    assert "restarting" in said and "say the date too" in said
+    first, second = sorted(runs.iterdir())
+    old = json.loads((first / "bundle.json").read_text())
+    new = json.loads((second / "bundle.json").read_text())
+    start = next(b for b in new["blocks"] if b["kind"] == "run_start")
+    old_start = next(b for b in old["blocks"] if b["kind"] == "run_start")
+    from agentrust_trace.behavior import block_digest
+
+    assert start["body"]["continues"] == {"run": block_digest(old_start), "by": "local-user"}
+    # The new run's own rule is in its signed contract, its text kept for the owner.
+    kept = json.loads((second / "controls.json").read_text())
+    assert kept["run_prefer"] == ["say the date too"] and "prefer" in new["contract"]["controls"]
+    # The old run stopped because you restarted it, and was not counted as blocked.
+    assert old["blocks"][-1]["body"]["outcome"] != "blocked"
+    assert [b["kind"] for b in new["blocks"]].count("model_call") == 2  # all of its plan

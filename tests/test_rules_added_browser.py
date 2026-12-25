@@ -98,3 +98,60 @@ def test_a_rule_added_from_the_page_is_applied_and_shown(page: Any, setup: dict[
         process.kill()
         stop()
     assert page.problems == []
+
+
+def test_a_restart_from_the_page_links_the_two_runs(page: Any, upstream: str,
+                                                    tmp_path: pathlib.Path) -> None:
+    import signal
+
+    from agentrust_runtime import launch
+
+    environ = {**os.environ, "ANTHROPIC_BASE_URL": upstream,
+               "AGENT_PLAN": json.dumps([["model", "fake-text"], ["sleep", 5],
+                                         ["model", "fake-text"]]),
+               "AGENT_LOG": str(tmp_path / "agent.log")}
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        environ[name] = str(tmp_path / name.lower())
+    runs = launch.data_dir(environ) / "runs"
+    process = subprocess.Popen([str(CLI), "--no-open", *AGENT], env=environ,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 60
+        first = None
+        while time.monotonic() < deadline and first is None:
+            for d in (runs.iterdir() if runs.exists() else []):
+                gateway = d / "blocks" / "model-gateway.jsonl"
+                if gateway.exists() and '"model_call"' in gateway.read_text():
+                    first = d
+            time.sleep(0.1)
+        assert first is not None
+        url, stop = serve(create_app(runs, poll=0.1))
+        try:
+            _open_run(page, url, first.name)
+            page.get_by_test_id("rule-open").click()
+            page.get_by_test_id("restart-open").click()
+            page.get_by_test_id("restart-rules").fill("prefer: say the date too")
+            page.get_by_test_id("restart-send").click()
+            sync_api.expect(page.get_by_test_id("restart-send")).to_contain_text("Stop this run")
+            page.get_by_test_id("restart-send").click()  # confirmed
+            sync_api.expect(page.get_by_test_id("restart-result")).to_contain_text("Restarting")
+            assert process.wait(90) == 0, process.communicate()[1][-800:]
+            second = next(d for d in runs.iterdir() if d != first)
+            # The old run links to the new, and the new to the old.
+            page.goto(url + f"/#run={first.name}")
+            page.reload()
+            sync_api.expect(page.get_by_test_id("restarted-as")).to_be_visible(timeout=20000)
+            page.get_by_test_id("restarted-as").click()
+            sync_api.expect(page.get_by_test_id("restarted-from")).to_be_visible(timeout=20000)
+            assert second.name in page.evaluate("location.hash")
+        finally:
+            stop()
+    finally:
+        process.kill()
+        state = launch.state_dir(environ) / "dashboard.json"
+        if state.exists():
+            try:
+                os.kill(json.loads(state.read_text())["pid"], signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    assert page.problems == []

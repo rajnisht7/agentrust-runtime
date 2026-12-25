@@ -62,6 +62,8 @@ interface Summary {
   /** The run's id and the run its run_start says delegated it: for placing it. */
   run_id: string | null;
   parent: { run: string; credential: string } | null;
+  /** The run id this run takes over from: a person restarted it with new rules. */
+  continues?: string;
   /** A run with no end yet: when a block was last written and after how many
    * seconds without one a heartbeat is missed, on the dashboard machine's clock. */
   written_at?: number | null;
@@ -308,12 +310,21 @@ export function App() {
     return c && c.status.state !== "failed"
       ? [{ run: r.name, title: titleFor(r.name), facts: c.facts, committed: c.committed, host: r.host }] : [];
   });
-  const links = group && runs && shownName ? (
+  const restarts = runs && shownName ? restartsOf(runs, shownName) : null;
+  const linked = group && runs && shownName ? (
     <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
                 onOpen={(name) => {
                   setOpened(null);
                   setSelected(name);
                 }} />
+  ) : null;
+  const links = linked || restarts?.from || restarts?.as.length ? (
+    <>
+      {(restarts?.from || restarts?.as.length) ? (
+        <RestartLinks from={restarts.from} as={restarts.as} titleOf={titleFor}
+                      onOpen={(name) => go({ kind: "run", run: name })} />) : null}
+      {linked}
+    </>
   ) : undefined;
   return (
     <div
@@ -703,6 +714,32 @@ function notifyOn(): boolean {
   } catch {
     return false;
   }
+}
+
+/** The runs a restart links to *name*: the run it took over from, and those that
+ * took over from it (by run_start's continues, as the run list read it). */
+export function restartsOf(runs: readonly Summary[], name: string): { from: string | null; as: string[] } {
+  const me = runs.find((r) => r.name === name);
+  if (!me) return { from: null, as: [] };
+  const from = me.continues ? runs.find((r) => r.run_id === me.continues)?.name ?? null : null;
+  const as = me.run_id ? runs.filter((r) => r.continues === me.run_id).map((r) => r.name) : [];
+  return { from, as };
+}
+
+function RestartLinks({ from, as, titleOf, onOpen }: {
+  from: string | null; as: readonly string[]; titleOf: (name: string) => string; onOpen: (name: string) => void;
+}) {
+  const link = (name: string, testId: string) => (
+    <button type="button" onClick={() => onOpen(name)} data-testid={testId} title={name}
+            className="font-medium text-violet-700 underline decoration-dotted dark:text-violet-400">{titleOf(name)}</button>
+  );
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 border-b border-neutral-200 bg-sky-50 px-3 py-1 text-xs dark:border-neutral-800 dark:bg-sky-950/30"
+         data-testid="restarts">
+      {from && <span>↺ You restarted this run from {link(from, "restarted-from")} with new rules</span>}
+      {as.map((name) => <span key={name}>↻ You restarted it as {link(name, "restarted-as")}</span>)}
+    </div>
+  );
 }
 
 /** The runs linked to *name* by hand-offs, as listed: the run that handed it its

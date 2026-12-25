@@ -54,6 +54,10 @@ line, only ever appended to:
   ``{"rule_added": block, "line", "nonce"}``, or ``{"rule_refused": nonce,
   "why", "line"}`` for one it does not take. *salt* (base64url) is what its commitments
   are made with, so the person can sign them.
+- ``{"restart": [line, ...]}``: a person stops the run to restart its agent
+  with these rules (as in controls.md, restrict or prefer) added as the new
+  run's own; the wrapper stops this run and the launcher starts the next, whose
+  run_start names this one (``continues``).
 - ``{"held_target": id, "commitment"}``: beside a call the watch held (an ask
   with ``"edge": "watch"``), in a run that pins a person's passkeys, the
   commitment the record makes to its target, which the person's answer signs.
@@ -371,6 +375,22 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     ``{"ways", "path"}`` (a path's number, or null for none) chooses a way;
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
+    if isinstance(body, dict) and "restart" in body:
+        rules = body["restart"]
+        if (set(body) != {"restart"} or not isinstance(rules, list) or not 1 <= len(rules) <= 32
+                or not all(isinstance(r, str) and len(r) <= 1024 for r in rules)):
+            return 400, {"error": 'send {"restart": [one to 32 rule lines]}'}
+        try:
+            from agentrust_runtime import controls
+
+            controls.with_run(controls.Controls(), rules)  # each must be a rule the run takes
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        try:
+            append(path, {"restart": [r.strip() for r in rules]})
+        except OSError:
+            return 500, {"error": "the restart could not be written"}
+        return 200, {"restart": len(rules)}
     if isinstance(body, dict) and "rule" in body:
         if not set(body) <= {"rule", "salt", "nonce", "passkey"}:
             return 400, {"error": 'send {"rule": a controls.md rule line, and optionally "salt", '

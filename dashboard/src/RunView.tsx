@@ -24,7 +24,7 @@ import { RulePicker } from "./RulePicker";
 import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
-import { addRule, answerAsk, checkedGuidance, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
+import { addRule, answerAsk, checkedGuidance, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -2088,8 +2088,52 @@ function AddRuleMenu({ run }: { run: string }) {
           {state.said && (
             <p className={`mt-2 ${state.good ? "text-emerald-700 dark:text-emerald-400" : "text-red-700 dark:text-red-400"}`}
                data-testid="rule-result">{state.said}</p>)}
+          <RestartWith run={run} />
         </div>)}
     </span>
+  );
+}
+
+/** Restart the agent with new rules: this run stops, and the launcher starts
+ * the agent again with them added as the new run's own (it names this run). */
+function RestartWith({ run }: { run: string }) {
+  const [open, setOpen] = useState(false);
+  const [lines, setLines] = useState("");
+  const [sure, setSure] = useState(false);
+  const [said, setSaid] = useState<{ text: string; good: boolean } | null>(null);
+  const rules = lines.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} data-testid="restart-open"
+              className="mt-3 block text-violet-700 underline decoration-dotted dark:text-violet-400">
+        Or restart the agent with new rules…</button>
+    );
+  }
+  return (
+    <div className="mt-3 border-t border-neutral-200 pt-2 dark:border-neutral-800" data-testid="restart">
+      <p className="mb-1 text-neutral-600 dark:text-neutral-400">
+        This run stops; the agent starts again with the same task and these rules, one per line, as in controls.md
+        (for example <code>prefer: also give the chance of rain</code>). The new run names this one.
+      </p>
+      <textarea value={lines} onChange={(e) => { setLines(e.target.value); setSure(false); }} rows={3}
+                data-testid="restart-rules" aria-label="Rules to restart with"
+                placeholder={"prefer: also give the chance of rain\nrestrict tool admin.*"}
+                className="w-full rounded border border-neutral-300 bg-transparent px-1.5 py-1 font-mono dark:border-neutral-700" />
+      <button type="button" disabled={rules.length === 0} data-testid="restart-send"
+              onClick={() => {
+                if (!sure) { setSure(true); return; }
+                void restartWith(run, rules).then((problem) => {
+                  setSure(false);
+                  setSaid(problem ? { text: problem, good: false }
+                    : { text: "Restarting: this run stops, and the new one appears in the list.", good: true });
+                });
+              }}
+              className={`mt-1 rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${sure
+                ? "bg-red-700 hover:bg-red-800" : "bg-neutral-700 hover:bg-neutral-800"}`}>
+        {sure ? "Stop this run and restart now" : "Restart with these rules"}</button>
+      {said && <p className={`mt-1 ${said.good ? "text-emerald-700 dark:text-emerald-400" : "text-red-700 dark:text-red-400"}`}
+                  data-testid="restart-result">{said.text}</p>}
+    </div>
   );
 }
 

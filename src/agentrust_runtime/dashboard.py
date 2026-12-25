@@ -319,6 +319,7 @@ class Runs:
         self.root = root
         # Each run's id and parent, from its run_start, which never changes.
         self._starts: dict[str, tuple[str, Any]] = {}
+        self._continues: dict[str, str] = {}  # run -> the run id it takes over from
         self._gone: set[str] = set()
         # Reviews are read, changed and written whole: one change at a time.
         self._reviewing = threading.Lock()
@@ -357,10 +358,12 @@ class Runs:
         if isinstance(last, dict) and last.get("kind") == "run_end":
             outcome = (last.get("body") or {}).get("outcome")
         run_id, parent = self.start(name, directory)
+        continues = self._continues.get(name)
         files = self.block_files(directory)
         found = {"name": name, "finished": finished, "outcome": outcome,
                  "edges": [p.stem for p in files],
-                 "label": self.label(directory), "run_id": run_id, "parent": parent}
+                 "label": self.label(directory), "run_id": run_id, "parent": parent,
+                 **({"continues": continues} if continues else {})}
         if not finished:
             found.update(self.quiet(directory, files))
             if (directory / asks.ASKS).exists():
@@ -532,6 +535,10 @@ class Runs:
         parent = body.get("parent") if isinstance(body, dict) else None
         found = (run_id, parent if isinstance(parent, dict) else None)
         self._starts[name] = found
+        # The run this one takes over from (a person restarted it): its id.
+        continues = body.get("continues") if isinstance(body, dict) else None
+        if isinstance(continues, dict) and isinstance(continues.get("run"), str):
+            self._continues[name] = continues["run"]
         return found
 
     def label(self, directory: pathlib.Path) -> str | None:

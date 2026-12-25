@@ -620,13 +620,16 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
              config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE]
     # The agent may not reach the dashboard, nor ask it for a sign-in code, nor
     # use its SSH connections to servers.
-    watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
-                  closed_ports=[int(urllib.parse.urlsplit(url).port or 0)],
-                  closed_paths=[ssh_folder(environ)]) \
-        if unwatched is None else None
+
+    def new_watch() -> Watch | None:  # one per run: a restarted run gets its own
+        return Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
+                     closed_ports=[int(urllib.parse.urlsplit(url).port or 0)],
+                     closed_paths=[ssh_folder(environ)]) if unwatched is None else None
     if made:
         say(f"made this machine's requester key, {config_dir(environ) / 'requester.pem'}: it "
             "signs each run's contract; keep it private")
+
+    restarts = 0  # the browser opens on the first run; a restart shows in the open page
 
     def started(directory: pathlib.Path) -> None:
         link = f"{page_url(url)}/#run={directory.name}"
@@ -634,25 +637,35 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         for line in coverage(profile, routes, unwatched):
             say(f"  {line}")
         say(f"dashboard: {link}")
-        if options.open_browser:
+        if options.open_browser and restarts == 0:
             with contextlib.suppress(OSError):
                 open_browser(signed_in_link(url, f"#run={directory.name}"))
 
-    try:
-        result = run_agent(
-            contract(getpass.getuser()), key, command, runs_dir=runs, model_upstream=routes,
-            keep_content=options.keep_content,
-            task=options.task or f"{profile.title} session", name=options.name or profile.title,
-            approvals=Approvals(approvers=tuple(pinned)) if options.approvals else None,
-            on_start=started,
-            # Exploring a refusal waits for a person, as approvals do.
-            arguments=arguments(profile, options.approvals or rules.explore), watch=watch,
-            controls=rules or None)
-    except (OSError, ValueError, RunError) as exc:
-        say(str(exc))
-        return EXIT_SETUP
-    for note in result.notes:
-        say(note)
+    added: list[str] = []  # rules a person restarted the agent with, so far
+    continues: dict[str, str] | None = None
+    while True:
+        try:
+            result = run_agent(
+                contract(getpass.getuser()), key, command, runs_dir=runs, model_upstream=routes,
+                keep_content=options.keep_content,
+                task=options.task or f"{profile.title} session", name=options.name or profile.title,
+                approvals=Approvals(approvers=tuple(pinned)) if options.approvals else None,
+                on_start=started,
+                # Exploring a refusal waits for a person, as approvals do.
+                arguments=arguments(profile, options.approvals or rules.explore),
+                watch=new_watch(),
+                controls=controls_file.with_run(rules, added) or None, continues=continues)
+        except (OSError, ValueError, RunError) as exc:
+            say(str(exc))
+            return EXIT_SETUP
+        for note in result.notes:
+            say(note)
+        if not result.restart or result.run_id is None:
+            break
+        added += result.restart
+        continues = {"run": result.run_id, "by": "local-user"}
+        restarts += 1
+        say(f"restarting {profile.title} with your new rules: {'; '.join(result.restart)}")
     if result.report is not None:
         verification = result.report["verification"]
         say(f"run {verification['classification']}; dashboard: {url}/#run={result.directory.name}")
