@@ -586,3 +586,58 @@ def test_the_panel_below_a_run_is_resized_by_dragging_in_each_view(
     finally:
         stop()
     assert page.problems == []
+
+
+def _later(page: Any, view: str) -> int:
+    """How many steps the view shows as still to come."""
+    shown = page.get_by_test_id("run-view")
+    if view == "graph":
+        return shown.locator(".react-flow__node.replay-later").count()
+    selector = "list-block" if view == "list" else "timeline-span"
+    return shown.locator(f'[data-testid="{selector}"][data-later="true"]').count()
+
+
+@pytest.mark.parametrize("view", ["graph", "list", "timeline"])
+def test_a_run_replays_step_by_step_in_each_view(page: Any, recorded: pathlib.Path,  # noqa: F811
+                                                 view: str) -> None:
+    url, stop = serve(create_app(recorded.parent))
+    try:
+        _open_run(page, url, recorded.name)
+        _status(page)
+        if view != "graph":
+            page.get_by_test_id(f"view-{view}").click()
+        page.get_by_test_id("replay-open").click()
+        bar = page.get_by_test_id("replay")
+        sync_api.expect(bar).to_be_visible()
+        where = bar.get_by_test_id("replay-where")
+        total = int(where.inner_text().split(" of ")[1].split()[0])
+        # Back to the start: every step but the first still to come.
+        bar.get_by_test_id("replay-start").click()
+        sync_api.expect(where).to_contain_text(f"step 1 of {total}")
+        first = _later(page, view)
+        assert first > 0
+        bar.get_by_test_id("replay-next").click()
+        sync_api.expect(where).to_contain_text(f"step 2 of {total}")
+        assert _later(page, view) < first
+        # The step it is at is the one chosen: its details show.
+        sync_api.expect(page.get_by_test_id("detail")).to_be_visible()
+        # The link keeps the moment; opened, it replays from there.
+        link = page.evaluate("location.hash")
+        assert "replay=1" in link and "step=" in link
+        page.goto(url + "/" + link)
+        page.reload()
+        sync_api.expect(page.get_by_test_id("replay-where")).to_contain_text(f"step 2 of {total}",
+                                                                              timeout=20000)
+        # Played step by step, it reaches the end, and nothing is still to come.
+        page.get_by_test_id("replay-speed-steps").click()
+        page.get_by_test_id("replay-play").click()
+        sync_api.expect(page.get_by_test_id("replay-where")).to_contain_text(
+            f"step {total} of {total}", timeout=total * 1500 + 5000)
+        assert _later(page, view) == 0
+        sync_api.expect(page.get_by_test_id("replay-play")).to_contain_text("Again")
+        page.get_by_test_id("replay-close").click()
+        sync_api.expect(page.get_by_test_id("replay")).to_have_count(0)
+        assert "replay=1" not in page.evaluate("location.hash")
+    finally:
+        stop()
+    assert page.problems == []

@@ -7,13 +7,15 @@ export interface Place {
   step: string | null;
   tab: string | null;
   view: "graph" | "list" | "timeline" | null;
+  /** Replaying the run, at the step chosen. */
+  replay?: boolean;
 }
 
 const STEP = /^(sha256:[0-9a-f]{64}|ask:[A-Za-z0-9_-]{1,64}|ways:[A-Za-z0-9_-]{1,64})$/;
 const TAB = /^[a-z]{1,20}$/;
 
 /** The place a link names (`#run=NAME`, as `agentrust <agent>` opens the page,
- * optionally `&step=…&tab=…&view=list|graph|timeline`), or null. A link with anything
+ * optionally `&step=…&tab=…&view=list|graph|timeline&replay=1`), or null. A link with anything
  * else in it names no place. */
 export function placeInLink(hash: string): Place | null {
   if (!hash.startsWith("#run=")) return null;
@@ -38,6 +40,8 @@ export function placeInLink(hash: string): Place | null {
     } else if (key === "view" && (value === "graph" || value === "list" || value === "timeline")
                && place.view === null) {
       place.view = value;
+    } else if (key === "replay" && value === "1" && !place.replay) {
+      place.replay = true;
     } else {
       return null;
     }
@@ -57,5 +61,6 @@ export function linkTo(place: Place): string {
   if (place.step) parts.push(`step=${encodeURIComponent(place.step)}`);
   if (place.tab && place.tab !== "steps") parts.push(`tab=${place.tab}`);
   if (place.view === "list" || place.view === "timeline") parts.push(`view=${place.view}`);
+  if (place.replay) parts.push("replay=1");
   return `#${parts.join("&")}`;
 }

@@ -48,6 +48,8 @@ import {
   type Quiet,
   quietWords,
 } from "./model";
+import { ReplayBar } from "./Replay";
+import { delayAfter, notYet, replayOrder, type Speed } from "./replay";
 
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 /** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
@@ -95,15 +97,17 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // The run as a graph (the default) or as a list, top to bottom.
   const [display, setDisplay] = useState<View>(() => opening?.view ?? "graph");
   const [selected, setSelected] = useState<string | null>(() => opening?.step ?? null);
+  // Replaying the run (below): the link keeps it, so a moment can be shared.
+  const [replaying, setReplaying] = useState(() => opening?.replay === true);
   // Your reviews of the run's steps (a served run only), and which the incidents show.
   const [reviews, setReviews] = useState<Reviews | null>(null);
   const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
   // The link keeps to what is shown, so it can be shared as it is.
   useEffect(() => {
     if (!served || runInLink(location.hash) !== run.name) return;
-    const link = linkTo({ run: run.name, step: selected, tab, view: display });
+    const link = linkTo({ run: run.name, step: selected, tab, view: display, replay: replaying });
     if (link !== location.hash) history.replaceState(null, "", link);
-  }, [served, run.name, selected, tab, display]);
+  }, [served, run.name, selected, tab, display, replaying]);
   // A short note that an answer went through.
   const [toast, setToast] = useState<string | null>(null);
   useEffect(() => {
@@ -415,6 +419,34 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     if (fresh && (selected === null || (selected.startsWith("ask:") && !selectedAsk))) setSelected(`ways:${fresh.id}`);
   }, [ways, selected, selectedAsk]);
   const [panelHeight, setPanelHeight] = usePanelHeight();
+  // Replaying the run: the step it is at is the step chosen (a click, the bar or a
+  // link moves it); playing or not, how fast.
+  const order = useMemo(() => (analysis ? replayOrder(analysis) : []), [analysis]);
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<Speed>(4);
+  const replayIndex = useMemo(() => new Map(order.map((m, i) => [m.digest, i])), [order]);
+  // A question or a list of ways chosen is no step: the replay stays where it was.
+  const lastAt = useRef(0);
+  const chosenAt = selected !== null ? replayIndex.get(selected) : undefined;
+  if (chosenAt !== undefined) lastAt.current = chosenAt;
+  const replayAt = Math.min(chosenAt ?? lastAt.current, Math.max(0, order.length - 1));
+  const replayTo = (i: number) => {
+    const m = order[i];
+    if (m) setSelected(m.digest);
+  };
+  useEffect(() => {
+    if (!replaying || !playing) return;
+    if (replayAt >= order.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const m = order[replayAt + 1];
+      if (m) setSelected(m.digest);
+    }, delayAfter(order, replayAt, speed));
+    return () => clearTimeout(timer);
+  }, [replaying, playing, replayAt, order, speed]);
+  const faded = useMemo(() => (replaying ? notYet(order, replayAt) : NO_FADE), [replaying, order, replayAt]);
   const withCmcp = analysis?.coverage.pinned.includes("cmcp") ?? false;
   useEffect(() => {
     if (analysis && !withCmcp && CMCP_TABS.includes(tab)) setTab("steps");
@@ -456,6 +488,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 testId="run-rule-open" title="Make a rule of this whole run for the agent's next runs (controls.md)">
                 Add to controls
               </HeaderButton>)}
+            {order.length > 1 && (
+              <HeaderButton onClick={() => {
+                if (replaying) { setReplaying(false); setPlaying(false); return; }
+                setReplaying(true); replayTo(0); setPlaying(true);
+              }} testId="replay-open" label={replaying ? "Stop replaying" : "Replay the run"}
+                title="Replay the run step by step, as the edges' clocks put them: the steps still to come faint">
+                {replaying ? "Stop replay" : "▶ Replay"}
+              </HeaderButton>)}
             <HeaderButton onClick={() => setAgentsOpen(true)} testId="agents-open" label="The run's agents"
               title="The run's agents: who each is, what each may do and must ask, and what each did">
               <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden className="mr-1 inline fill-current">
@@ -485,6 +525,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         else setMachineOpen(true);
       }} />
       {links}
+      {replaying && order.length > 0 && (
+        <ReplayBar order={order} at={replayAt} onAt={replayTo}
+                   playing={playing} onPlaying={setPlaying} speed={speed} onSpeed={setSpeed}
+                   onClose={() => { setReplaying(false); setPlaying(false); }} />)}
       {details && <DetailsNote kept={kept} available={available} />}
       {/* Clipped: when the panel takes most of the height, nothing of the graph
           (its corner controls) spills over the bar below. */}
@@ -493,19 +537,20 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
                ways={ways}
-               fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady} faded={faded}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
         ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                  asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
-                 ways={ways} follow={!run.finished}
+                 ways={ways} follow={!run.finished && !replaying} faded={faded}
                  textOf={details && context ? (n) => summary(n.block, context) ?? describe(n.block, blocks) : undefined}
                  onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                  corner={<ViewSwitch current="list" onSwitch={setDisplay} />} />
         ) : (
         <Timeline analysis={analysis} selected={selected} onSelect={setSelected} asks={asks} ways={ways}
-                  follow={!run.finished} corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
+                  follow={!run.finished && !replaying} faded={faded}
+                  corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
         )}
       </div>
       <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
@@ -1409,6 +1454,7 @@ function VirtualList<T>({ items, render, keyOf, selected, testId, follow = false
 
 const NO_KEYS: readonly string[] = [];
 const NO_ASKS: readonly Ask[] = [];
+const NO_FADE: ReadonlySet<string> = new Set();
 const NO_RELATED: readonly Related[] = [];
 
 /** The command the run started, when its kept content matches run_start's commitment. */

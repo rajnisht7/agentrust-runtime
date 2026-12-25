@@ -6,6 +6,7 @@ import type { Analysis } from "./model";
 import { tickStep, timelineOf, YOU, type Span, type SpanKind } from "./timeline";
 
 const ROW = 36;
+const NO_FADE: ReadonlySet<string> = new Set();
 const LABELS = 128;
 const KIND: Record<SpanKind, { bar: string; word: string }> = {
   model: { bar: "bg-blue-500/80 border-blue-700", word: "model call" },
@@ -28,8 +29,11 @@ export function laneWord(lane: string): string {
 }
 
 /** The run on a time axis: each step where the edges' clocks put it. */
-export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], follow = false, corner }: {
+export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], follow = false, corner,
+                          faded = NO_FADE }: {
   analysis: Analysis;
+  /** Replaying: the steps that have not happened yet, drawn faint. */
+  faded?: ReadonlySet<string>;
   selected: string | null;
   onSelect: (key: string) => void;
   asks?: readonly Ask[];
@@ -144,7 +148,8 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
             ))}
             {line.spans.map((s) => (
               <SpanMark key={s.key} span={s} x={xOf(s.start)} w={(s.end - s.start) * px}
-                        y={24 + line.lanes.indexOf(s.lane) * ROW} selected={selected === s.select} onSelect={onSelect} />
+                        y={24 + line.lanes.indexOf(s.lane) * ROW} selected={selected === s.select} onSelect={onSelect}
+                        later={faded.has(s.select)} />
             ))}
           </div>
         </div>
@@ -153,8 +158,8 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
   );
 }
 
-function SpanMark({ span, x, w, y, selected, onSelect }: {
-  span: Span; x: number; w: number; y: number; selected: boolean; onSelect: (key: string) => void;
+function SpanMark({ span, x, w, y, selected, onSelect, later = false }: {
+  span: Span; x: number; w: number; y: number; selected: boolean; onSelect: (key: string) => void; later?: boolean;
 }) {
   const point = w < 6;
   const length = span.end - span.start;
@@ -162,8 +167,8 @@ function SpanMark({ span, x, w, y, selected, onSelect }: {
   return (
     <button type="button" onClick={() => onSelect(span.select)} title={title} aria-label={title}
             data-testid="timeline-span" data-kind={span.kind} data-select={span.select} data-open={span.open ? "true" : undefined}
-            aria-current={selected || undefined}
-            className={`absolute z-[4] border ${KIND[span.kind].bar} ${point ? "rounded-full" : "rounded"} ${
+            aria-current={selected || undefined} data-later={later || undefined}
+            className={`absolute z-[4] border ${later ? "opacity-15" : ""} ${KIND[span.kind].bar} ${point ? "rounded-full" : "rounded"} ${
               span.flagged === "hard" ? "ring-2 ring-red-600" : ""} ${selected ? "outline outline-2 outline-offset-1 outline-violet-600" : ""} ${
               span.open ? "animate-pulse" : ""}`}
             style={point ? { left: x - 5, top: y + ROW / 2 - 5, width: 10, height: 10 }

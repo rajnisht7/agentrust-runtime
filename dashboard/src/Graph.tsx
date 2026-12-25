@@ -74,6 +74,7 @@ const NODE_TYPES = { block: BlockNode };
 
 const GAP_ROOM = 270;
 const NO_ASKS: readonly Ask[] = [];
+const NO_FADE: ReadonlySet<string> = new Set();
 const NO_WAYS: readonly Ways[] = [];
 
 /** The highest rank (the list is in step order, not rank order). A loop, not
@@ -297,8 +298,10 @@ function Ready({ onReady }: { onReady?: () => void }) {
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
 export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf,
-                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS, corner }: {
+                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS, corner, faded = NO_FADE }: {
   analysis: Analysis;
+  /** Replaying: the steps that have not happened yet, drawn faint. */
+  faded?: ReadonlySet<string>;
   /** Shown under the legend: the switch to the list view. */
   corner?: ReactNode;
   /** Actions held for a person: each drawn under the model call that asked for it. */
@@ -396,7 +399,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         id: n.digest,
         type: "block",
         // Keeps React Flow's default box style for this node type.
-        className: "react-flow__node-default",
+        className: `react-flow__node-default${faded.has(n.digest) ? " replay-later" : ""}`,
         position: { x: xOf(n.rank), y: n.lane * Y },
         ...(size ?? {}),
         // The chosen box above the others, so an enlarged one is not covered.
@@ -410,7 +413,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
           borderWidth: n.digest === selected ? 3 : (signalled && highlight) || failed ? 2 : 1,
           borderStyle: n.block.kind === "edge_stopped" ? "dashed" : "solid",
           borderColor: hard || failed ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
-          opacity: highlight && !signalled ? 0.35 : 1,
+          opacity: faded.has(n.digest) ? 0.12 : highlight && !signalled ? 0.35 : 1,
         },
       };
     });
@@ -572,7 +575,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways, onSelect]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways, onSelect, faded]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);

@@ -13,6 +13,7 @@ const NO_ASKS: readonly Ask[] = [];
 /** A step that failed or ended badly, as the graph marks it. */
 const failedNode = (n: Node) => failedBlock(n.block);
 const NO_WAYS: readonly Ways[] = [];
+const NO_FADE: ReadonlySet<string> = new Set();
 /** Above this many turns, the list opens with the older quiet ones folded. */
 const FOLD_ABOVE = 12;
 
@@ -20,8 +21,10 @@ const FOLD_ABOVE = 12;
  * and everything that can be done there (choosing a step, answering what waits
  * for a person, following what links to what), read in order instead of lanes. */
 export function RunList({ analysis, selected, highlight, onSelect, onHover, asks = NO_ASKS, busy, onAnswer,
-                          ways = NO_WAYS, textOf, follow = false, corner }: {
+                          ways = NO_WAYS, textOf, follow = false, corner, faded = NO_FADE }: {
   analysis: Analysis;
+  /** Replaying: the steps that have not happened yet, drawn faint. */
+  faded?: ReadonlySet<string>;
   selected: string | null;
   /** Bring out the steps with incidents and fade the rest. */
   highlight: boolean;
@@ -300,7 +303,8 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
              onMouseEnter={(e) => onHover?.(n.digest, e.clientX, e.clientY)}
              onMouseMove={(e) => onHover?.(n.digest, e.clientX, e.clientY)}
              onMouseLeave={() => onHover?.(null, 0, 0)}
-             style={{ opacity: highlight && !signalled ? 0.35 : 1 }}
+             data-later={faded.has(n.digest) || undefined}
+             style={{ opacity: faded.has(n.digest) ? 0.15 : highlight && !signalled ? 0.35 : 1 }}
              className={`cursor-pointer rounded-md border px-3 py-2 transition-colors ${chosen
                ? "border-violet-500 bg-violet-50 shadow-sm dark:bg-violet-950/40"
                : hard ? "border-red-300 bg-red-50/60 hover:bg-red-50 dark:border-red-900 dark:bg-red-950/20"
