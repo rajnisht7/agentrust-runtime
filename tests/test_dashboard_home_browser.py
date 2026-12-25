@@ -640,3 +640,66 @@ def test_answers_in_a_record_that_does_not_verify_are_left_out(
     finally:
         process.kill()
         stop()
+
+
+# ── Searching every run ──────────────────────────────────────────────────────
+
+
+def test_every_run_is_searched_for_facts_and_checked_kept_text(page: Any,
+                                                              two: pathlib.Path) -> None:
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        _checked(page)
+        page.get_by_test_id("runs-search").fill("admin.delete")
+        page.get_by_test_id("runs-search").press("Enter")
+        find = page.get_by_test_id("find")
+        sync_api.expect(find).to_be_visible()
+        hits = find.get_by_test_id("find-hit")
+        sync_api.expect(hits.first).to_be_visible(timeout=10000)
+        kinds = set(hits.evaluate_all("els => els.map(e => e.dataset.kind)"))
+        assert "tool" in kinds  # "admin.delete: deny", from the verified record
+        assert find.get_by_test_id("find-run").count() == 1  # only the run that called it
+        # What only the kept content holds (the weather tool's input): found, and
+        # shown once checked against the commitment the signed record makes.
+        find.get_by_test_id("find-input").fill("Paris")
+        kept = find.locator("[data-testid=find-hit][data-kind=kept]")
+        sync_api.expect(kept.first).to_be_visible(timeout=15000)
+        assert "tool input" in kept.first.inner_text() and "Paris" in kept.first.inner_text()
+        # A hit opens its step.
+        kept.first.get_by_test_id("find-open").click()
+        sync_api.expect(page.get_by_test_id("detail")).to_contain_text("weather.get")
+        page.get_by_test_id("home-open").click()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_a_run_whose_record_does_not_verify_is_not_searched(page: Any, setup: dict[str, Any],
+                                                            tmp_path: pathlib.Path) -> None:
+    import json
+    import shutil
+
+    run = _go(setup, [["tool", "weather.get", WEATHER]], model=False).directory
+    copies = tmp_path / "copies"
+    shutil.copytree(run, copies / run.name, ignore=shutil.ignore_patterns("nothing"))
+    bundle = json.loads((copies / run.name / "bundle.json").read_text())
+    call = next(b for b in bundle["blocks"] if b["kind"] == "tool_call")
+    call["body"]["decision"] = "deny"  # someone edits the record
+    (copies / run.name / "bundle.json").write_text(json.dumps(bundle))
+    url, stop = serve(create_app(copies))
+    try:
+        page.goto(url + "/")
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Check failed",
+                                                                         timeout=20000)
+        page.get_by_test_id("find-open-page").click()
+        page.get_by_test_id("find-input").fill("Paris")  # kept, but its record does not verify
+        summary = page.get_by_test_id("find-summary")
+        sync_api.expect(summary).to_contain_text("1 that did not verify are not searched")
+        page.wait_for_timeout(1500)  # the kept search answers, and is not shown
+        assert page.get_by_test_id("find-hit").count() == 0
+        assert summary.inner_text().startswith("0 found")
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []

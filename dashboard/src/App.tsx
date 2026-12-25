@@ -1,6 +1,8 @@
 import { linkTo, runInLink } from "./link";
 import { answersOf, type Answer } from "./answers";
 import { Answers } from "./Answers";
+import { Find, type Searchable } from "./Find";
+import { indexOf, type Committed, type Fact } from "./find";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
@@ -111,6 +113,8 @@ export function App() {
   const [controlsOpen, setControlsOpen] = useState(false);
   // Your answers across runs, as a page of its own (in place of the home page).
   const [answersOpen, setAnswersOpen] = useState(false);
+  // Searching every run (a page of its own too), from the run list's search.
+  const [findOpen, setFindOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   // Your passkeys: how many are set up (null: not known), and their panel.
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
@@ -257,6 +261,11 @@ export function App() {
   }));
   const missing = SERVED && selected && runs && !runs.some((r) => r.name === selected) ? selected : null;
   const allAnswers: Answer[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.answers ?? []);
+  const searchable: Searchable[] = (runs ?? []).flatMap((r) => {
+    const c = checked.get(r.name);
+    return c && c.status.state !== "failed"
+      ? [{ run: r.name, title: titleFor(r.name), facts: c.facts, committed: c.committed, host: r.host }] : [];
+  });
   const links = group && runs && shownName ? (
     <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
                 onOpen={(name) => {
@@ -283,6 +292,7 @@ export function App() {
                       setOpened(null);
                       setSelected(null);
                       setAnswersOpen(false);
+                      setFindOpen(false);
                       if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
                     }}
                     className="min-w-0 flex-1 truncate text-left text-sm font-semibold hover:text-violet-700 dark:hover:text-violet-300"
@@ -344,9 +354,29 @@ export function App() {
           {hosts.length > 0 && <Servers hosts={hosts} />}
           {runs && runs.length > 0 && (
             <>
-              <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
-                     data-testid="runs-search" aria-label="Search the runs"
-                     className="mt-2 w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900" />
+              <div className="mt-2 flex gap-1">
+                <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
+                       data-testid="runs-search" aria-label="Search the runs"
+                       onKeyDown={(e) => {
+                         if (e.key === "Enter" && query.trim().length >= 2) {
+                           setOpened(null);
+                           setSelected(null);
+                           setFindOpen(true);
+                           if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
+                         }
+                       }}
+                       className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-white px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900" />
+                <button type="button" data-testid="find-open-page"
+                        title="Search inside every run: tools, signals, answers, commands, files, addresses (Enter)"
+                        onClick={() => {
+                          setOpened(null);
+                          setSelected(null);
+                          setFindOpen(true);
+                          if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
+                        }}
+                        className="shrink-0 rounded-md border border-neutral-300 px-2 text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
+                  Inside runs</button>
+              </div>
               <div className="mt-1.5 flex flex-wrap gap-1" role="group" aria-label="Show runs">
                 {RUN_FILTERS.map(([f, label]) => {
                   const n = runs.filter((r) => keeps(factsOf(r), f, "", "", r.name)).length;
@@ -465,7 +495,15 @@ export function App() {
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
                      quiet={v.served ? quietOf(v.run.name) : null} />
           </div>
-        )) : SERVED && answersOpen ? (
+        )) : SERVED && findOpen ? (
+          <Find runs={searchable} initial={query} onBack={() => setFindOpen(false)}
+                left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
+                        failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
+                onOpen={(run, step) => {
+                  setFindOpen(false);
+                  location.hash = linkTo({ run, step, tab: null, view: null });
+                }} />
+        ) : SERVED && answersOpen ? (
           <Answers answers={allAnswers} titleOf={titleFor} now={wall}
                    left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
                            failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
@@ -695,6 +733,9 @@ interface Checked {
   names: Names;
   /** Your answers in the run, from its verified record (none when it did not verify). */
   answers: Answer[];
+  /** What searching every run reads of it (empty when it did not verify). */
+  facts: Fact[];
+  committed: Committed;
   /** Whether the run had ended when it was checked: a live run is checked
    * once for its name, then again when it ends. */
   finished: boolean;
@@ -767,7 +808,9 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
     const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
         status: v.status, outcome: outcomeOf(v.blocks), names: n, finished,
-        answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests) })));
+        answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests),
+        ...(v.status.state === "failed" ? { facts: [], committed: new Map() }
+          : indexOf(v.blocks, v.digests, (v.report?.signals ?? []) as never)) })));
     void fetch(`api/runs/${encodeURIComponent(next)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((run) => {
@@ -785,7 +828,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
         status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
-        finished: nextFinished, answers: [] })));
+        finished: nextFinished, answers: [], facts: [], committed: new Map() })));
     return () => {
       current = false;
       worker?.terminate();

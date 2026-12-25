@@ -735,3 +735,20 @@ def test_a_quiet_run_says_what_could_be_told_of_its_process(dashboard) -> None:
     finally:
         os.close(fd)
     assert httpx.get(url + "/api/runs").json()[0]["process"] == "gone"
+
+
+def test_search_finds_kept_content_and_refuses_odd_queries(dashboard, tmp_path) -> None:
+    import base64
+
+    url, root = dashboard
+    directory = _live_run(root)
+    (directory / "content").mkdir(exist_ok=True)
+    item = {"commitment": "hmac-sha256:" + "a" * 64,
+            "data": base64.urlsafe_b64encode(b"git push --force").rstrip(b"=").decode()}
+    (directory / "content" / "watch.jsonl").write_text(json.dumps(item) + "\n")
+    (directory / "commitment.key").write_text("a2V5")
+    got = httpx.get(url + "/api/search", params={"q": "PUSH --f"}).json()["results"]
+    assert got == [{"run": NAME, "key": "a2V5", "hits": [item]}]
+    assert httpx.get(url + "/api/search", params={"q": "nowhere"}).json() == {"results": []}
+    for odd in ("x", "y" * 201):
+        assert httpx.get(url + "/api/search", params={"q": odd}).status_code == 400

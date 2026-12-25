@@ -105,6 +105,12 @@ LOG_TAIL_BYTES = 4096
 #: The longest label, as for the contract's signed name.
 MAX_LABEL = 200
 REVIEWS_FILE = "reviews.json"
+#: Searching kept content: how many runs (newest first), how much of each file,
+#: and how many matches, per run and in all.
+MAX_SEARCH_RUNS = 500
+MAX_SEARCH_BYTES = 32 * 1024 * 1024
+MAX_SEARCH_HITS_PER_RUN = 20
+MAX_SEARCH_HITS = 300
 #: A review's marks: the step was looked at and is fine, or needs following up.
 REVIEW_MARKS = ("fine", "follow_up")
 #: The longest note on a review, and the most reviews one run keeps.
@@ -367,6 +373,49 @@ class Runs:
                                     if isinstance(e.get("child_run"), str)]
                 found["relayed_ways"] = [e["child_run"] for e in ways
                                          if isinstance(e.get("child_run"), str)]
+        return found
+
+    def search(self, query: str) -> list[dict[str, Any]]:
+        """Runs whose kept content holds *query* (case aside), newest first: each
+        with its commitment key and the matching items as kept, unchecked. The
+        page checks each against the run's signed blocks before it shows one."""
+        wanted = query.casefold()
+        found: list[dict[str, Any]] = []
+        hits_left = MAX_SEARCH_HITS
+        for name in self.names()[:MAX_SEARCH_RUNS]:
+            directory = self.directory(name)
+            if directory is None:
+                continue
+            try:
+                files = sorted(p for p in (directory / "content").iterdir()
+                               if _BLOCK_FILE.match(p.name))
+            except OSError:
+                continue
+            hits: list[dict[str, str]] = []
+            for path in files:
+                data = _read(path) or b""
+                for item in _lines(data[:MAX_SEARCH_BYTES])[0]:
+                    if not (isinstance(item, dict) and set(item) == {"commitment", "data"}
+                            and isinstance(item["data"], str)):
+                        continue
+                    try:
+                        given = item["data"]
+                        text = base64.urlsafe_b64decode(given + "=" * (-len(given) % 4))
+                    except (ValueError, TypeError):
+                        continue
+                    if wanted in text.decode("utf-8", "replace").casefold():
+                        hits.append(item)
+                        if len(hits) >= MAX_SEARCH_HITS_PER_RUN:
+                            break
+                if len(hits) >= MAX_SEARCH_HITS_PER_RUN:
+                    break
+            key = _read(directory / "commitment.key") if hits else None
+            if hits and key:
+                found.append({"run": name, "key": key.decode("ascii", "replace").strip(),
+                              "hits": hits})
+                hits_left -= len(hits)
+                if hits_left <= 0:
+                    break
         return found
 
     def signing(self, name: str) -> dict[str, Any] | None:
@@ -901,6 +950,17 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             return JSONResponse({"error": "your passkeys could not be written"}, 500)
         return JSONResponse({"approvers": found})
 
+    async def search_runs(request: Request) -> Response:
+        """``?q=``: the runs whose kept content (commands, paths, hosts, inputs,
+        as the edges kept them) holds the text, with the matching items. This
+        machine's runs only. Unchecked: the page checks each against the run's
+        signed blocks."""
+        query = request.query_params.get("q", "")
+        if not 2 <= len(query) <= 200:
+            return JSONResponse({"error": "search for 2 to 200 characters"}, 400)
+        found = await asyncio.to_thread(runs.search, query)
+        return JSONResponse({"results": found}, headers={"cache-control": "no-store"})
+
     async def list_hosts(_request: Request) -> Response:
         return JSONResponse({"hosts": hub.statuses() if hub else [],
                              "problem": hub.problem if hub else None},
@@ -1286,6 +1346,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/events", list_events),
         Route("/api/controls", controls_file, methods=["GET", "POST"]),
         Route("/api/hosts", list_hosts),
+        Route("/api/search", search_runs),
         Route("/api/approvers", passkeys_file, methods=["GET", "POST"]),
     ]
 

@@ -681,6 +681,19 @@ once) and drawn in its own colour, the signed links between runs drawn
 end to the result naming it), and one step list saying which agent did each
 step. A block's details show it exactly as signed, without the drawn links.
 
+Besides the graph, a run reads as a **list** (turn by turn) and on a
+**timeline**: one row per edge and one for you, each step where the edges'
+clocks put it; model calls over their signed duration, a tool from its call to
+its result, the time the run waited for your answer from the call that asked
+(a live question grows until answered).
+
+**Inside runs** (beside the run list's search, or Enter in it) searches every
+run: the tools, models, signals, answers and outcomes of each verified record,
+and what the edges kept of what they committed to (commands, files, addresses,
+inputs; this machine's runs). A kept match is shown only once its keyed hash,
+checked in the page, is a commitment the run's signed record makes; a run whose
+record does not verify is not searched.
+
 ## Agents on a server
 
 ```
