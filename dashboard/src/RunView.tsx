@@ -864,7 +864,7 @@ export function Divider({ height, setHeight }: { height: number; setHeight: (hei
   return (
     <div role="separator" aria-orientation="horizontal" aria-label="Resize the panel" tabIndex={0}
       aria-valuenow={height} data-testid="divider" title="Drag to resize (or the arrow keys)"
-      className="group flex h-5 min-w-0 flex-1 cursor-row-resize touch-none items-center justify-center hover:bg-violet-200 dark:hover:bg-violet-900"
+      className="group flex h-5 min-w-0 flex-1 cursor-row-resize touch-none items-center justify-center"
       onPointerDown={(e) => {
         const start = e.clientY;
         const from = height;
@@ -885,7 +885,7 @@ export function Divider({ height, setHeight }: { height: number; setHeight: (hei
         if (e.key === "ArrowDown") setHeight(clamp(height - 24));
       }}>
       <span aria-hidden data-testid="divider-grip"
-            className="block h-1 w-12 rounded-full bg-neutral-400 group-hover:bg-violet-600 dark:bg-neutral-600" />
+            className="block h-1 w-12 rounded-full bg-neutral-400 group-hover:bg-neutral-600 group-active:bg-neutral-700 dark:bg-neutral-600 dark:group-hover:bg-neutral-400 dark:group-active:bg-neutral-300" />
     </div>
   );
 }
