@@ -52,6 +52,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import controls as controls_file
+from agentrust_runtime import hosts as servers
 
 #: Where each provider's SDK sends requests unless told otherwise.
 PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
@@ -193,6 +194,16 @@ def state_dir(environ: Mapping[str, str]) -> pathlib.Path:
     return pathlib.Path(base) / "agentrust"
 
 
+def ssh_folder(environ: Mapping[str, str]) -> pathlib.Path:
+    """Where the dashboard's SSH connections to servers keep their sockets: the
+    user's runtime folder (short, private, emptied at logout) when there is
+    one, else the state folder. A socket's path is limited to about 104 bytes."""
+    runtime = environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return pathlib.Path(runtime) / "agentrust-ssh"
+    return state_dir(environ) / "ssh"
+
+
 def _private_dir(path: pathlib.Path) -> pathlib.Path:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
@@ -295,9 +306,10 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
         known = json.loads(state.read_text(encoding="utf-8"))
         url = f"http://127.0.0.1:{int(known['port'])}"
         if _alive(int(known["pid"])) and _answers(url):
-            if known.get("sign_in") is not True:
+            if known.get("sign_in") is not True or known.get("hosts") is not True:
                 # Started before sign-in: it takes answers from any program, so it
-                # may not stay up beside the runs.
+                # may not stay up beside the runs. Started before servers: it would
+                # not show theirs.
                 _stop_dashboard(int(known["pid"]))
             elif (known.get("runs_dir") == str(runs_dir)
                     and known.get("controls") == (str(controls) if controls else None)):
@@ -318,7 +330,7 @@ def dashboard(runs_dir: pathlib.Path, state: pathlib.Path, *,
     temp = state.with_suffix(".tmp")
     temp.write_text(json.dumps({"pid": pid, "port": port, "runs_dir": str(runs_dir),
                                 "controls": str(controls) if controls else None,
-                                "sign_in": True}),
+                                "sign_in": True, "hosts": True}),
                     encoding="utf-8")
     os.chmod(temp, 0o600)
     temp.replace(state)
@@ -363,6 +375,30 @@ def signed_in_link(url: str, fragment: str = "") -> str:
 
     code = fetch_code(int(urllib.parse.urlsplit(url).port or 0))
     return f"{url}/login?code={code}{fragment}" if code else f"{url}/{fragment}"
+
+
+def dashboard_link(environ: Mapping[str, str] | None = None, out: Any = None) -> int:
+    """`agentrust dashboard-link`, which `agentrust connect` runs on a server: start
+    its dashboard as runs do (or find it), and print its port and a one-time
+    sign-in code as JSON."""
+    from agentrust_runtime.dashboard import fetch_code
+
+    environ = os.environ if environ is None else environ
+    out = sys.stdout if out is None else out
+    try:
+        url = dashboard(_private_dir(data_dir(environ) / "runs"),
+                        state_dir(environ) / "dashboard.json",
+                        controls=config_dir(environ) / controls_file.FILE)
+    except (OSError, ValueError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return 1
+    port = int(urllib.parse.urlsplit(url).port or 0)
+    code = fetch_code(port)
+    if code is None:
+        print(f"agentrust: the dashboard at {url} gave no sign-in code", file=sys.stderr)
+        return 1
+    print(json.dumps({"port": port, "code": code}), file=out)
+    return 0
 
 
 def open_dashboard(run: str | None, port: int | None,
@@ -542,10 +578,13 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         return EXIT_SETUP
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
-    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem"]
-    # The agent may not reach the dashboard, nor ask it for a sign-in code.
+    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem",
+             config_dir(environ) / servers.HOSTS_FILE]
+    # The agent may not reach the dashboard, nor ask it for a sign-in code, nor
+    # use its SSH connections to servers.
     watch = Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
-                  closed_ports=[int(urllib.parse.urlsplit(url).port or 0)]) \
+                  closed_ports=[int(urllib.parse.urlsplit(url).port or 0)],
+                  closed_paths=[ssh_folder(environ)]) \
         if unwatched is None else None
     if made:
         say(f"made this machine's requester key, {config_dir(environ) / 'requester.pem'}: it "

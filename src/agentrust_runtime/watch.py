@@ -110,18 +110,21 @@ class Watch:
 
     def __init__(self, area: pathlib.Path, own: Iterable[pathlib.Path] = (),
                  guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS,
-                 closed_ports: Iterable[int] = ()) -> None:
+                 closed_ports: Iterable[int] = (),
+                 closed_paths: Iterable[pathlib.Path] = ()) -> None:
         """*area*, the work folder; *own*, the agent's own files; *guard*, the
         run's controls (its rules file, the requester's key), which the agent may
         not change; *hold_seconds*, how long a call that breaks a restriction
         waits for a person (govern); *closed_ports*, ports on this machine the
-        agent may not connect to (the dashboard's). It may never ask a dashboard
-        for a sign-in code (DASHBOARD_CODES)."""
+        agent may not connect to (the dashboard's); *closed_paths*, places whose
+        Unix sockets it may not connect to (the dashboard's SSH connections to
+        servers). It may never ask a dashboard for a sign-in code (DASHBOARD_CODES)."""
         self.area = area.resolve()
         self.own = [p.expanduser().resolve() for p in own]
         self.guard = [p.expanduser().resolve() for p in guard]
         self.hold_seconds = hold_seconds
         self.closed_ports = sorted({int(port) for port in closed_ports if port})
+        self.closed_paths = [str(p.expanduser().resolve()) for p in closed_paths]
         self._rules: list[dict[str, Any]] = []
         self._asks: pathlib.Path | None = None
         self._edge: LiveEdge | None = None
@@ -184,7 +187,8 @@ class Watch:
                   "temp": [env["XDG_RUNTIME_DIR"]] if env.get("XDG_RUNTIME_DIR") else [],
                   "edges": edges,
                   "guard": [str(p) for p in (*self.guard, *([self._asks] if self._asks else []))],
-                  "closed": {"ports": self.closed_ports, "names": ["@" + DASHBOARD_CODES]},
+                  "closed": {"ports": self.closed_ports, "names": ["@" + DASHBOARD_CODES],
+                             "paths": self.closed_paths},
                   "rules": self._rules, "hold_seconds": self.hold_seconds,
                   "asks": str(self._asks) if self._asks else None}
         launcher = pathlib.Path(watch_launcher.__file__).resolve()

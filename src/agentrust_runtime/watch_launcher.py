@@ -12,7 +12,8 @@ process reading another's memory (Yama ``ptrace_scope`` 1). It
    controls (``guard``: the rules, the requester's key, the run's answers) is
    refused at once (EACCES), and so is a connection to the dashboard (``closed``:
    its ports on this machine, and the abstract sockets it hands sign-in codes
-   out on). A call that breaks one of the run's restrictions
+   out on, and the folder of its SSH connections to servers). A call that
+   breaks one of the run's restrictions
    (``rules``) is held: asked in the run's answers file (``asks``), and let go on
    if a person allows it within ``hold_seconds``, refused otherwise; the other
    calls go on meanwhile;
@@ -577,15 +578,16 @@ class _Asks:
 
 def _closed(closed: dict[str, Any], found: dict[str, Any]) -> bool:
     """Whether *found* connects or sends to what the agent may not reach: a
-    port of this machine in ``closed["ports"]``, or an abstract socket whose
-    name starts with one in ``closed["names"]``."""
+    port of this machine in ``closed["ports"]``, an abstract socket whose name
+    starts with one in ``closed["names"]``, or a socket at or under a path in
+    ``closed["paths"]`` (resolved, as the target is)."""
     if found["op"] not in ("connect", "send") or found["place"] != "local":
         return False
     target = str(found["target"])
     if target.startswith("@"):
         return any(target.startswith(name) for name in closed.get("names", []))
     if target.startswith("/"):
-        return False
+        return any(target == p or _under(target, p) for p in closed.get("paths", []))
     port = target.rpartition(":")[2]
     return port.isdigit() and int(port) in closed.get("ports", [])
 

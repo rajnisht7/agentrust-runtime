@@ -8,6 +8,9 @@ group("the home page and the run list", () => {
   it("reads a run's start from its name", () => {
     expect(startedMs("20261225T080131Z-c651f7b7")).toBe(Date.UTC(2026, 11, 25, 8, 1, 31));
     expect(startedMs("my-run")).toBeNull();
+    // A server's run, named host~run.
+    expect(startedMs("prod-1~20261225T080131Z-c651f7b7")).toBe(Date.UTC(2026, 11, 25, 8, 1, 31));
+    expect(startedMs("~20261225T080131Z-c651f7b7")).toBeNull();
   });
 
   it("says how long ago, as a reader does", () => {

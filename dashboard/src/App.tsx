@@ -15,6 +15,37 @@ import { ControlsPanel } from "./ControlsPanel";
 import { Help } from "./Help";
 import VerifyWorker from "./verify.worker?worker&inline";
 
+/** A server this dashboard shows the runs of, as its hub follows it. */
+interface HostState {
+  name: string;
+  destination: string;
+  state: "connecting" | "connected" | "disconnected";
+  problem: string | null;
+  runs: number;
+}
+
+const HOST_DOT: Record<HostState["state"], string> = {
+  connected: "bg-emerald-500", connecting: "bg-amber-400", disconnected: "bg-red-500",
+};
+
+/** The servers, one chip each: its state, and what went wrong on hover. */
+function Servers({ hosts }: { hosts: readonly HostState[] }) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1 text-[11px]" data-testid="servers" aria-label="Servers">
+      <span className="text-neutral-500">Servers</span>
+      {hosts.map((h) => (
+        <span key={h.name} data-testid="server" data-state={h.state}
+              title={`${h.destination}: ${h.state}${h.problem ? ` (${h.problem})` : ""}; ${h.runs} run${h.runs === 1 ? "" : "s"}`}
+              className="flex items-center gap-1 rounded-full border border-neutral-300 px-1.5 py-0.5 dark:border-neutral-700">
+          <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${HOST_DOT[h.state]}`} />
+          <span className="font-mono">{h.name}</span>
+          {h.state !== "connected" && <span className="text-neutral-500">{h.state}</span>}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 interface Summary {
   name: string;
   finished: boolean;
@@ -38,6 +69,8 @@ interface Summary {
   /** For each action, and each list of ways, relayed from a run this one handed
    * a task to: that run's id. */
   relayed?: string[];
+  /** The server the run is on (its name here is host~run), for a server's run. */
+  host?: string;
   relayed_ways?: string[];
 }
 
@@ -62,6 +95,8 @@ function useSignedIn(): boolean | null {
 
 export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
+  // The servers whose runs are listed too (agentrust connect), each with its state.
+  const [hosts, setHosts] = useState<HostState[]>([]);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
   // `#run=NAME` opens a run straight away (`agentrust <agent>` opens the page so).
   const [selected, setSelected] = useState<string | null>(() => (SERVED ? runInLink(location.hash) : null));
@@ -118,6 +153,7 @@ export function App() {
     source.addEventListener("now", (e) =>
       setServerClock({ server: JSON.parse((e as MessageEvent).data), at: performance.now() }));
     source.addEventListener("runs", (e) => setRuns(JSON.parse((e as MessageEvent).data)));
+    source.addEventListener("hosts", (e) => setHosts(JSON.parse((e as MessageEvent).data)));
     return () => source.close();
   }, []);
   // While a run has no end, tick, so how long it has been quiet stays current.
@@ -289,6 +325,7 @@ export function App() {
             </button>
           )}
           <NotifyToggle />
+          {hosts.length > 0 && <Servers hosts={hosts} />}
           {runs && runs.length > 0 && (
             <>
               <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
@@ -628,7 +665,8 @@ function NotifyToggle() {
 
 /** A run's start, read from its name (`YYYYMMDDTHHMMSSZ-...`), in local time. */
 export function startedAt(name: string): string | null {
-  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
+  // A server's run is named host~run.
+  const m = /^(?:[a-z0-9][a-z0-9-]*~)?(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
   if (!m) return null;
   const [, y, mo, d, h, mi, se] = m.map(Number) as number[];
   return clock(Date.UTC(y as number, (mo as number) - 1, d, h, mi, se), true);
@@ -663,6 +701,10 @@ function RunSummary({ summary, checked, quiet, children, expanded, now }: {
           {title ?? time ?? summary.name}</span>
         {/* The run's own name, for assistive tech and finding it: shown on hover. */}
         <span className="sr-only">{summary.name}</span>
+        {summary.host && (
+          <span className="shrink-0 rounded border border-sky-300 px-1 font-mono text-[10px] text-sky-800 dark:border-sky-800 dark:text-sky-300"
+                data-testid="run-host" title={`On the server ${summary.host}, reached over SSH`}>{summary.host}</span>
+        )}
         <Pill tone={pill.tone} testId="run-status" title={quiet ? quietWords(quiet).detail : undefined}>{pill.text}</Pill>
       </div>
       <div className="mt-0.5 flex items-center gap-1.5 text-neutral-500">

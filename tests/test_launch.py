@@ -265,7 +265,10 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
     _run(home, "--no-open", *AGENT, plan=[])
     [watch] = seen
     config = launch.config_dir(home).resolve()
-    assert watch.guard == [config / "controls.md", config / "requester.pem"]
+    # The servers file too: an agent may not add a host (or an ssh option) to it.
+    assert watch.guard == [config / "controls.md", config / "requester.pem", config / "hosts.json"]
+    # Nor use the dashboard's SSH connections to servers.
+    assert watch.closed_paths == [str(launch.ssh_folder(home).resolve())]
 
 
 def test_a_dashboard_for_another_rules_file_is_not_reused(tmp_path, monkeypatch):
@@ -651,6 +654,30 @@ def test_a_dashboard_that_takes_answers_from_anyone_is_not_reused(tmp_path, monk
     assert len(started) == 1 and json.loads(state.read_text())["sign_in"] is True
 
 
+def test_a_dashboard_from_before_servers_is_not_reused(tmp_path, monkeypatch):
+    """Signed in, but it would not show the servers' runs: replaced; one that
+    does is reused."""
+    state = tmp_path / "state" / "dashboard.json"
+    state.parent.mkdir()
+    runs = tmp_path / "runs"
+    monkeypatch.setattr(launch, "_answers", lambda url: True)  # alive and answering
+    stopped: list[int] = []
+    monkeypatch.setattr(launch, "_stop_dashboard", stopped.append)
+    started: list[list[str]] = []
+
+    def start(argv: list[str], log: pathlib.Path) -> int:
+        started.append(argv)
+        return os.getpid()
+
+    state.write_text(json.dumps({"pid": os.getpid(), "port": 1, "runs_dir": str(runs),
+                                 "controls": None, "sign_in": True}))
+    launch.dashboard(runs, state, start=start)
+    assert stopped == [os.getpid()] and len(started) == 1
+    assert json.loads(state.read_text())["hosts"] is True
+    launch.dashboard(runs, state, start=start)  # now it is one that does
+    assert stopped == [os.getpid()] and len(started) == 1
+
+
 def test_only_a_dashboard_process_is_stopped(monkeypatch):
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(launch.os, "kill", lambda pid, sig: sent.append((pid, sig)))
@@ -727,3 +754,27 @@ def test_the_watch_closes_the_dashboard_to_the_agent(home, upstream, monkeypatch
     assert code == 0, said
     [watch] = made
     assert watch.closed_ports == [launch.DASHBOARD_PORT]
+
+
+def test_dashboard_link_starts_the_dashboard_runs_use_and_gives_a_code(home, monkeypatch):
+    """What `agentrust connect` runs on a server: the dashboard runs use (started
+    once, then found again), its port, and a new one-time code each time."""
+    import io
+
+    import httpx
+
+    monkeypatch.setattr(launch, "DASHBOARD_PORT", launch._free_port())
+    said = []
+    for _ in range(2):
+        out = io.StringIO()
+        assert launch.dashboard_link(home, out) == 0
+        said.append(json.loads(out.getvalue()))
+    assert said[0]["port"] == said[1]["port"] == launch.DASHBOARD_PORT
+    assert said[0]["code"] != said[1]["code"]
+    state = json.loads((launch.state_dir(home) / "dashboard.json").read_text())
+    assert state["runs_dir"] == str(launch.data_dir(home) / "runs") and state["hosts"] is True
+    url = f"http://127.0.0.1:{said[0]['port']}"
+    first = httpx.get(f"{url}/login?code={said[0]['code']}", follow_redirects=False)
+    assert first.cookies.get("agentrust_session")
+    again = httpx.get(f"{url}/login?code={said[0]['code']}", follow_redirects=False)
+    assert not again.cookies.get("agentrust_session")  # spent

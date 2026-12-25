@@ -53,6 +53,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 from agentrust_trace.behavior import block_digest
 from agentrust_trace.signals import HEARTBEAT_DEFAULTS
 from starlette.applications import Starlette
@@ -70,6 +71,7 @@ from starlette.routing import Route
 
 from agentrust_runtime import asks
 from agentrust_runtime import controls as rules
+from agentrust_runtime import hosts as servers
 from agentrust_runtime.watch import DASHBOARD_CODES
 
 #: Where ``npm run build`` in ``dashboard/`` puts the page.
@@ -790,11 +792,15 @@ def _sse(event: str, data: Any) -> bytes:
 
 def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                poll: float = POLL_SECONDS, controls: pathlib.Path | None = None,
-               sign_in: SignIn | None = None) -> Starlette:
+               sign_in: SignIn | None = None, hosts: pathlib.Path | None = None,
+               ssh_folder: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
-    (``app.state.sign_in``)."""
+    (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
+    sockets), it also shows the runs of the servers that file names, named
+    ``host~run``, and carries the page's requests for them (hosts.py)."""
     runs = Runs(runs_dir)
+    hub = servers.Hub(hosts, ssh_folder or hosts.parent / "ssh") if hosts is not None else None
     saving = threading.Lock()
     sign_in = sign_in if sign_in is not None else SignIn()
 
@@ -822,8 +828,91 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                             headers={"cache-control": "no-store"})
 
     # File reads run in a thread, so a large bundle never stalls the live streams.
+    async def all_summaries() -> list[dict[str, Any]]:
+        here = await asyncio.to_thread(runs.summaries)
+        return here + (hub.summaries() if hub else [])
+
     async def list_runs(_request: Request) -> Response:
-        return JSONResponse(await asyncio.to_thread(runs.summaries))
+        return JSONResponse(await all_summaries())
+
+    async def list_hosts(_request: Request) -> Response:
+        return JSONResponse({"hosts": hub.statuses() if hub else [],
+                             "problem": hub.problem if hub else None},
+                            headers={"cache-control": "no-store"})
+
+    async def proxied(request: Request, host: str, run: str, rest: str) -> Response:
+        """A request for a server's run (``host~run``), carried to that server's
+        dashboard with this dashboard's session there. A change is taken only
+        from this page, signed in here, as any change; the server checks it again."""
+        remote = hub.remotes.get(host) if hub else None
+        if remote is None:
+            return JSONResponse({"error": f"no server {host!r}"}, 404)
+        if request.method not in ("GET", "POST"):
+            return JSONResponse({"error": "not allowed"}, 405)
+        body = b""
+        headers: dict[str, str] = {}
+        if request.method == "POST":
+            if (no := refused(request, "answer for a server's run")) is not None:
+                return no
+            body = await request.body()
+            if len(body) > MAX_PROXIED_BODY:
+                return JSONResponse({"error": "too large"}, 413)
+            # As the server's own page would send it: JSON, from its own origin.
+            headers = {"content-type": "application/json", "origin": "http://localhost"}
+        path = f"/api/runs/{run}{rest}"
+        if request.url.query:
+            path += f"?{request.url.query}"
+        streaming = rest == "/events"
+        timeout = httpx.Timeout(30.0, read=None) if streaming else servers.TIMEOUT
+        for attempt in range(2):
+            client = None
+            try:
+                if remote.cookie is None or attempt:
+                    # Never signed in, or its dashboard restarted (a session it does not
+                    # know) or stopped (signing in starts it again).
+                    await remote.sign_in()
+                client = remote.client()
+                response = await client.send(
+                    client.build_request(request.method, path, content=body or None,
+                                         headers=headers, cookies={COOKIE: remote.cookie or ""},
+                                         timeout=timeout), stream=True)
+            except (servers.HostsError, httpx.HTTPError, OSError) as exc:
+                if client is not None:
+                    await client.aclose()
+                if attempt == 0 and not isinstance(exc, servers.HostsError):
+                    continue
+                return JSONResponse({"error": f"server {host}: {exc or type(exc).__name__}"}, 502)
+            if response.status_code == 401 and attempt == 0:
+                await response.aclose()
+                await client.aclose()
+                continue
+            break
+        assert client is not None  # the request that answered had one
+        kept = {k: v for k, v in response.headers.items() if k in ("content-type", "cache-control")}
+        named = f"{host}~{run}"
+        if rest == "" and response.status_code == 200:
+            try:
+                found = json.loads(await response.aread())
+            finally:
+                await response.aclose()
+                await client.aclose()
+            if isinstance(found, dict):
+                found["name"] = named  # the page asks for the rest by this name
+            return JSONResponse(found, headers={"cache-control": "no-store"})
+
+        async def relay() -> AsyncIterator[bytes]:
+            try:
+                if streaming:
+                    async for chunk in _renamed_events(response, named):
+                        yield chunk
+                else:
+                    async for chunk in response.aiter_raw():
+                        yield chunk
+            finally:
+                await response.aclose()
+                await client.aclose()
+
+        return StreamingResponse(relay(), status_code=response.status_code, headers=kept)
 
     async def one_run(request: Request) -> Response:
         found = await asyncio.to_thread(runs.run, request.path_params["name"])
@@ -911,15 +1000,22 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         """"runs" with the whole list whenever it changes."""
         async def stream() -> AsyncIterator[bytes]:
             last = None
+            last_hosts = None
             yield b"retry: 1000\n\n"
             while not await request.is_disconnected():
-                now = await asyncio.to_thread(runs.summaries)
+                now = await all_summaries()
                 if now != last:
                     # This machine's clock as the list is sent: the page tells how
-                    # long a run has written nothing from it, not from its own clock.
+                    # long a run has written nothing from it, not from its own clock
+                    # (a server's runs are on it already).
                     yield _sse("now", time.time())
                     yield _sse("runs", now)
                     last = now
+                if hub is not None:  # a dashboard that follows servers: their states
+                    states = hub.statuses()
+                    if states != last_hosts:
+                        yield _sse("hosts", states)
+                        last_hosts = states
                 await asyncio.sleep(poll)
 
         return _event_stream(stream())
@@ -1117,12 +1213,67 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/authority", run_authority),
         Route("/api/events", list_events),
         Route("/api/controls", controls_file, methods=["GET", "POST"]),
+        Route("/api/hosts", list_hosts),
     ]
-    hosts = ["127.0.0.1", "localhost"]
-    middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=hosts)]
-    app = Starlette(routes=routes, middleware=middleware)
+
+    class Proxy:
+        """Requests for a server's run (``/api/runs/host~run...``) go to it."""
+
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            found = _PROXIED.match(scope["path"]) if scope["type"] == "http" else None
+            if found is None:
+                await self.app(scope, receive, send)
+                return
+            response = await proxied(Request(scope, receive), found[1], found[2], found[3] or "")
+            await response(scope, receive, send)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        if hub:
+            hub.start()
+        try:
+            yield
+        finally:
+            if hub:
+                await hub.stop()
+
+    loopback = ["127.0.0.1", "localhost"]
+    middleware = [Middleware(TrustedHostMiddleware, allowed_hosts=loopback), Middleware(Proxy)]
+    app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
     app.state.sign_in = sign_in
+    app.state.hub = hub
     return app
+
+
+#: A request for a server's run: its host, the run, and what of it.
+_PROXIED = re.compile(r"^/api/runs/([a-z0-9][a-z0-9-]{0,31})~(\d{8}T\d{6}Z-[0-9a-f]{8})"
+                      r"(/[A-Za-z0-9_/-]{1,64})?$")
+#: The largest change carried to a server (an answer, a label, a review).
+MAX_PROXIED_BODY = 256 * 1024
+
+
+async def _renamed_events(response: httpx.Response, name: str) -> AsyncIterator[bytes]:
+    """A server's run's events as its dashboard sent them, the run renamed
+    *name* in the events that carry it ("run", "finished")."""
+    lines: list[str] = []
+    async for line in response.aiter_lines():
+        if line != "":
+            lines.append(line)
+            continue
+        event = next((x[6:].strip() for x in lines if x.startswith("event:")), "")
+        data = [x for x in lines if x.startswith("data:")]
+        if event in ("run", "finished") and len(data) == 1:
+            with contextlib.suppress(ValueError):
+                value = json.loads(data[0][5:])
+                if isinstance(value, dict):
+                    value["name"] = name
+                    lines = [x for x in lines if not x.startswith("data:")]
+                    lines.append("data: " + json.dumps(value, separators=(",", ":")))
+        yield ("\n".join(lines) + "\n\n").encode()
+        lines = []
 
 
 _SCRIPT = re.compile(rb"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)

@@ -663,6 +663,39 @@ once) and drawn in its own colour, the signed links between runs drawn
 end to the result naming it), and one step list saying which agent did each
 step. A block's details show it exactly as signed, without the drawn links.
 
+## Agents on a server
+
+```
+agentrust connect deploy@build-1          # once: its runs appear in this machine's dashboard
+agentrust connect deploy@build-1 --agentrust ~/.local/bin/agentrust -o Port=2222
+agentrust hosts                           # the servers, and whether each is connected
+agentrust hosts remove build-1
+```
+
+Runs recorded on a server (`agentrust <agent>` there, as on this machine) are
+listed in this machine's dashboard, marked with the server's name, and their
+held actions and ways are answered here. `connect` signs in to SSH once (a
+password, if one is asked, is asked then) and leaves the connection open in the
+background (OpenSSH's ControlMaster). This machine's dashboard reaches the
+server through it: it starts the server's dashboard if needed (`agentrust
+dashboard-link` there), forwards a socket of its own to it, and signs in with a
+one-time code that command printed. Nothing is opened on the server: its
+dashboard stays on its 127.0.0.1. The browser only talks to this machine's
+dashboard, so a server's session never reaches it, and the page verifies a
+server's runs from their signed files, as it does this machine's. A change (an
+answer, a label, a review) is taken only from the page signed in here, and the
+server checks it again. Times from a server are put on this machine's clock.
+When the connection falls, the dashboard connects again, without asking, so
+that needs a key or ssh-agent; else run `agentrust connect` again.
+
+The servers are kept in `~/.config/agentrust/hosts.json`, and only ssh options
+that run no command are taken (`Port`, `User`, `IdentityFile`, `ProxyJump`,
+...; not `ProxyCommand` or `LocalCommand`). The connections' sockets are in a
+folder only you can open (`$XDG_RUNTIME_DIR/agentrust-ssh`, else
+`~/.local/state/agentrust/ssh`). A watched agent may not change the hosts file
+nor connect to those sockets. An agent that holds your SSH keys can still use
+them itself, as it could before; the watch records the connection.
+
 ## From Python
 
 `run_agent(...)` does what `agentrust run` does, for a command. `recorded_run`

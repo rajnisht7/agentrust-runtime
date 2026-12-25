@@ -506,6 +506,41 @@ def test_the_agent_cannot_reach_the_dashboard(place, tmp_path):
                                       for f in tampered)
 
 
+def test_the_agent_may_not_connect_to_a_closed_folders_sockets(place, tmp_path):
+    """The dashboard's SSH connections to servers: a socket in their folder is
+    refused (at any depth, and by a relative path); one elsewhere is not."""
+    closed = tmp_path / "ssh"
+    (closed / "deep").mkdir(parents=True)
+    servers = []
+    for path in (closed / "server.ctl", closed / "deep" / "x.sock", tmp_path / "open.sock"):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(path))
+        server.listen()
+        servers.append(server)
+    try:
+        result = run_agent(
+            TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, f"""
+            import os, pathlib, socket
+            said = []
+            os.chdir({str(tmp_path)!r})
+            for path in ({str(closed / "server.ctl")!r}, "ssh/deep/x.sock", "open.sock"):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    try:
+                        s.connect(path)
+                        said.append("connected")
+                    except PermissionError:
+                        said.append("refused")
+            pathlib.Path({str(place["work"] / "result.txt")!r}).write_text(repr(said))
+            """), runs_dir=place["runs"], watch=Watch(place["work"], closed_paths=[closed]))
+    finally:
+        for server in servers:
+            server.close()
+    assert (place["work"] / "result.txt").read_text() == repr(["refused", "refused", "connected"])
+    tampered = _signals(result)["controls_tampered"]
+    assert len(tampered) == 2 and all(f["op"] == "connect" and f["decision"] == "refused"
+                                      for f in tampered)
+
+
 def test_other_calls_go_on_while_one_is_held(place, tmp_path):
     result = _governed(place, _agent(tmp_path, """
         import os, pathlib, time

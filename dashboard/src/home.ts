@@ -7,7 +7,8 @@ import type { Status } from "./model";
 /** A run's start, from its name (`YYYYMMDDTHHMMSSZ-...`), in ms; null if the
  * name does not say. */
 export function startedMs(name: string): number | null {
-  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
+  // A server's run is named host~run.
+  const m = /^(?:[a-z0-9][a-z0-9-]*~)?(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(name);
   if (!m) return null;
   const [, y, mo, d, h, mi, s] = m.map(Number) as number[];
   return Date.UTC(y as number, (mo as number) - 1, d, h, mi, s);

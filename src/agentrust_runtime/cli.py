@@ -139,6 +139,21 @@ def main(argv: list[str] | None = None) -> int:
     unfollow.add_argument("words", nargs=argparse.REMAINDER)
     sub.add_parser("tracked", help="the agents with a shim, and whether each is in effect")
 
+    reach = sub.add_parser("connect", help="show a server's runs in this machine's dashboard, "
+                           "and answer for them, over SSH")
+    reach.add_argument("destination", help="the server, as user@host or an SSH config alias")
+    reach.add_argument("--name", help="what the dashboard calls it (default: the host's name)")
+    reach.add_argument("--agentrust", metavar="COMMAND",
+                       help="how agentrust is run on the server, if it is not on its PATH")
+    reach.add_argument("-o", "--option", action="append", metavar="KEY=VALUE",
+                       help="an ssh option (Port, User, IdentityFile, ...); repeatable")
+    reach.add_argument("--no-open", action="store_true", help="do not open the browser")
+    servers = sub.add_parser("hosts", help="the servers the dashboard shows; "
+                             "`hosts remove NAME` removes one")
+    servers.add_argument("words", nargs="*")
+    sub.add_parser("dashboard-link", help="(run by `agentrust connect` on a server) start its "
+                   "dashboard if needed; print its port and a one-time sign-in code")
+
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
@@ -174,6 +189,14 @@ def main(argv: list[str] | None = None) -> int:
             return _approve(args)
         if args.command == "controls":
             return _controls(args)
+        if args.command == "connect":
+            return _connect(args)
+        if args.command == "hosts":
+            return _hosts(args)
+        if args.command == "dashboard-link":
+            from agentrust_runtime import launch as launcher
+
+            return launcher.dashboard_link()
         if args.command == "tracked":
             from agentrust_runtime import launch as launcher
 
@@ -202,10 +225,87 @@ def _dashboard(args: argparse.Namespace) -> int:
           file=sys.stderr)
     from agentrust_runtime import controls, launch
 
+    from agentrust_runtime import hosts as servers
+
     path = args.controls or launch.config_dir(os.environ) / controls.FILE
-    uvicorn.run(create_app(args.runs_dir, controls=path, sign_in=sign_in), host="127.0.0.1",
-                port=args.port, log_level="warning")
+    app = create_app(args.runs_dir, controls=path, sign_in=sign_in,
+                     hosts=launch.config_dir(os.environ) / servers.HOSTS_FILE,
+                     ssh_folder=launch.ssh_folder(os.environ))
+    # Stopping, the page's open event streams end after 2 seconds: else a stopped
+    # dashboard would wait on them, not listening and never gone.
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning",
+                timeout_graceful_shutdown=2)
     return 0
+
+
+def _connect(args: argparse.Namespace) -> int:
+    import shlex
+    import time
+    import urllib.request
+
+    from agentrust_runtime import controls, launch
+    from agentrust_runtime import hosts as servers
+
+    def say(text: str) -> None:
+        print(f"agentrust: {text}", file=sys.stderr)
+
+    environ = os.environ
+    try:
+        host = servers.Host(args.name or servers.name_for(args.destination), args.destination,
+                            tuple(shlex.split(args.agentrust)) if args.agentrust
+                            else ("agentrust",),
+                            tuple(args.option or ()))
+    except (servers.HostsError, ValueError) as exc:
+        say(str(exc))
+        return EXIT_SETUP
+    hosts_file = launch.config_dir(environ) / servers.HOSTS_FILE
+    folder = launch.ssh_folder(environ)
+    if (code := servers.connect(host, hosts_file, folder, say)) != 0:
+        return code
+    try:
+        url = launch.dashboard(launch._private_dir(launch.data_dir(environ) / "runs"),
+                               launch.state_dir(environ) / "dashboard.json",
+                               controls=launch.config_dir(environ) / controls.FILE)
+    except (OSError, ValueError) as exc:
+        say(str(exc))
+        return EXIT_SETUP
+    state, problem, deadline = "connecting", None, time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{url}/api/hosts", timeout=5) as response:  # noqa: S310
+                found = next((h for h in json.load(response)["hosts"] if h["name"] == host.name),
+                             None)
+        except (OSError, ValueError, KeyError, TypeError):
+            found = None
+        if found:
+            state, problem = found["state"], found.get("problem")
+            if state == "connected":
+                break
+        time.sleep(0.5)
+    if state != "connected":
+        say(f"{host.name} is added, but the dashboard could not reach it yet"
+            f"{': ' + problem if problem else ''}")
+        return 1
+    say(f"connected: {host.name} ({host.destination}); its runs are in the dashboard at {url}")
+    if not args.no_open and not launch.open_browser(launch.signed_in_link(url)):
+        say("no browser could be opened; `agentrust open` opens it signed in")
+    return 0
+
+
+def _hosts(args: argparse.Namespace) -> int:
+    from agentrust_runtime import launch
+    from agentrust_runtime import hosts as servers
+
+    hosts_file = launch.config_dir(os.environ) / servers.HOSTS_FILE
+    folder = launch.ssh_folder(os.environ)
+    if not args.words:
+        return servers.listing(hosts_file, folder, sys.stdout)
+    if len(args.words) == 2 and args.words[0] == "remove":
+        return servers.remove(args.words[1], hosts_file, folder,
+                              lambda text: print(f"agentrust: {text}", file=sys.stderr))
+    print("agentrust: `agentrust hosts` lists the servers; `agentrust hosts remove NAME` "
+          "removes one", file=sys.stderr)
+    return EXIT_SETUP
 
 
 def _controls(args: argparse.Namespace) -> int:
