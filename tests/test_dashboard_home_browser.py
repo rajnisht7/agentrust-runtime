@@ -748,3 +748,63 @@ def test_the_home_page_charts_the_verified_runs_usage(page: Any, two: pathlib.Pa
     finally:
         stop()
     assert [p for p in page.problems if "404" not in p] == []
+
+
+# ── Comparing two runs ───────────────────────────────────────────────────────
+
+
+def test_two_runs_are_compared_side_by_side(page: Any, two: pathlib.Path) -> None:
+    first, second = sorted(d.name for d in two.iterdir() if d.is_dir())
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + f"/#run={first}")
+        _status(page, first)
+        page.get_by_test_id("compare-open").click()
+        compare = page.get_by_test_id("compare")
+        sync_api.expect(compare).to_be_visible()
+        compare.get_by_test_id("compare-pick").select_option(second)
+        figures = compare.get_by_test_id("compare-figures")
+        sync_api.expect(figures).to_be_visible(timeout=20000)
+        model = figures.locator('[data-testid=compare-figure][data-key="modelCalls"]')
+        # A asked the model; B did not.
+        assert model.locator("td").all_inner_texts()[1:] == ["1", "0"]
+        refused = figures.locator('[data-key="refused"]')
+        assert refused.get_attribute("data-differs") == "true"
+        assert refused.locator("td").all_inner_texts()[1:] == ["0", "1"]
+        tools = compare.get_by_test_id("compare-tools")
+        weather = tools.locator('[data-name="weather.get"]').locator("td").all_inner_texts()
+        assert weather[1:] == ["0", "1"]
+        # Their contracts differ in scope (B may use weather.get).
+        assert "scope.tools" in compare.get_by_test_id("compare-contract").inner_text()
+        # Where they part opens that step in its run.
+        part = compare.get_by_test_id("compare-part")
+        assert part.get_by_test_id("compare-part-step").count() == 2
+        part.get_by_test_id("compare-part-open").last.click()
+        sync_api.expect(page.get_by_test_id("detail")).to_be_visible(timeout=10000)
+        assert second in page.evaluate("location.hash")
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []
+
+
+def test_a_run_that_does_not_verify_is_not_compared(page: Any, two: pathlib.Path) -> None:
+    import json
+    import shutil
+
+    first = sorted(d for d in two.iterdir() if d.is_dir())[0]
+    copy = two / (first.name[:-1] + ("0" if first.name[-1] != "0" else "1"))
+    shutil.copytree(first, copy)
+    bundle = json.loads((copy / "bundle.json").read_text())
+    bundle["blocks"][0]["body"]["note"] = "edited"
+    (copy / "bundle.json").write_text(json.dumps(bundle))
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + f"/#run={first.name}")
+        _status(page, first.name)
+        page.get_by_test_id("compare-open").click()
+        page.get_by_test_id("compare-pick").select_option(copy.name)
+        sync_api.expect(page.get_by_test_id("compare-unverified")).to_contain_text(
+            "B's record does not verify", timeout=20000)
+        assert page.get_by_test_id("compare-figures").count() == 0
+    finally:
+        stop()

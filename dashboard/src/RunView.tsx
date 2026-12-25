@@ -68,8 +68,10 @@ const ROW = 26;
  * kept content; a file opened in the page has none. *label*: the owner's label
  * for the run, if any. *onReady*: called once the run is verified and drawn. */
 export function RunView({ run, served, label = null, onReady, knownNames, links, quiet = null, asks = NO_ASKS,
-                          ways = NO_WAYS, related = NO_RELATED }: {
+                          ways = NO_WAYS, related = NO_RELATED, onCompare }: {
   run: RunData; served: boolean; label?: string | null; onReady?: () => void;
+  /** Compare this run with another (a served run only). */
+  onCompare?: () => void;
   /** Actions the run holds for a person now (a served, live run only). */
   asks?: readonly Ask[];
   /** Other ways the model proposed, waiting for a person's choice (likewise). */
@@ -495,6 +497,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
               }} testId="replay-open" label={replaying ? "Stop replaying" : "Replay the run"}
                 title="Replay the run step by step, as the edges' clocks put them: the steps still to come faint">
                 {replaying ? "Stop replay" : "▶ Replay"}
+              </HeaderButton>)}
+            {onCompare && (
+              <HeaderButton onClick={onCompare} testId="compare-open"
+                title="Compare this run with another: figures, contracts, tools, signals, and where they part">
+                Compare
               </HeaderButton>)}
             <HeaderButton onClick={() => setAgentsOpen(true)} testId="agents-open" label="The run's agents"
               title="The run's agents: who each is, what each may do and must ask, and what each did">

@@ -19,6 +19,7 @@ import { PasskeysPanel } from "./PasskeysPanel";
 import { listPasskeys } from "./passkeys";
 import VerifyWorker from "./verify.worker?worker&inline";
 import { usageOf, type RunUsage } from "./usage";
+import { Compare } from "./Compare";
 
 /** A server this dashboard shows the runs of, as its hub follows it. */
 interface HostState {
@@ -116,6 +117,8 @@ export function App() {
   const [answersOpen, setAnswersOpen] = useState(false);
   // Searching every run (a page of its own too), from the run list's search.
   const [findOpen, setFindOpen] = useState(false);
+  // Two runs side by side: the run it was opened from, and the one chosen.
+  const [compare, setCompare] = useState<{ a: string; b: string | null } | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   // Your passkeys: how many are set up (null: not known), and their panel.
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
@@ -495,9 +498,22 @@ export function App() {
                      links={v.key === current?.key ? links : undefined}
                      onReady={v.key === current?.key ? ready : undefined}
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
-                     quiet={v.served ? quietOf(v.run.name) : null} />
+                     quiet={v.served ? quietOf(v.run.name) : null}
+                     onCompare={v.served ? () => {
+                       setCompare({ a: v.run.name, b: null });
+                       setOpened(null);
+                       setSelected(null);
+                     } : undefined} />
           </div>
-        )) : SERVED && findOpen ? (
+        )) : SERVED && compare ? (
+          <Compare runs={(runs ?? []).map((r) => r.name)} a={compare.a} b={compare.b} titleOf={titleFor}
+                   onPick={(b) => setCompare({ ...compare, b })}
+                   onBack={() => { setSelected(compare.a); setCompare(null); }}
+                   onOpen={(run, step) => {
+                     setCompare(null);
+                     location.hash = linkTo({ run, step, tab: null, view: null });
+                   }} />
+        ) : SERVED && findOpen ? (
           <Find runs={searchable} initial={query} onBack={() => setFindOpen(false)}
                 left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
                         failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
