@@ -1,4 +1,6 @@
-import { runInLink } from "./link";
+import { linkTo, runInLink } from "./link";
+import { answersOf, type Answer } from "./answers";
+import { Answers } from "./Answers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
 import { quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
@@ -70,6 +72,8 @@ export function App() {
   const [problem, setProblem] = useState<string | null>(null);
   const signedIn = useSignedIn();
   const [controlsOpen, setControlsOpen] = useState(false);
+  // Your answers across runs, as a page of its own (in place of the home page).
+  const [answersOpen, setAnswersOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   // "?" opens the help, unless typing.
   useEffect(() => {
@@ -208,6 +212,7 @@ export function App() {
     outcome: checked.get(r.name)?.outcome ?? null, children: childCount(r),
   }));
   const missing = SERVED && selected && runs && !runs.some((r) => r.name === selected) ? selected : null;
+  const allAnswers: Answer[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.answers ?? []);
   const links = group && runs && shownName ? (
     <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
                 onOpen={(name) => {
@@ -233,6 +238,7 @@ export function App() {
                     onClick={() => {
                       setOpened(null);
                       setSelected(null);
+                      setAnswersOpen(false);
                       if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
                     }}
                     className="min-w-0 flex-1 truncate text-left text-sm font-semibold hover:text-violet-700 dark:hover:text-violet-300"
@@ -406,8 +412,18 @@ export function App() {
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
                      quiet={v.served ? quietOf(v.run.name) : null} />
           </div>
-        )) : SERVED ? (
+        )) : SERVED && answersOpen ? (
+          <Answers answers={allAnswers} titleOf={titleFor} now={wall}
+                   left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
+                           failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length }}
+                   onBack={() => setAnswersOpen(false)}
+                   onOpen={(a) => {
+                     setAnswersOpen(false);
+                     location.hash = linkTo({ run: a.run, step: a.step, tab: null, view: null });
+                   }} />
+        ) : SERVED ? (
           <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
+                given={allAnswers.length} onAnswers={() => setAnswersOpen(true)}
                 onOpen={(name) => {
                   setOpened(null);
                   setSelected(name);
@@ -622,6 +638,8 @@ interface Checked {
   status: Status;
   outcome: string | null;
   names: Names;
+  /** Your answers in the run, from its verified record (none when it did not verify). */
+  answers: Answer[];
   /** Whether the run had ended when it was checked: a live run is checked
    * once for its name, then again when it ends. */
   finished: boolean;
@@ -689,7 +707,8 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
     // cannot be relied on for one.
     const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
-        status: v.status, outcome: outcomeOf(v.blocks), names: n, finished })));
+        status: v.status, outcome: outcomeOf(v.blocks), names: n, finished,
+        answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests) })));
     void fetch(`api/runs/${encodeURIComponent(next)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((run) => {
@@ -707,7 +726,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
         status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
-        finished: nextFinished })));
+        finished: nextFinished, answers: [] })));
     return () => {
       current = false;
       worker?.terminate();

@@ -16,9 +16,12 @@ export interface HomeRun {
 
 /** The home page: what needs the person first, then what is running, then
  * what went wrong lately, then the latest runs; and how to record an agent. */
-export function Home({ runs, onOpen, signedIn, missing, now }: {
+export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers }: {
   runs: readonly HomeRun[];
   onOpen: (name: string) => void;
+  /** How many answers you gave across the runs, and opening the page of them. */
+  given: number;
+  onAnswers: () => void;
   /** Whether this browser may answer (null: not known yet). */
   signedIn: boolean | null;
   /** The run a link named that is not here, if any. */
@@ -47,12 +50,14 @@ export function Home({ runs, onOpen, signedIn, missing, now }: {
         )}
         <h2 className="text-xl font-semibold text-neutral-900 dark:text-neutral-100">Your agents' runs</h2>
         <p className="mt-0.5 text-sm text-neutral-500">Every run is verified here, in this browser, from what its edges signed.</p>
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5" data-testid="home-counts">
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6" data-testid="home-counts">
           <Tile label="Need you" value={answers} tone={answers ? "ask" : "muted"} hint="Actions and choices waiting for your answer" />
           <Tile label="Live" value={live.length} tone={live.length ? "live" : "muted"} hint="Runs still being recorded" />
           <Tile label="Problems" value={problems.length} tone={problems.length ? "bad" : "muted"} hint="Hard rules fired, failed checks or truncated records" />
           <Tile label="Verified" value={verified.length} tone="good" hint="Finished runs whose record verifies" />
           <Tile label="All runs" value={runs.length} tone="muted" hint="Runs in this dashboard's folder, sub-runs included" />
+          <Tile label="Your answers" value={given} tone="muted" onClick={onAnswers} testId="home-answers"
+                hint="Everything you allowed or denied, across your runs: open the list" />
         </div>
 
         {waiting.length > 0 && (
@@ -100,12 +105,21 @@ export function Home({ runs, onOpen, signedIn, missing, now }: {
   );
 }
 
-function Tile({ label, value, tone, hint }: { label: string; value: number; tone: Tone; hint: string }) {
-  return (
-    <div className={`rounded-xl border bg-white px-4 py-3 dark:bg-neutral-900 ${TILE[tone]}`} title={hint}>
+function Tile({ label, value, tone, hint, onClick, testId }: {
+  label: string; value: number; tone: Tone; hint: string; onClick?: () => void; testId?: string;
+}) {
+  const inside = (
+    <>
       <div className="text-2xl font-semibold tabular-nums">{value}</div>
-      <div className="text-xs text-neutral-500">{label}</div>
-    </div>
+      <div className="text-xs text-neutral-500">{label}{onClick ? " →" : ""}</div>
+    </>
+  );
+  const look = `rounded-xl border bg-white px-4 py-3 text-left dark:bg-neutral-900 ${TILE[tone]}`;
+  return onClick ? (
+    <button type="button" onClick={onClick} title={hint} data-testid={testId}
+            className={`${look} hover:border-violet-400 hover:shadow-sm`}>{inside}</button>
+  ) : (
+    <div className={look} title={hint}>{inside}</div>
   );
 }
 

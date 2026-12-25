@@ -166,6 +166,24 @@ def test_incidents_fade_the_rest_and_details_show_on_hover(page: Any,
     assert page.problems == []
 
 
+def _every_step(page: Any) -> list[str]:
+    """The text of every row of the Steps tab: only rows near the view are drawn,
+    so the list is read a screen at a time, top to bottom."""
+    scroll = page.get_by_test_id("steps-scroll")
+    seen: list[str] = []
+    top = 0
+    while True:
+        scroll.evaluate("(el, y) => { el.scrollTop = y; }", top)
+        page.wait_for_timeout(100)
+        for text in page.get_by_test_id("steps").locator("li").all_inner_texts():
+            if text not in seen:
+                seen.append(text)
+        height, client = scroll.evaluate("el => [el.scrollHeight, el.clientHeight]")
+        if top + client >= height:
+            return seen
+        top += client
+
+
 def test_a_held_action_is_explored_from_the_list_and_what_never_ran_is_listed(
         page: Any, setup: dict[str, Any]) -> None:
     process, directory = _held_run(setup)
@@ -204,8 +222,17 @@ def test_a_held_action_is_explored_from_the_list_and_what_never_ran_is_listed(
         plain = listed.get_by_test_id("list-text").all_text_contents()
         page.get_by_test_id("details").click()
         sync_api.expect(page.get_by_test_id("details-note")).to_be_visible()
+        # Once the kept content is checked, the rows say what was asked.
+        sync_api.expect(listed.get_by_test_id("list-text").filter(
+            has_text='weather_get(city: "Paris"')).not_to_have_count(0, timeout=10000)
         detailed = listed.get_by_test_id("list-text").all_text_contents()
-        steps = page.get_by_test_id("steps").locator("li").all_inner_texts()
+        # Repeats fold in Steps (and in the list) on their own: open the Steps'
+        # groups, then back to the top (only rows near the view are drawn).
+        closed = page.get_by_test_id("steps").locator(
+            "[data-testid=step-group][aria-expanded=false]")
+        while closed.count():
+            closed.first.click()
+        steps = _every_step(page)
         assert detailed != plain
         for text in detailed[:12]:
             assert any(text in s for s in steps), (text, steps)

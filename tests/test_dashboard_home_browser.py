@@ -555,3 +555,88 @@ def test_a_live_run_folds_nothing_until_it_ends(page: Any, setup: dict[str, Any]
         process.kill()
         stop()
     assert page.problems == []
+
+
+# ── Your answers, across runs ────────────────────────────────────────────────
+
+
+def test_your_answers_are_listed_across_runs_and_lead_to_their_step(
+        page: Any, setup: dict[str, Any]) -> None:
+    from tests.test_dashboard_approvals_browser import _held_run
+    from tests.test_dashboard_browser import _open_run
+
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("ask-allow").click()
+        assert process.wait(60) == 0
+        page.get_by_test_id("home-open").click()
+        tile = page.get_by_test_id("home-answers")
+        sync_api.expect(tile).to_contain_text("1", timeout=20000)  # once the ended run is checked
+        tile.click()
+        answers = page.get_by_test_id("answers")
+        sync_api.expect(answers.get_by_test_id("answers-summary")).to_contain_text(
+            "1 across your runs: 1 allowed, 0 denied, 0 not answered in time")
+        row = answers.get_by_test_id("answer-row")
+        sync_api.expect(row).to_have_count(1)
+        assert row.get_attribute("data-kind") == "allowed"
+        assert "weather_get" in row.inner_text() and "Allowed" in row.inner_text()
+        assert row.locator("td").last.inner_text().strip()  # how long it waited
+        answers.get_by_test_id("answers-filter-denied").click()
+        sync_api.expect(answers.get_by_test_id("answer-row")).to_have_count(0)
+        answers.get_by_test_id("answers-filter-all").click()
+        answers.get_by_test_id("answers-search").fill("no such tool")
+        sync_api.expect(answers.get_by_test_id("answers-none")).to_be_visible()
+        answers.get_by_test_id("answers-search").fill("weather")
+        # Home from the sidebar leaves the page; the tile opens it again.
+        page.get_by_test_id("home-open").click()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
+        page.get_by_test_id("home-answers").click()
+        answers.get_by_test_id("answer-row").click()
+        # The run opens at that answer.
+        sync_api.expect(page.get_by_test_id("detail")).to_contain_text("approved: weather_get")
+        page.get_by_test_id("home-open").click()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()  # home, not the answers
+    finally:
+        process.kill()
+        stop()
+    assert page.problems == []
+
+
+def test_answers_in_a_record_that_does_not_verify_are_left_out(
+        page: Any, setup: dict[str, Any], tmp_path: pathlib.Path) -> None:
+    import json
+    import shutil
+
+    from tests.test_dashboard_approvals_browser import _held_run
+
+    process, directory = _held_run(setup)
+    [held] = asks.waiting(directory / asks.ASKS)
+    assert asks.answer(directory / asks.ASKS, held["ask"], True)
+    assert process.wait(60) == 0
+    runs = tmp_path / "copies"
+    no_key = shutil.ignore_patterns("commitment.key")
+    shutil.copytree(directory, runs / directory.name, ignore=no_key)
+    tampered = runs / directory.name.replace(directory.name[-8:], "ffffffff")
+    shutil.copytree(directory, tampered, ignore=no_key)
+    bundle = json.loads((tampered / "bundle.json").read_text())
+    approval = next(b for b in bundle["blocks"] if b["kind"] == "approval")
+    approval["body"]["decision"] = "rejected"  # the person allowed it; someone edits the record
+    (tampered / "bundle.json").write_text(json.dumps(bundle))
+    url, stop = serve(create_app(runs))
+    try:
+        page.goto(url + "/")
+        _checked(page)
+        tile = page.get_by_test_id("home-answers")
+        sync_api.expect(tile).to_contain_text("1")  # the good copy's answer only
+        tile.click()
+        sync_api.expect(page.get_by_test_id("answers-left")).to_contain_text(
+            "1 run whose record did not verify left out")
+        rows = page.get_by_test_id("answer-row")
+        sync_api.expect(rows).to_have_count(1)
+        assert rows.first.get_attribute("data-kind") == "allowed"
+    finally:
+        process.kill()
+        stop()
