@@ -18,6 +18,7 @@ import { Help } from "./Help";
 import { PasskeysPanel } from "./PasskeysPanel";
 import { listPasskeys } from "./passkeys";
 import VerifyWorker from "./verify.worker?worker&inline";
+import { usageOf, type RunUsage } from "./usage";
 
 /** A server this dashboard shows the runs of, as its hub follows it. */
 interface HostState {
@@ -261,6 +262,7 @@ export function App() {
   }));
   const missing = SERVED && selected && runs && !runs.some((r) => r.name === selected) ? selected : null;
   const allAnswers: Answer[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.answers ?? []);
+  const allUsage: RunUsage[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.usage ?? []);
   const searchable: Searchable[] = (runs ?? []).flatMap((r) => {
     const c = checked.get(r.name);
     return c && c.status.state !== "failed"
@@ -515,6 +517,7 @@ export function App() {
         ) : SERVED ? (
           <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
                 given={allAnswers.length} onAnswers={() => setAnswersOpen(true)}
+                usage={allUsage} answers={allAnswers}
                 onOpen={(name) => {
                   setOpened(null);
                   setSelected(name);
@@ -736,6 +739,8 @@ interface Checked {
   /** What searching every run reads of it (empty when it did not verify). */
   facts: Fact[];
   committed: Committed;
+  /** What it adds to the home page's charts (null when it did not verify). */
+  usage: RunUsage | null;
   /** Whether the run had ended when it was checked: a live run is checked
    * once for its name, then again when it ends. */
   finished: boolean;
@@ -809,6 +814,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
         status: v.status, outcome: outcomeOf(v.blocks), names: n, finished,
         answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests),
+        usage: v.status.state === "failed" ? null : usageOf(v.blocks),
         ...(v.status.state === "failed" ? { facts: [], committed: new Map() }
           : indexOf(v.blocks, v.digests, (v.report?.signals ?? []) as never)) })));
     void fetch(`api/runs/${encodeURIComponent(next)}`)
@@ -828,7 +834,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
         status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
-        finished: nextFinished, answers: [], facts: [], committed: new Map() })));
+        finished: nextFinished, answers: [], usage: null, facts: [], committed: new Map() })));
     return () => {
       current = false;
       worker?.terminate();

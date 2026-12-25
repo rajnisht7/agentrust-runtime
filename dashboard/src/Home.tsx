@@ -1,6 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { answerAsk, type Ask, type Ways } from "./asks";
 import { ago, pillOf, standingOf, startedMs, type RunFacts } from "./home";
+import type { Answer } from "./answers";
+import { UsageSection } from "./Usage";
+import type { RunUsage } from "./usage";
 
 /** A run as the home page lists it. */
 export interface HomeRun {
@@ -16,8 +19,11 @@ export interface HomeRun {
 
 /** The home page: what needs the person first, then what is running, then
  * what went wrong lately, then the latest runs; and how to record an agent. */
-export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers }: {
+export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, usage = [], answers: yourAnswers = [] }: {
   runs: readonly HomeRun[];
+  /** For the charts: each verified run's usage, and your answers. */
+  usage?: readonly RunUsage[];
+  answers?: readonly Answer[];
   onOpen: (name: string) => void;
   /** How many answers you gave across the runs, and opening the page of them. */
   given: number;
@@ -100,6 +106,7 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers }:
             </ul>
           </div>
         </Section>
+        <UsageSection runs={usage} answers={yourAnswers} now={now} />
       </div>
     </div>
   );

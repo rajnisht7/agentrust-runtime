@@ -703,3 +703,48 @@ def test_a_run_whose_record_does_not_verify_is_not_searched(page: Any, setup: di
     finally:
         stop()
     assert [p for p in page.problems if "404" not in p] == []
+
+
+# ── Usage charts ─────────────────────────────────────────────────────────────
+
+
+def test_the_home_page_charts_the_verified_runs_usage(page: Any, two: pathlib.Path) -> None:
+    import json
+    import shutil
+
+    # A third run whose record was edited: it does not verify, so it adds nothing.
+    first = sorted(d for d in two.iterdir() if d.is_dir())[0]
+    copy = two / (first.name[:-1] + ("0" if first.name[-1] != "0" else "1"))
+    shutil.copytree(first, copy)
+    bundle = json.loads((copy / "bundle.json").read_text())
+    bundle["blocks"][0]["body"]["note"] = "edited"
+    (copy / "bundle.json").write_text(json.dumps(bundle))
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        _checked(page)
+        statuses = page.get_by_test_id("run-status")
+        sync_api.expect(statuses).to_have_count(3)
+        sync_api.expect(statuses.filter(has_text="Check failed")).to_have_count(1)
+        usage = page.get_by_test_id("usage")
+        sync_api.expect(usage).to_be_visible(timeout=10000)
+        assert usage.get_by_test_id("usage-runs").inner_text().split()[-1] == "2"
+        assert usage.get_by_test_id("usage-refused").inner_text().split()[-1] == "1"
+        tools = usage.get_by_test_id("usage-tools").inner_text()
+        assert "weather.get" in tools and "admin.delete" in tools and "1 refused" in tools
+        # Hover a day: its figures; the table holds the same.
+        runs = usage.get_by_test_id("usage-chart-runs")
+        hits = runs.get_by_test_id("usage-hit")
+        hits.nth(hits.count() - 1).hover()
+        sync_api.expect(runs.get_by_test_id("usage-tooltip")).to_contain_text("completed")
+        runs.get_by_test_id("usage-chart-runs-table-switch").click()
+        rows = runs.get_by_test_id("usage-chart-runs-table").locator("tbody tr")
+        sync_api.expect(rows).to_have_count(30)
+        total = sum(int(c) for c in rows.first.locator("td").all_inner_texts()[1:])
+        assert total == 2  # both runs today, by how they ended
+        # The wait chart has nothing to draw here, and says so.
+        sync_api.expect(usage.get_by_test_id("usage-chart-waited").get_by_test_id("usage-none"))\
+            .to_be_visible()
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []
