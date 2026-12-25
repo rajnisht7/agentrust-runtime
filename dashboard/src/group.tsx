@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } from "./content";
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
+import { RunList, ViewSwitch } from "./RunList";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
   askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, quietWords, verify, view,
@@ -138,6 +139,8 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   const [heartbeats, setHeartbeats] = useState(false);
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  // The group as a graph (the default) or as a list, top to bottom.
+  const [display, setDisplay] = useState<"graph" | "list">("graph");
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
@@ -263,9 +266,16 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
       </header>
       {details && <DetailsNote kept={kept} available />}
       <div className="min-h-0 flex-1">
+        {display === "graph" ? (
         <Graph analysis={analysis} selected={selected} highlight={false} onSelect={setSelected}
                fitKey={heartbeats ? "all" : "no-heartbeats"} opening textOf={stepText}
-               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
+               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
+               corner={<ViewSwitch to="list" onSwitch={() => setDisplay("list")} />} />
+        ) : (
+        <RunList analysis={analysis} selected={selected} highlight={false} onSelect={setSelected} textOf={stepText}
+                 onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
+                 corner={<ViewSwitch to="graph" onSwitch={() => setDisplay("graph")} />} />
+        )}
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">
         <ol className="flex-[3] overflow-y-auto border-r border-neutral-200 text-xs dark:border-neutral-800"

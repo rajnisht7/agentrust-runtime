@@ -4,6 +4,7 @@ import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from ".
 import { contractSections } from "./contract";
 import { clock } from "./time";
 import { Graph } from "./Graph";
+import { RunList, ViewSwitch } from "./RunList";
 import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
          type Session, type Stop } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
@@ -72,6 +73,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
   const [tab, setTab] = useState<Tab>("steps");
+  // The run as a graph (the default) or as a list, top to bottom.
+  const [display, setDisplay] = useState<"graph" | "list">("graph");
   const [selected, setSelected] = useState<string | null>(null);
   const [verified, setVerified] = useState<Verified | null>(null);
   // What cMCP loaded, as the wrapper kept it: checked below against the bundle
@@ -378,11 +381,21 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       {links}
       {details && <DetailsNote kept={kept} available={available} />}
       <div className="min-h-0 flex-1">
+        {display === "graph" ? (
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
                ways={ways}
                fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
-               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)} />
+               onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
+               corner={<ViewSwitch to="list" onSwitch={() => setDisplay("list")} />} />
+        ) : (
+        <RunList analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
+                 asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
+                 ways={ways} follow={!run.finished}
+                 textOf={details && context ? (n) => summary(n.block, context) ?? describe(n.block, blocks) : undefined}
+                 onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
+                 corner={<ViewSwitch to="graph" onSwitch={() => setDisplay("graph")} />} />
+        )}
       </div>
       <Divider height={panelHeight} setHeight={setPanelHeight} />
       <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">

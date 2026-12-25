@@ -168,7 +168,7 @@ const FLOWS: [string, string][] = [
 ];
 const FLOW_COLOUR = new Map(FLOWS);
 
-function flowColour(l: Link): string {
+export function flowColour(l: Pick<Link, "label" | "via" | "type">): string {
   if (l.label && FLOW_COLOUR.has(l.label)) return FLOW_COLOUR.get(l.label) as string;
   if (l.via === "body") return "#ca8a04"; // an approval
   if (l.type === "derived") return "#7c3aed";
@@ -212,14 +212,14 @@ function Legend({ allLabels, setAllLabels }: { allLabels: boolean; setAllLabels:
   if (!open) {
     return (
       <button onClick={() => setOpen(true)} data-testid="legend-open" aria-expanded="false"
-              className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"
+              className="flex items-center gap-1 rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"
               title="What each line's colour and dash mean">
         {line("#7c3aed", "6 4")}{line("#2563eb")}{line("#ea580c")} lines <span className="text-neutral-500">▾</span>
       </button>
     );
   }
   return (
-    <div className="absolute right-2 top-2 z-10 rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
+    <div className="rounded border border-neutral-200 bg-white/95 px-2 py-1 text-[10px] leading-4 dark:border-neutral-800 dark:bg-neutral-950/95"
          data-testid="legend">
       {/* The same header as the folded button: clicking it again folds it. */}
       <button onClick={() => setOpen(false)} data-testid="legend-close" aria-expanded="true"
@@ -262,7 +262,7 @@ const FIT_COLUMNS = 8;
 // Columns wide enough that a line's words fit between two boxes.
 const X = 250;
 const Y = 110;
-const KIND_COLOUR: Record<string, string> = {
+export const KIND_COLOUR: Record<string, string> = {
   run_start: "#737373",
   run_end: "#737373",
   model_call: "#2563eb",
@@ -296,8 +296,10 @@ function Ready({ onReady }: { onReady?: () => void }) {
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
 export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf,
-                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS }: {
+                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS, corner }: {
   analysis: Analysis;
+  /** Shown under the legend: the switch to the list view. */
+  corner?: ReactNode;
   /** Actions held for a person: each drawn under the model call that asked for it. */
   asks?: readonly Ask[];
   busy?: ReadonlySet<string>;
@@ -598,7 +600,11 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     <div className="flex h-full">
     <LaneLabels lanes={analysis.lanes} />
     <div className="relative h-full min-w-0 flex-1" data-testid="graph">
-      <Legend allLabels={allLabels} setAllLabels={setAllLabels} />
+      {/* The legend in the corner, and under it what the page adds (the switch to the list). */}
+      <div className="absolute right-2 top-2 z-10 flex flex-col items-end gap-1">
+        <Legend allLabels={allLabels} setAllLabels={setAllLabels} />
+        {corner}
+      </div>
       {shown && (
         <p className="absolute left-2 top-2 z-20 rounded bg-white/90 px-2 py-1 text-xs text-neutral-600 shadow dark:bg-neutral-900/90 dark:text-neutral-300"
            data-testid="graph-window">
