@@ -18,6 +18,7 @@ import {
 } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { describe, failedBlock, NO_ANSWER, type Analysis, type Link, type Node } from "./model";
+import { plainGroups } from "./signals";
 
 const BOX_WIDTH = 170;
 const BOX_MIN_HEIGHT = 44;
@@ -385,7 +386,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         colour: KIND_COLOUR[n.block.kind] ?? "#525252",
         text: textOf ? textOf(n) : describe(n.block, all),
         signals: signalled
-          ? { text: n.reasons.map((r) => (r.type === "decision" ? `decision: ${r.name}` : r.name)).join(", "), hard }
+          ? { text: plainGroups(n.reasons).map((g) => g.title).join(", "), hard }
           : null,
         size,
         chosen: n.digest === selected,

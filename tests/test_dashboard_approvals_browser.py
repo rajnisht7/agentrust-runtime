@@ -132,7 +132,7 @@ def test_an_action_is_approved_where_its_block_will_come(page, setup):
                                                                              timeout=15000)
         assert page.get_by_test_id("ask").count() == 0
         steps = _steps(page)
-        assert any(s.endswith("approved: weather_get (person)") for s in steps), steps
+        assert any("approved: weather_get (person)" in s for s in steps), steps
         assert any("weather.get: allow" in s for s in steps), steps
         assert _status(page)[0] in ("info", "none")  # verified, no hard rule
     finally:

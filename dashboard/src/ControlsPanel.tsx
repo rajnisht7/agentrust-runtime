@@ -71,6 +71,19 @@ export function ControlsPanel({ onClose }: { onClose: () => void }) {
         </div>
         <div className="flex min-h-0 flex-1">
           <div className="flex min-w-0 flex-1 flex-col p-3">
+            {!state && error ? (
+              // No rules file to edit (a dashboard started without one): say how to get one.
+              <div className="m-auto max-w-md rounded-lg border border-neutral-200 p-4 text-sm dark:border-neutral-800" data-testid="controls-none">
+                <p className="font-semibold">There is no rules file to edit here</p>
+                <p className="mt-2 text-neutral-700 dark:text-neutral-300">
+                  Start the dashboard with <code className="rounded bg-neutral-100 px-1 dark:bg-neutral-800">agentrust dashboard</code>:
+                  its rules live in <code className="rounded bg-neutral-100 px-1 dark:bg-neutral-800">controls.md</code> in your
+                  AgenTrust config folder, made with an example the first time you save. Or give one with{" "}
+                  <code className="rounded bg-neutral-100 px-1 dark:bg-neutral-800">--controls FILE</code>.
+                </p>
+              </div>
+            ) : (
+            <>
             <textarea ref={editor} value={text} spellCheck={false} data-testid="controls-text"
               aria-label="The rules file"
               onChange={(e) => {
@@ -99,6 +112,8 @@ export function ControlsPanel({ onClose }: { onClose: () => void }) {
                       line {p.line}</button>: {p.message}
                   </li>))}
               </ul>)}
+            </>
+            )}
           </div>
           <aside className="w-72 shrink-0 overflow-y-auto border-l border-neutral-200 p-3 dark:border-neutral-800">
             <h4 className="mb-1 font-semibold">How rules work</h4>

@@ -5,6 +5,9 @@ import { contractSections } from "./contract";
 import { clock } from "./time";
 import { Graph } from "./Graph";
 import { RunList, ViewSwitch } from "./RunList";
+import { linkTo, placeInLink, runInLink } from "./link";
+import { plainGroups, type PlainGroup } from "./signals";
+import { sinceStart } from "./list";
 import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
          type Session, type Stop } from "./audit";
 import { catalogView, type CatalogView } from "./catalog";
@@ -43,6 +46,14 @@ import {
 type Tab = "steps" | "incidents" | "contract" | "policies" | "catalog" | "audit" | "manifest";
 /** Tabs about cMCP's own record: offered only when the contract pins cMCP. */
 const CMCP_TABS: readonly Tab[] = ["policies", "catalog", "audit", "manifest"];
+const TABS: readonly Tab[] = ["steps", "incidents", "contract", ...CMCP_TABS];
+
+/** Where a link opens this run: the step, the tab and the view it names, when
+ * it names this run (and the page is served, so it has links). */
+function placeFor(name: string, served: boolean) {
+  const place = served ? placeInLink(location.hash) : null;
+  return place && place.run === name ? place : null;
+}
 const ROW = 26;
 
 /** *served*: the run came from `agentrust dashboard`, which can hand over its
@@ -72,10 +83,25 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [rulesOpen, setRulesOpen] = useState<readonly Item[] | null>(null);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
   const [heartbeats, setHeartbeats] = useState(false);
-  const [tab, setTab] = useState<Tab>("steps");
+  const [opening] = useState(() => placeFor(run.name, served));
+  const [tab, setTab] = useState<Tab>(() => (TABS as readonly string[]).includes(opening?.tab ?? "")
+    ? opening?.tab as Tab : "steps");
   // The run as a graph (the default) or as a list, top to bottom.
-  const [display, setDisplay] = useState<"graph" | "list">("graph");
-  const [selected, setSelected] = useState<string | null>(null);
+  const [display, setDisplay] = useState<"graph" | "list">(() => opening?.view ?? "graph");
+  const [selected, setSelected] = useState<string | null>(() => opening?.step ?? null);
+  // The link keeps to what is shown, so it can be shared as it is.
+  useEffect(() => {
+    if (!served || runInLink(location.hash) !== run.name) return;
+    const link = linkTo({ run: run.name, step: selected, tab, view: display });
+    if (link !== location.hash) history.replaceState(null, "", link);
+  }, [served, run.name, selected, tab, display]);
+  // A short note that an answer went through.
+  const [toast, setToast] = useState<string | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(timer);
+  }, [toast]);
   const [verified, setVerified] = useState<Verified | null>(null);
   // What cMCP loaded, as the wrapper kept it: checked below against the bundle
   // hash cMCP signed, before any policy text is shown.
@@ -111,10 +137,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const left = (a: Ask | Ways) => secondsLeft(a.seconds_left, asksAt, now);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
-  const answering = async (id: string, sent: Promise<string | null>) => {
+  const answering = async (id: string, sent: Promise<string | null>, done?: string) => {
     setBusy((b) => new Set(b).add(id));
     const problem = await sent;
     setAnswerProblem(problem);
+    if (!problem && done) setToast(done);
     if (problem) {
       setBusy((b) => {
         const left = new Set(b);
@@ -125,7 +152,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   };
   const answer = (ask: Ask, allow: boolean, remember?: Remember, explore = false, handover?: Handover,
                   keep?: string[], restore = false, again = false) =>
-    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep, restore, again));
+    answering(ask.id, answerAsk(run.name, ask.id, allow, remember, explore, handover, keep, restore, again),
+              `${!allow ? (explore ? "Denied; asking for other ways" : "Denied")
+                : handover ? "Handed off" : again ? "Allowed as a new operation"
+                : remember ? "Allowed for the run" : "Allowed"}: ${ask.tool}`);
   const choose = (listed: Ways, path: number | null) => answering(listed.id, chooseWay(run.name, listed.id, path));
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [policies, setPolicies] = useState<PolicyView | null>(null);
@@ -263,6 +293,15 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const analysis = useMemo(() => (current ? view(current, hide) : null), [current, hide]);
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
   const blocks = useMemo(() => analysis?.nodes.map((n) => n.block) ?? [], [analysis]);
+  // When the run started, by its first block's clock: the steps' time column.
+  const runStart = useMemo(() => {
+    let first = Infinity;
+    for (const n of analysis?.nodes ?? []) {
+      const at = n.block.t?.observed_at;
+      if (!n.missing && typeof at === "number" && at < first) first = at;
+    }
+    return Number.isFinite(first) ? first : null;
+  }, [analysis]);
   const available = served;
   // Details: the run's kept content, each value checked against its signed
   // commitment here; loaded when Details is turned on, then, as a live run
@@ -339,43 +378,47 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const agent = verified ? agentSection(commandOf(verified, context)) : null;
   return (
     <div className="flex h-full flex-col">
-      <header className="flex items-start gap-4 border-b border-neutral-200 p-3 dark:border-neutral-800">
-        <div className="min-w-0 flex-1">
-          <RunTitle run={run} names={names} label={label} served={served}
-                    outcome={outcomeOf(analysis.blocks)} />
-          <CoverageBar coverage={analysis.coverage} />
+      <header className="border-b border-neutral-200 px-3 py-2 dark:border-neutral-800">
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <RunTitle run={run} names={names} label={label} served={served}
+                      outcome={outcomeOf(analysis.blocks)} />
+          </div>
+          <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} quiet={quiet} />
         </div>
-        {machine && (
-          <button onClick={() => setMachineOpen(true)} data-testid="machine-open"
-            aria-label="What the agent did on this machine"
-            title="What the agent did on this machine: the programs it ran, the files it used, where it connected"
-            className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
-            On this machine
-          </button>)}
-        {served && (
-          <button onClick={() => setRulesOpen([runItem(runItems(verified?.blocks ?? [], blockMap, kept.values),
-                                                       context?.task ?? null)])}
-            data-testid="run-rule-open"
-            title="Make a rule of this whole run for the agent's next runs (controls.md)"
-            className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
-            Add to controls
-          </button>)}
-        <button onClick={() => setAgentsOpen(true)} data-testid="agents-open" aria-label="The run's agents"
-          title="The run's agents: who each is, what each may do and must ask, and what each did"
-          className="shrink-0 self-center rounded border border-neutral-300 px-2 py-1 text-xs dark:border-neutral-700">
-          <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden className="mr-1 inline fill-current">
-            <circle cx="7" cy="6" r="3" /><circle cx="14" cy="7" r="2.5" />
-            <path d="M1 17c0-3.3 2.7-6 6-6s6 2.7 6 6z" /><path d="M12.5 17c0-2.2-.8-4.1-2-5.4a5 5 0 0 1 8.5 5.4z" />
-          </svg>
-          Agents{related.length ? ` (${related.length + 1})` : ""}
-        </button>
-        <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details"
-          title="Hover over a block to see what it did, from the signed record and the content kept with it"
-          className={`shrink-0 self-center rounded border px-2 py-1 text-xs ${details
-            ? "border-violet-600 bg-violet-600 text-white" : "border-neutral-300 dark:border-neutral-700"}`}>
-          Details {details ? "on" : "off"}
-        </button>
-        <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} quiet={quiet} />
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <CoverageBar coverage={analysis.coverage} />
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {machine && (
+              <HeaderButton onClick={() => setMachineOpen(true)} testId="machine-open" label="What the agent did on this machine"
+                title="What the agent did on this machine: the programs it ran, the files it used, where it connected">
+                On this machine
+              </HeaderButton>)}
+            {served && (
+              <HeaderButton onClick={() => setRulesOpen([runItem(runItems(verified?.blocks ?? [], blockMap, kept.values),
+                                                                 context?.task ?? null)])}
+                testId="run-rule-open" title="Make a rule of this whole run for the agent's next runs (controls.md)">
+                Add to controls
+              </HeaderButton>)}
+            <HeaderButton onClick={() => setAgentsOpen(true)} testId="agents-open" label="The run's agents"
+              title="The run's agents: who each is, what each may do and must ask, and what each did">
+              <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden className="mr-1 inline fill-current">
+                <circle cx="7" cy="6" r="3" /><circle cx="14" cy="7" r="2.5" />
+                <path d="M1 17c0-3.3 2.7-6 6-6s6 2.7 6 6z" /><path d="M12.5 17c0-2.2-.8-4.1-2-5.4a5 5 0 0 1 8.5 5.4z" />
+              </svg>
+              Agents{related.length ? ` (${related.length + 1})` : ""}
+            </HeaderButton>
+            {served && <CopyLink />}
+            <button onClick={() => setDetails((v) => !v)} aria-pressed={details} data-testid="details" role="switch" aria-checked={details}
+              title="Show what each step did, from the signed record and the content kept with it (hover a step, or read the steps)"
+              className="flex items-center gap-1.5 rounded-md border border-neutral-300 px-2 py-1 text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
+              <span aria-hidden className={`relative inline-flex h-3.5 w-6 shrink-0 rounded-full transition-colors ${details ? "bg-violet-600" : "bg-neutral-300 dark:bg-neutral-700"}`}>
+                <span className={`absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white shadow transition-transform ${details ? "translate-x-3" : "translate-x-0.5"}`} />
+              </span>
+              Details
+            </button>
+          </div>
+        </div>
       </header>
       <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
       {links}
@@ -397,11 +440,15 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                  corner={<ViewSwitch to="graph" onSwitch={() => setDisplay("graph")} />} />
         )}
       </div>
-      <Divider height={panelHeight} setHeight={setPanelHeight} />
+      <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">
+        <Divider height={panelHeight} setHeight={setPanelHeight} />
+        <LayoutButtons height={panelHeight} setHeight={setPanelHeight} />
+      </div>
       <div className="flex shrink-0" style={{ height: panelHeight }} data-testid="panel">
         <section className="flex min-w-0 flex-[3] flex-col border-r border-neutral-200 dark:border-neutral-800">
           {/* One line on every tab; it scrolls sideways rather than wrap. */}
-          <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-neutral-200 px-2 text-xs dark:border-neutral-800"
+          <div className="flex items-center border-b border-neutral-200 dark:border-neutral-800">
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap px-2 text-xs"
                role="tablist">
             <TabButton id="steps" tab={tab} setTab={setTab}
               title="In signed-link order: signed links fix the order; steps they leave unordered follow the edges' clocks">
@@ -417,6 +464,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 <TabButton id="manifest" tab={tab} setTab={setTab}>Manifest</TabButton>
               </>
             )}
+          </div>
           </div>
           {(tab === "steps" || tab === "incidents") && (
             <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
@@ -458,7 +506,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                   <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
                     text={(details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks)}
                     onHover={(x, y) => setHovered(details ? { digest: r.node.digest, x, y } : null)}
-                    onLeave={() => setHovered(null)} />
+                    onLeave={() => setHovered(null)} start={runStart} />
                 )} />
             ) : analysis.incidents.length ? (
               <VirtualList testId="incidents" items={analysis.incidents} selected={selected}
@@ -512,6 +560,12 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,
                      manifest, guidance, command: commandOf(verified, context), controls: ruled }} />
       )}
+      {toast && (
+        <div role="status" data-testid="toast"
+             className="fixed bottom-4 right-4 z-50 rounded-lg bg-neutral-900 px-4 py-2 text-sm text-white shadow-lg dark:bg-neutral-100 dark:text-neutral-900">
+          {toast}
+        </div>
+      )}
       {hovered && context && byDigest.get(hovered.digest) && !byDigest.get(hovered.digest)?.missing && (
         <InfoBox at={hovered} node={byDigest.get(hovered.digest) as Node} context={context} />
       )}
@@ -533,7 +587,7 @@ function LineRow({ line }: { line: Line }) {
     <div className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-2 py-0.5">
       <span className="text-neutral-500">{line.label}</span>
       <span className={`min-w-0 ${line.source ? "" : "italic text-neutral-500"}`}>
-        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{line.value}</span>
+        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]"><Hashes text={line.value} /></span>
         {line.source && (
           <span title={why} className={`ml-1 rounded px-1 text-[10px] ${line.source === "kept"
             ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
@@ -542,6 +596,32 @@ function LineRow({ line }: { line: Line }) {
         )}
       </span>
     </div>
+  );
+}
+
+const HASH = /((?:hmac-)?sha(?:256|384):[0-9a-f]{64,96})/;
+
+/** *text* with each full digest shortened to its start: the whole digest on
+ * hover, and copied on a click. */
+export function Hashes({ text }: { text: string }) {
+  const parts = text.split(HASH);
+  if (parts.length === 1) return <>{text}</>;
+  return (
+    <>
+      {parts.map((part, i) => (i % 2 === 0 ? part : <ShortHash key={i} hash={part} />))}
+    </>
+  );
+}
+
+function ShortHash({ hash }: { hash: string }) {
+  const [copied, setCopied] = useState(false);
+  const cut = hash.indexOf(":") + 1;
+  return (
+    <button type="button" data-hash={hash} title={copied ? "Copied" : `${hash} (click to copy)`}
+            onClick={() => void navigator.clipboard?.writeText(hash).then(() => setCopied(true), () => undefined)}
+            className="rounded bg-neutral-100 px-1 font-mono text-[11px] hover:bg-violet-100 dark:bg-neutral-800 dark:hover:bg-violet-900">
+      {hash.slice(0, cut + 10)}…
+    </button>
   );
 }
 
@@ -565,6 +645,7 @@ export function InfoBox({ at, node, context, agent }: {
 }
 
 const PANEL_KEY = "agentrust.panelHeight";
+const TRUST_KEY = "agentrust.trustWhy";
 const PANEL_DEFAULT = 288;
 const PANEL_MIN = 120;
 
@@ -593,13 +674,40 @@ function usePanelHeight(): [number, (height: number) => void] {
   return [height, setHeight];
 }
 
+/** Share the height in one click: most to the graph, half each, or most to the panel. */
+function LayoutButtons({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
+  const most = () => Math.round(window.innerHeight - 200);
+  const half = () => Math.round(Math.max(PANEL_MIN, (window.innerHeight - 160) / 2));
+  const presets: [string, string, () => number, string][] = [
+    ["layout-graph", "Most of the height to the graph", () => PANEL_MIN, "M3 3h14v10H3zM3 15h14v2H3z"],
+    ["layout-split", "Half each", half, "M3 3h14v6H3zM3 11h14v6H3z"],
+    ["layout-panel", "Most of the height to the panel", most, "M3 3h14v2H3zM3 7h14v10H3z"],
+  ];
+  return (
+    <div className="flex shrink-0 items-center gap-0.5 px-1.5" role="group" aria-label="Share the height">
+      <span className="mr-1 text-[11px] text-neutral-500">height</span>
+      {presets.map(([id, title, to, d]) => {
+        const on = Math.abs(height - to()) < 8;
+        return (
+          <button key={id} type="button" data-testid={id} title={title} aria-label={title} aria-pressed={on}
+                  onClick={() => setHeight(to())}
+                  className={`rounded p-0.5 ${on ? "bg-neutral-200 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100"
+                    : "text-neutral-500 hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-neutral-900"}`}>
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden><path d={d} /></svg>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Drag to share the height between the graph and the panel. */
 function Divider({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
   const clamp = (value: number) => Math.round(Math.min(Math.max(value, PANEL_MIN), window.innerHeight - 200));
   return (
     <div role="separator" aria-orientation="horizontal" aria-label="Resize the panel" tabIndex={0}
       aria-valuenow={height} data-testid="divider"
-      className="h-1.5 shrink-0 cursor-row-resize border-t border-neutral-200 bg-neutral-100 hover:bg-violet-200 dark:border-neutral-800 dark:bg-neutral-900 dark:hover:bg-violet-900"
+      className="h-5 min-w-0 flex-1 cursor-row-resize hover:bg-violet-200 dark:hover:bg-violet-900"
       onPointerDown={(e) => {
         const start = e.clientY;
         const from = height;
@@ -658,7 +766,7 @@ function RunTitle({ run, names, label, served, outcome }: {
     <div className="min-w-0">
       <div className="flex items-center gap-2">
         {draft === null ? (
-          <h2 className="truncate text-sm font-semibold" data-testid="title" title={title ?? run.name}>
+          <h2 className="truncate text-base font-semibold" data-testid="title" title={title ?? run.name}>
             {title ?? <span className="font-mono font-normal">{run.name}</span>}
           </h2>
         ) : (
@@ -677,10 +785,13 @@ function RunTitle({ run, names, label, served, outcome }: {
         )}
         <OutcomeChip outcome={outcome} />
         {served && draft === null && (
-          <button onClick={() => setDraft(label ?? title ?? "")} data-testid="rename"
+          <button onClick={() => setDraft(label ?? title ?? "")} data-testid="rename" aria-label="Rename"
                   title="Give this run a label of your own. It is kept beside the run, never in its record."
-                  className="shrink-0 text-xs text-neutral-500 underline decoration-dotted hover:text-neutral-800 dark:hover:text-neutral-200">
-            Rename
+                  className="shrink-0 rounded p-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800 dark:hover:bg-neutral-800 dark:hover:text-neutral-200">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8"
+                 strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M13.5 3.5l3 3L7 16H4v-3z" /><path d="M11.5 5.5l3 3" />
+            </svg>
           </button>
         )}
       </div>
@@ -727,6 +838,23 @@ function edgeClaim(e: Trust["edges"][number]): string {
 
 function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
   const { headline, explain } = trustText(trust);
+  const [why, setWhy] = useState(() => {
+    try {
+      return localStorage.getItem(TRUST_KEY) === "open";
+    } catch {
+      return false;
+    }
+  });
+  const toggle = () => {
+    setWhy((open) => {
+      try {
+        localStorage.setItem(TRUST_KEY, open ? "closed" : "open");
+      } catch {
+        // for this page only
+      }
+      return !open;
+    });
+  };
   return (
     <div data-testid="trust" data-attested={trust.notAttested ? "no" : "asserted"}
       className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800 ${
@@ -738,9 +866,13 @@ function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
           {e.edge}: <span className={e.attestation.length ? "" : "italic"}>{edgeClaim(e)}</span>
         </span>
       ))}
-      <span className="w-full text-[11px] opacity-80">
-        {explain}{failed ? " These statements come from a record that failed verification." : ""}
-      </span>
+      <button type="button" onClick={toggle} aria-expanded={why} data-testid="trust-why"
+              className="ml-auto underline decoration-dotted opacity-80 hover:opacity-100">{why ? "Hide why" : "Why?"}</button>
+      {why && (
+        <span className="w-full text-[11px] opacity-80" data-testid="trust-explain">
+          {explain}{failed ? " These statements come from a record that failed verification." : ""}
+        </span>
+      )}
     </div>
   );
 }
@@ -1518,10 +1650,13 @@ function AskDetail({ ask, left, busy, onAnswer }: {
   );
 }
 
-function StepRow({ node, selected, onSelect, text, onHover, onLeave }: {
+function StepRow({ node, selected, onSelect, text, onHover, onLeave, start }: {
   node: Node; selected: boolean; onSelect: (d: string) => void; text: string | null;
   onHover: (x: number, y: number) => void; onLeave: () => void;
+  /** When the run started (ms), for the time column; null if not known. */
+  start: number | null;
 }) {
+  const at = node.block.t?.observed_at;
   return (
     <button onClick={() => onSelect(node.digest)} aria-current={selected || undefined}
       onMouseMove={(e) => onHover(e.clientX, e.clientY)} onMouseLeave={onLeave}
@@ -1529,7 +1664,10 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave }: {
         selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
       <span className="w-24 shrink-0 truncate text-neutral-500">{node.block.edge}</span>
       <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
-      {node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}
+      <ReasonBadges reasons={node.reasons} />
+      <span className="w-16 shrink-0 text-right tabular-nums text-neutral-500" data-testid="step-time"
+            title={typeof at === "number" ? new Date(at).toLocaleString() : undefined}>
+        {typeof at === "number" && start !== null && !node.missing ? sinceStart(at - start) : ""}</span>
     </button>
   );
 }
@@ -1546,9 +1684,9 @@ function IncidentRow({ incident, node, selected, onSelect }: {
       className={`flex h-full w-full items-center gap-2 px-3 text-left text-xs hover:bg-neutral-50 dark:hover:bg-neutral-900 ${
         selected ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}>
       <span className={`h-4 w-1 shrink-0 rounded ${SEVERITY_BAR[worst]}`} aria-hidden />
-      <span className="w-14 shrink-0 text-neutral-500">{SEVERITY_WORD[worst]}</span>
+      <span className="w-24 shrink-0 text-neutral-500">{SEVERITY_WORD[worst]}</span>
       <span className="min-w-0 flex-1 truncate">{where}</span>
-      {incident.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}
+      <ReasonBadges reasons={incident.reasons} code />
     </button>
   );
 }
@@ -1556,7 +1694,7 @@ function IncidentRow({ incident, node, selected, onSelect }: {
 const ORDER: Severity[] = ["failure", "hard", "info"];
 const worstOf = (reasons: Reason[]): Severity =>
   ORDER.find((s) => reasons.some((r) => r.severity === s)) ?? "info";
-const SEVERITY_WORD: Record<Severity, string> = { failure: "record", hard: "hard", info: "info" };
+const SEVERITY_WORD: Record<Severity, string> = { failure: "record problem", hard: "needs a look", info: "worth knowing" };
 const SEVERITY_BAR: Record<Severity, string> = { failure: "bg-red-800", hard: "bg-red-600", info: "bg-amber-400" };
 const BADGE: Record<Severity, string> = {
   failure: "bg-red-800 text-white",
@@ -1564,9 +1702,19 @@ const BADGE: Record<Severity, string> = {
   info: "bg-amber-200 text-amber-900 dark:bg-amber-800 dark:text-amber-100",
 };
 
-function ReasonBadge({ reason }: { reason: Reason }) {
-  const label = reason.type === "decision" ? `decision: ${reason.name}` : reason.name;
-  return <span className={`shrink-0 truncate rounded px-1 ${BADGE[reason.severity]}`} title={label}>{label}</span>;
+function ReasonBadge({ group, code = false }: { group: PlainGroup; code?: boolean }) {
+  const label = group.codes.join(", ");
+  return (
+    <span className={`shrink-0 truncate rounded px-1 ${BADGE[group.severity]}`} data-reason={label}
+          title={`${group.title}: ${group.means} (${group.weight}) · ${label}`}>
+      {group.title}{code && <span className="ml-1 font-mono opacity-75">{label}</span>}
+    </span>
+  );
+}
+
+/** Each of *reasons* once, as a badge. */
+function ReasonBadges({ reasons, code = false }: { reasons: readonly Reason[]; code?: boolean }) {
+  return <>{plainGroups(reasons).map((g) => <ReasonBadge key={g.title} group={g} code={code} />)}</>;
 }
 
 function ExportButton({ run, verified }: { run: RunData; verified: Verified }) {
@@ -1627,7 +1775,7 @@ function StatusBox({ status, coverage, onClick, quiet }: {
   const style = STATUS_STYLE[words && quiet?.process === "gone" ? "truncated" : status.state];
   return (
     <button onClick={onClick} data-testid="status" data-state={status.state} title="Show the incidents"
-      className={`max-w-sm shrink-0 rounded border px-3 py-2 text-left text-sm ${style}`}>
+      className={`max-w-xs shrink-0 rounded-md border px-3 py-1.5 text-left text-sm ${style}`}>
       <div className="font-semibold">{words ? words.title : statusText(status, coverage)}</div>
       {words && <div className="mt-1 text-xs" data-testid="quiet">{words.detail}</div>}
       {status.state === "failed" && (
@@ -1638,20 +1786,49 @@ function StatusBox({ status, coverage, onClick, quiet }: {
 }
 
 function CoverageBar({ coverage }: { coverage: Coverage }) {
+  const quick = coverage.tier === "quick"
+    ? "In the quick tier, the agent's own tools (shell, files, web) are not observed." : "";
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-1 text-xs" data-testid="coverage">
-      <span className="rounded bg-neutral-200 px-1.5 dark:bg-neutral-800">{coverage.tier} tier</span>
+    <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs" data-testid="coverage"
+         title={`What recorded this run: the ${coverage.tier} tier, with these edges. ${
+           coverage.egressObserved ? "Network egress was observed." : "Network egress was not observed."} ${quick}`}>
+      <span className="rounded bg-neutral-100 px-1.5 font-medium dark:bg-neutral-800">{coverage.tier} tier</span>
       {coverage.pinned.map((e) => (
         <span key={e} className={`rounded px-1.5 ${coverage.present.includes(e)
-          ? "bg-neutral-200 dark:bg-neutral-800" : "border border-dashed border-red-600 text-red-700"}`}>
+          ? "bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300" : "border border-dashed border-red-600 text-red-700"}`}>
           {e}{coverage.present.includes(e) ? "" : ": no blocks"}
         </span>
       ))}
-      <span className="text-neutral-500">
-        {coverage.egressObserved ? "egress observed" : "egress not observed"}
-        {coverage.tier === "quick" && "; the agent's own tools (shell, files, web) are not observed in the quick tier"}
-      </span>
+      <span className="text-neutral-500">· {coverage.egressObserved ? "egress observed" : "egress not observed"}</span>
     </div>
+  );
+}
+
+/** One of the run's actions in the header. */
+function HeaderButton({ onClick, testId, title, label, children }: {
+  onClick: () => void; testId: string; title: string; label?: string; children: ReactNode;
+}) {
+  return (
+    <button onClick={onClick} data-testid={testId} title={title} aria-label={label}
+      className="flex items-center rounded-md border border-neutral-300 px-2 py-1 text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
+      {children}
+    </button>
+  );
+}
+
+/** Copies the link to what is shown: this run, the chosen step, the tab, the view. */
+function CopyLink() {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <HeaderButton testId="copy-link" title="Copy a link to this run as shown: the step chosen, the tab and the view"
+      onClick={() => void navigator.clipboard?.writeText(location.href).then(() => setCopied(true), () => undefined)}>
+      {copied ? "Link copied" : "Copy link"}
+    </HeaderButton>
   );
 }
 
@@ -1672,9 +1849,21 @@ export function Detail({ node, context }: { node: Node; context: Context | null 
   }
   return (
     <div data-testid="detail">
-      <h3 className="mb-1 font-semibold">{b.kind} · {b.edge} #{b.seq}</h3>
+      <h3 className="font-semibold">{b.kind.replaceAll("_", " ")} <span className="font-normal text-neutral-500">· {b.edge} #{b.seq}</span></h3>
+      <p className="mb-2 text-sm text-neutral-800 dark:text-neutral-200" data-testid="detail-summary">{describe(b)}</p>
       {node.reasons.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-1">{node.reasons.map((r, i) => <ReasonBadge key={i} reason={r} />)}</div>
+        <section className="mb-3 rounded border border-amber-200 p-2 dark:border-amber-900" data-testid="detail-reasons">
+          <h4 className="mb-1 font-semibold">Why it is flagged</h4>
+          <ul className="space-y-1">
+            {plainGroups(node.reasons).map((g) => (
+              <li key={g.title} className="flex flex-wrap items-baseline gap-x-2">
+                <ReasonBadge group={g} />
+                <span>{g.means}</span>
+                <span className="font-mono text-[10px] text-neutral-500">{g.codes.join(", ")}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {context && (
         <section className="mb-3 rounded border border-violet-200 p-2 dark:border-violet-900" data-testid="what-it-did">
@@ -1682,8 +1871,10 @@ export function Detail({ node, context }: { node: Node; context: Context | null 
           {lines(node.digest, b, context, true).map((l, i) => <LineRow key={i} line={l} />)}
         </section>
       )}
-      <dl className="mb-2 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
-        <dt className="text-neutral-500">digest</dt><dd className="break-all">{node.digest}</dd>
+      <details className="rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="proof">
+      <summary className="cursor-pointer select-none font-semibold">Proof: digests, signature and every signed field</summary>
+      <dl className="my-2 grid grid-cols-[auto_1fr] gap-x-3 font-mono text-[11px]">
+        <dt className="text-neutral-500">digest</dt><dd className="break-all">{node.digest} <CopyButton text={node.digest} /></dd>
         <dt className="text-neutral-500">prev</dt><dd className="break-all">{b.prev ?? "none"}</dd>
         <dt className="text-neutral-500">parents</dt><dd className="break-all">{b.parents?.join(" ") || "none"}</dd>
         <dt className="text-neutral-500">observed at</dt>
@@ -1702,7 +1893,19 @@ export function Detail({ node, context }: { node: Node; context: Context | null 
           ))}
         </tbody>
       </table>
+      </details>
     </div>
+  );
+}
+
+/** A small button that copies *text*. */
+function CopyButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button type="button" className="ml-1 font-sans text-violet-700 underline decoration-dotted dark:text-violet-300"
+            onClick={() => void navigator.clipboard?.writeText(text).then(() => setDone(true), () => undefined)}>
+      {done ? "copied" : "copy"}
+    </button>
   );
 }
 

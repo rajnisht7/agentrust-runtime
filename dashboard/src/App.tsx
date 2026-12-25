@@ -10,6 +10,7 @@ import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
 import { ControlsPanel } from "./ControlsPanel";
+import { Help } from "./Help";
 import VerifyWorker from "./verify.worker?worker&inline";
 
 interface Summary {
@@ -69,6 +70,17 @@ export function App() {
   const [problem, setProblem] = useState<string | null>(null);
   const signedIn = useSignedIn();
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  // "?" opens the help, unless typing.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      const typing = e.target instanceof HTMLElement && (e.target.isContentEditable
+        || ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName));
+      if (e.key === "?" && !typing) setHelpOpen(true);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
   // A run in a group opens on the whole group; "This run" shows it alone.
   const [whole, setWhole] = useState(true);
   const [expanded, setExpanded] = useExpanded();
@@ -87,6 +99,14 @@ export function App() {
     window.addEventListener("hashchange", follow);
     return () => window.removeEventListener("hashchange", follow);
   }, []);
+
+  // The link names the run shown, so the address can be shared; the run's view
+  // adds the step, the tab and the view. (Going home clears it, on the click:
+  // a link that arrives as the page loads is never cleared before it is read.)
+  useEffect(() => {
+    if (!SERVED || opened || selected === null) return;
+    if (runInLink(location.hash) !== selected) history.replaceState(null, "", `#run=${encodeURIComponent(selected)}`);
+  }, [selected, opened]);
 
   useEffect(() => {
     if (!SERVED) return;
@@ -209,11 +229,19 @@ export function App() {
       <aside className="flex w-72 shrink-0 flex-col border-r border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" data-testid="sidebar">
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
           <div className="flex items-center gap-2">
-            <button type="button" onClick={() => { setOpened(null); setSelected(null); }} data-testid="home-open"
+            <button type="button" data-testid="home-open"
+                    onClick={() => {
+                      setOpened(null);
+                      setSelected(null);
+                      if (SERVED && location.hash) history.replaceState(null, "", location.pathname + location.search);
+                    }}
                     className="min-w-0 flex-1 truncate text-left text-sm font-semibold hover:text-violet-700 dark:hover:text-violet-300"
                     title="Home: what needs you, what is running, what went wrong">
               <h1 className="inline">AgenTrust runs</h1>
             </button>
+            <button type="button" onClick={() => setHelpOpen(true)} data-testid="help-open" aria-label="Help"
+                    title="Keys and the words the dashboard uses ( ? )"
+                    className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">?</button>
             <button type="button" onClick={() => setSideOpen(false)} data-testid="sidebar-hide" aria-label="Hide the run list"
                     title="Hide the run list" className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">«</button>
           </div>
@@ -328,6 +356,8 @@ export function App() {
         <div className="flex w-10 shrink-0 flex-col items-center gap-2 border-r border-neutral-200 py-3 dark:border-neutral-800" data-testid="sidebar-rail">
           <button type="button" onClick={() => setSideOpen(true)} data-testid="sidebar-show" aria-label="Show the run list"
                   title="Show the run list" className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">»</button>
+          <button type="button" onClick={() => setHelpOpen(true)} aria-label="Help" title="Keys and the words the dashboard uses ( ? )"
+                  className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">?</button>
           {waiting + choosing > 0 && (
             <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white" title={waitingWords(waiting, choosing)}>
               {waiting + choosing}</span>
@@ -392,6 +422,7 @@ export function App() {
         </div>
       </main>
       {controlsOpen && <ControlsPanel onClose={() => setControlsOpen(false)} />}
+      {helpOpen && <Help onClose={() => setHelpOpen(false)} />}
     </div>
   );
 }

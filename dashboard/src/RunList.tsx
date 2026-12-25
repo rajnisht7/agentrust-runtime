@@ -6,6 +6,7 @@ import {
   type Category, type Filter, type Item, type Tie, type Turn,
 } from "./list";
 import { describe, failedBlock, type Analysis, type Node } from "./model";
+import { plainGroups } from "./signals";
 
 const NO_ASKS: readonly Ask[] = [];
 /** A step that failed or ended badly, as the graph marks it. */
@@ -271,12 +272,12 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                  data-testid="list-text">{textFor(n)}</p>
               {signalled && (
                 <div className="mt-1 flex flex-wrap gap-1" data-testid="list-signals">
-                  {n.reasons.map((r, k) => (
-                    <span key={k} title={r.severity !== "info" ? "A hard signal or decision" : "An info signal: worth knowing, not a fault"}
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${r.severity !== "info"
+                  {plainGroups(n.reasons).map((g) => (
+                    <span key={g.title} title={`${g.means} (${g.weight}) · ${g.codes.join(", ")}`}
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${g.severity !== "info"
                       ? "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-200"
                       : "bg-amber-50 text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900"}`}>
-                      {r.type === "decision" ? `decision: ${r.name}` : r.name}</span>
+                      {g.title}</span>
                   ))}
                 </div>
               )}
@@ -288,7 +289,7 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                 {agent && <span style={{ color: agentColour(agents.indexOf(agent)) }}>{agent} · </span>}{edge}
               </span>
               {typeof at === "number" && runStart !== null && (
-                <span className="text-xs tabular-nums text-neutral-400" title={new Date(at).toLocaleString()}>{sinceStart(at - runStart)}</span>
+                <span className="text-xs tabular-nums text-neutral-500" title={new Date(at).toLocaleString()}>{sinceStart(at - runStart)}</span>
               )}
             </div>
           </div>
@@ -610,7 +611,7 @@ function TurnCard({ turn, runStart, folded, onToggle, colour, children }: {
             <span className="text-xs tabular-nums text-neutral-500">{sinceStart(turn.start - runStart)}</span>
           )}
           {turn.start !== null && turn.end !== null && turn.end > turn.start && (
-            <span className="text-xs tabular-nums text-neutral-400">· {took(turn.end - turn.start)}</span>
+            <span className="text-xs tabular-nums text-neutral-500">· {took(turn.end - turn.start)}</span>
           )}
         </span>
       </button>

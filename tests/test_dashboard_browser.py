@@ -101,8 +101,13 @@ def test_a_recorded_run_verifies_in_the_browser(page: Any, recorded: pathlib.Pat
         assert steps.first.inner_text().strip().startswith("wrapper")
         assert "run ended: completed" in steps.last.inner_text()
         page.get_by_test_id("steps").get_by_text("weather.get: allow").click()
-        detail = page.get_by_test_id("detail").inner_text()
-        assert "/body/decision" in detail and "no label" in detail and "first_touch.tool" in detail
+        # The step in plain words first; the proof (every signed field) folded below.
+        detail = page.get_by_test_id("detail")
+        said = detail.inner_text()
+        assert "First use of a tool" in said and "first_touch.tool" in said
+        assert "/body/decision" not in detail.inner_text()
+        detail.get_by_test_id("proof").locator("summary").click()
+        assert "/body/decision" in detail.inner_text() and "no label" in detail.inner_text()
         _no_claims(page)
     finally:
         stop()
@@ -256,9 +261,11 @@ def test_a_policy_deny_is_a_hard_rule_in_the_incident_view(page: Any, denied: pa
         page.get_by_test_id("status").click()  # opens the incidents
         rows = page.get_by_test_id("incidents").locator("li")
         denial = rows.filter(has_text="admin.delete")
-        assert "hard" in denial.inner_text() and "decision: deny" in denial.inner_text()
+        assert "needs a look" in denial.inner_text() and "decision: deny" in denial.inner_text()
+        assert "Refused by policy" in denial.inner_text()  # in plain words, beside the code
         assert "out_of_scope.tool" in denial.inner_text()
         denial.get_by_role("button").click()
+        page.get_by_test_id("detail").get_by_test_id("proof").locator("summary").click()
         detail = page.get_by_test_id("detail").inner_text()
         assert '"deny"' in detail and '"admin.delete"' in detail
         _no_claims(page)
@@ -499,6 +506,7 @@ def test_the_banner_says_what_protected_the_run(page: Any, recorded: pathlib.Pat
         _status(page)
         banner = page.get_by_test_id("trust")
         assert banner.get_attribute("data-attested") == "no"
+        page.get_by_test_id("trust-why").click()  # the explanation, behind "Why?"
         text = banner.inner_text()
         assert text.startswith("Not hardware-attested")
         assert "wrapper: none" in text and "model-gateway: none" in text
@@ -544,7 +552,10 @@ def test_the_contract_tab_shows_what_the_run_was_signed_for(page: Any,
         text = page.get_by_test_id("contract").inner_text()
         start = next(b for b in bundle["blocks"] if b["kind"] == "run_start")
         assert "signed by the requester key it names; checked here" in text
-        assert start["body"]["contract"] in text and "yes: run_start names this digest" in text
+        # A digest is shown short; the whole of it is there, on hover and to copy.
+        digests = page.get_by_test_id("contract").locator("[data-hash]").evaluate_all(
+            "els => els.map((e) => e.dataset.hash)")
+        assert start["body"]["contract"] in digests and "yes: run_start names this digest" in text
         assert "workload:test" in text and "who holds this key is not checked here" in text
         assert "admin.delete, weather.get; outside the list: admin.delete" in text
         assert "max steps (tool calls)\n5" in text and "tool calls used\n2" in text
@@ -571,7 +582,8 @@ def test_the_policies_tab_shows_the_policy_behind_each_decision(page: Any,
         stated = {b["body"]["ext"]["policy_bundle"]
                   for b in json.loads((denied / "bundle.json").read_text())["blocks"]
                   if b["edge"] == "cmcp" and b["kind"] == "heartbeat"}
-        assert len(stated) == 1 and stated.pop() in text
+        shown = panel.locator("[data-hash]").evaluate_all("els => els.map((e) => e.dataset.hash)")
+        assert len(stated) == 1 and stated.pop() in shown
         assert "weather.get: allow" in text and "decided by\nweather-permitted" in text
         policy = page.get_by_test_id("policy-text").first.inner_text()
         assert 'permit (principal, action == Action::"Weather.get", resource);' in policy
@@ -613,8 +625,9 @@ def test_the_catalog_tab_shows_the_approved_tools(page: Any, denied: pathlib.Pat
         panel = page.get_by_test_id("catalog")
         sync_api.expect(panel).to_contain_text("matches the catalog cMCP signed it loaded")
         text = panel.inner_text()
+        hashes = panel.locator("[data-hash]").evaluate_all("els => els.map((e) => e.dataset.hash)")
         for entry in catalog:
-            assert entry["tool_name"] in text and entry["definition_hash"] in text
+            assert entry["tool_name"] in text and entry["definition_hash"] in hashes
             assert entry["approved_by"] in text
         weather = next(e for e in catalog if e["tool_name"] == "weather.get")
         assert weather["approved_definition"]["description"] in text
@@ -1131,6 +1144,7 @@ def test_a_live_run_is_named_and_its_details_grow_with_it(page: Any, setup: dict
         assert "answered" in did and "not kept" not in did
         assert len(asked) >= 2 and all("after=" in u for u in asked[1:])  # only what is new
         # Local time, with a zone, the same in the panel and in Details.
+        page.get_by_test_id("detail").get_by_test_id("proof").locator("summary").click()
         observed = page.get_by_test_id("detail").locator("dd").nth(3).inner_text()
         assert re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \S+ \(", observed), observed
         assert observed.split(" (")[0] in did
@@ -1223,6 +1237,7 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         sync_api.expect(page.get_by_test_id("info-box")).to_contain_text("worker: run_start")
         steps.get_by_text("started, delegated by workload:parent").click()
         # The block as signed: the link drawn to the parent's delegation is not in it.
+        group.get_by_test_id("detail").get_by_test_id("proof").locator("summary").click()
         detail = group.get_by_test_id("detail").inner_text()
         assert re.search(r"parents\s+none", detail), detail
         page.get_by_test_id("show-run").click()
@@ -1244,6 +1259,7 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         linked = page.get_by_test_id("run-view").get_by_test_id("linked-runs")
         sync_api.expect(linked).to_contain_text("Delegated to", timeout=10000)
         page.get_by_test_id("steps").get_by_text("handed a task to worker").click()
+        page.get_by_test_id("detail").get_by_test_id("proof").locator("summary").click()
         assert "child_run" in page.get_by_test_id("detail").inner_text()
     finally:
         stop()

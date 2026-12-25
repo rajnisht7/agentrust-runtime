@@ -113,7 +113,11 @@ def test_the_list_holds_every_step_and_choosing_one_works_as_in_the_graph(
         assert sections[0] == "Start" and sections[-1] == "End"
         # Each block's kind and words, as its box in the graph says them.
         denial = rows.filter(has_text="admin.delete: deny").first
-        assert "out_of_scope.tool" in denial.get_by_test_id("list-signals").inner_text()
+        # Signals in plain words; their codes on hover.
+        signals = denial.get_by_test_id("list-signals")
+        assert "Tool outside the contract" in signals.inner_text()
+        titles = signals.locator("span").evaluate_all("els => els.map((e) => e.title).join(' ')")
+        assert "out_of_scope.tool" in titles
         # Choosing it shows it in the side panel, as clicking its box does.
         denial.click()
         assert denial.get_attribute("aria-current") == "true"

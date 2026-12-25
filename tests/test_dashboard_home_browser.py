@@ -152,3 +152,137 @@ def test_the_run_list_hides_and_stays_hidden(page: Any, two: pathlib.Path) -> No
     finally:
         stop()
     assert page.problems == []
+
+
+# ── The run page: links, layout, the banner, answers ─────────────────────────
+
+
+def test_a_link_opens_the_step_tab_and_view_and_follows_them(page: Any, two: pathlib.Path) -> None:
+    from tests.test_dashboard_browser import _open_run
+
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        _checked(page)
+        page.get_by_test_id("runs-filter-problems").click()
+        page.get_by_test_id("run-row").first.get_by_role("button").last.click()
+        _status(page)
+        name = page.evaluate("location.hash").split("=", 1)[1]
+        assert page.evaluate("location.hash") == f"#run={name}"  # the run shown is in the link
+        # Each step says when it came, from the run's start.
+        times = page.get_by_test_id("step-time").all_inner_texts()
+        assert times[0] == "+0.0 s", times
+        assert all(x.startswith("+") and x.endswith(" s") for x in times), times
+        # Choose a step, the incidents and the list: the link says so.
+        page.get_by_test_id("steps").locator("li").nth(1).click()
+        page.get_by_test_id("tab-incidents").click()
+        page.get_by_test_id("view-list").click()
+        link = page.evaluate("location.hash")
+        assert "&step=sha256%3A" in link and "&tab=incidents" in link and "&view=list" in link
+        chosen = page.get_by_test_id("detail").inner_text()
+        # A new page on that link opens just so.
+        page.goto(url + "/?fresh" + link)
+        _status(page)
+        sync_api.expect(page.get_by_test_id("list")).to_be_visible()
+        assert page.get_by_test_id("tab-incidents").get_attribute("aria-selected") == "true"
+        assert page.get_by_test_id("detail").inner_text() == chosen
+        assert page.get_by_test_id("copy-link").is_visible()
+        # Home: the link names no run.
+        page.get_by_test_id("home-open").click()
+        sync_api.expect(page.get_by_test_id("home")).to_be_visible()
+        assert page.evaluate("location.hash") == ""
+        _open_run(page, url, name)  # (the list still opens it)
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_the_height_is_shared_in_one_click_and_the_banner_explains_on_request(
+        page: Any, two: pathlib.Path) -> None:
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        page.get_by_test_id("run-row").first.get_by_role("button").last.click()
+        _status(page)
+        panel = page.get_by_test_id("panel")
+        page.get_by_test_id("layout-graph").click()
+        graph = page.get_by_test_id("layout-graph")
+        panel_button = page.get_by_test_id("layout-panel")
+        sync_api.expect(graph).to_have_attribute("aria-pressed", "true")
+        small = panel.bounding_box()["height"]
+        page.get_by_test_id("layout-panel").click()
+        sync_api.expect(panel_button).to_have_attribute("aria-pressed", "true")
+        large = panel.bounding_box()["height"]
+        page.get_by_test_id("layout-split").click()
+        half = panel.bounding_box()["height"]
+        assert small == 120 and small < half < large, (small, half, large)
+        # The banner: one line; its explanation on request, and remembered.
+        assert page.get_by_test_id("trust-explain").count() == 0
+        page.get_by_test_id("trust-why").click()
+        sync_api.expect(page.get_by_test_id("trust-explain")).to_contain_text("signing key")
+        page.reload()
+        _status(page)
+        sync_api.expect(page.get_by_test_id("trust-explain")).to_be_visible()
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_an_answer_says_it_went_through(page: Any, setup: dict[str, Any]) -> None:
+    from tests.test_dashboard_approvals_browser import _held_run
+    from tests.test_dashboard_browser import _open_run
+
+    process, directory = _held_run(setup)
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=10000)
+        page.get_by_test_id("ask-allow").click()
+        sync_api.expect(page.get_by_test_id("toast")).to_contain_text("Allowed: ")
+        assert process.wait(60) == 0
+    finally:
+        stop()
+    assert page.problems == []
+
+
+# ── Help, and a dashboard without a rules file ──────────────────────────────
+
+
+def test_help_opens_from_the_button_and_the_key_and_explains(page: Any,
+                                                            two: pathlib.Path) -> None:
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        page.get_by_test_id("help-open").click()
+        helped = page.get_by_test_id("help")
+        sync_api.expect(helped).to_be_visible()
+        assert "next problem" in helped.get_by_test_id("help-keys").inner_text()
+        words = helped.get_by_test_id("help-words").inner_text()
+        for word in ("Edge", "Contract", "Verified", "Signal", "matches record", "Commitment"):
+            assert word in words, word
+        page.keyboard.press("Escape")
+        sync_api.expect(helped).to_have_count(0)
+        page.keyboard.press("?")
+        sync_api.expect(page.get_by_test_id("help")).to_be_visible()
+        page.get_by_test_id("help-close").click()
+        # Typing a "?" in a search box is typing, not asking for help.
+        page.get_by_test_id("runs-search").fill("")
+        page.get_by_test_id("runs-search").press("?")
+        assert page.get_by_test_id("help").count() == 0
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_controls_without_a_rules_file_say_how_to_get_one(page: Any, two: pathlib.Path) -> None:
+    url, stop = serve(create_app(two))  # started without a rules file
+    try:
+        page.goto(url + "/")
+        page.get_by_test_id("controls-open").click()
+        none = page.get_by_test_id("controls-none")
+        sync_api.expect(none).to_contain_text("agentrust dashboard")
+        assert "--controls FILE" in none.inner_text()
+        assert page.get_by_test_id("controls-text").count() == 0  # no empty editor to type into
+    finally:
+        stop()
+    assert [p for p in page.problems if "404" not in p] == []
