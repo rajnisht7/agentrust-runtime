@@ -841,10 +841,10 @@ def test_the_run_list_shows_what_was_checked_here(page: Any, setup: dict[str, An
         page.goto(url + "/")
         statuses = page.get_by_test_id("run-status")
         sync_api.expect(statuses).to_have_count(2)
-        checking = statuses.filter(has_text=re.compile("checking"))
+        checking = statuses.filter(has_text=re.compile("checking", re.IGNORECASE))
         sync_api.expect(checking).to_have_count(0, timeout=20000)
         texts = sorted(statuses.all_inner_texts())
-        assert texts[0].startswith("hard rule fired (") and texts[1].startswith("verified"), texts
+        assert texts[0].startswith("Hard rule ") and texts[1].startswith("Signals "), texts
         assert page.get_by_role("navigation", name="Runs").get_by_text("run completed").count() == 2
     finally:
         stop()
@@ -984,7 +984,7 @@ def test_a_run_that_fails_verification_gets_no_name(page: Any, setup: dict[str, 
     try:
         _open_run(page, url, directory.name)
         assert _status(page)[0] == "failed"
-        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("verification failed",
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Check failed",
                                                                         timeout=10000)
         assert "Forged name" not in page.locator("body").inner_text()
     finally:
@@ -1113,7 +1113,7 @@ def test_a_live_run_is_named_and_its_details_grow_with_it(page: Any, setup: dict
         page.goto(url + "/")
         title = page.get_by_test_id("run-title")
         sync_api.expect(title).to_have_text(f"agent: {PARIS}", timeout=10000)  # named while live
-        assert page.get_by_test_id("run-status").inner_text() == "live"
+        assert page.get_by_test_id("run-status").inner_text() == "Live"
         _open_run(page, url, live.name)
         page.get_by_test_id("details").click()
         sync_api.expect(page.get_by_test_id("details-note")).to_be_visible()
@@ -1167,7 +1167,7 @@ def test_a_delegated_run_sits_under_its_parent_and_the_group_verifies(
         rows = nav.get_by_test_id("run-row")
         # Sub-runs start collapsed under their run, behind its ">" toggle.
         sync_api.expect(rows).to_have_count(1, timeout=10000)
-        assert "1 sub-run (collapsed)" in rows.nth(0).inner_text()
+        assert "1 sub-run" in rows.nth(0).inner_text()
         toggle = rows.nth(0).get_by_test_id("expand")
         assert toggle.get_attribute("aria-expanded") == "false"
         toggle.click()
@@ -1261,7 +1261,7 @@ def test_a_link_opens_its_run(page: Any, setup: dict[str, Any]) -> None:
         page.evaluate(f"location.hash = '#run={first.name}'")  # a later link switches to its run
         assert _status(page, first.name)[0] == "info"
         page.goto(f"{url}/?fresh#run=no-such-run")  # a new page: a run that is not there
-        sync_api.expect(page.get_by_text("Choose a run")).to_be_visible()
+        sync_api.expect(page.get_by_test_id("home-missing")).to_contain_text("no-such-run")
         assert page.get_by_test_id("run-view").count() == 0
     finally:
         stop()

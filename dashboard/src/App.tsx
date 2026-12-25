@@ -7,6 +7,8 @@ import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { GroupView } from "./group";
+import { Home, Pill, type HomeRun } from "./Home";
+import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
 import { ControlsPanel } from "./ControlsPanel";
 import VerifyWorker from "./verify.worker?worker&inline";
 
@@ -121,7 +123,8 @@ export function App() {
     }
   }
 
-  const run = opened ?? live;
+  // Home (nothing chosen) shows no run, whatever was open before.
+  const run = opened ?? (selected ? live : null);
   const current: Shown | null = run ? {
     key: opened ? `file:${openCount}` : `run:${run.name}`,
     run,
@@ -135,6 +138,56 @@ export function App() {
     const r = runs?.find((s) => s.name === name);
     return (r && titleOf(checked.get(name)?.names ?? NO_NAMES, r.label)) ?? startedAt(name) ?? name;
   };
+  // The run list: shown or hidden (remembered), searched and filtered.
+  const [sideOpen, setSideOpenState] = useState(() => {
+    try {
+      return localStorage.getItem(SIDE_KEY) !== "hidden";
+    } catch {
+      return true;
+    }
+  });
+  const setSideOpen = (value: boolean) => {
+    setSideOpenState(value);
+    try {
+      localStorage.setItem(SIDE_KEY, value ? "shown" : "hidden");
+    } catch {
+      // for this page only
+    }
+  };
+  const [query, setQuery] = useState("");
+  const [runFilter, setRunFilter] = useState<RunFilter>("all");
+  const filtering = runFilter !== "all" || Boolean(query.trim());
+  const wall = useWallClock();
+  const factsOf = (r: Summary): RunFacts => {
+    const q = quietOf(r.name);
+    return {
+      finished: r.finished, waiting: (r.waiting ?? 0) + (r.choosing ?? 0),
+      status: checked.get(r.name)?.status ?? null,
+      quiet: q ? { short: quietWords(q).short, gone: q.process === "gone" } : null,
+    };
+  };
+  const childCount = (r: Summary) => (r.run_id ? (runs ?? []).filter((c) => c.parent?.run === r.run_id).length : 0);
+  // Each row, and the day heading over the first top-level run of each day.
+  const listed = (() => {
+    if (!runs) return [];
+    const rows = filtering
+      ? runs.filter((r) => keeps(factsOf(r), runFilter, query, titleFor(r.name), r.name))
+        .sort((a, b) => (startedMs(b.name) ?? 0) - (startedMs(a.name) ?? 0))
+        .map((r) => ({ run: r, depth: 0, children: childCount(r) }))
+      : visibleRows(inTreeOrder(runs), expanded, opened ? null : selected);
+    let last: string | null = null;
+    return rows.map((row) => {
+      const day = row.depth === 0 ? dayOf(row.run.name, wall) : null;
+      const heading = day !== null && day !== last ? day : null;
+      if (day !== null) last = day;
+      return { ...row, day: heading };
+    });
+  })();
+  const homeRuns: HomeRun[] = (runs ?? []).map((r) => ({
+    name: r.name, title: titleFor(r.name), facts: factsOf(r), sub: Boolean(r.parent),
+    outcome: checked.get(r.name)?.outcome ?? null, children: childCount(r),
+  }));
+  const missing = SERVED && selected && runs && !runs.some((r) => r.name === selected) ? selected : null;
   const links = group && runs && shownName ? (
     <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
                 onOpen={(name) => {
@@ -152,23 +205,41 @@ export function App() {
         if (file) void open(file);
       }}
     >
-      <aside className="flex w-72 shrink-0 flex-col border-r border-neutral-200 dark:border-neutral-800">
+      {sideOpen ? (
+      <aside className="flex w-72 shrink-0 flex-col border-r border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" data-testid="sidebar">
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
-          <h1 className="text-sm font-semibold">AgenTrust runs</h1>
-          <label className="mt-2 block cursor-pointer rounded border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
-            Open a bundle or incident file
-            <input
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              data-testid="open-bundle"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void open(file);
-                e.target.value = "";
-              }}
-            />
-          </label>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => { setOpened(null); setSelected(null); }} data-testid="home-open"
+                    className="min-w-0 flex-1 truncate text-left text-sm font-semibold hover:text-violet-700 dark:hover:text-violet-300"
+                    title="Home: what needs you, what is running, what went wrong">
+              <h1 className="inline">AgenTrust runs</h1>
+            </button>
+            <button type="button" onClick={() => setSideOpen(false)} data-testid="sidebar-hide" aria-label="Hide the run list"
+                    title="Hide the run list" className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">«</button>
+          </div>
+          <div className="mt-2 flex gap-1.5">
+            <label className="flex-1 cursor-pointer rounded-md border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900"
+                   title="Open a bundle.json or an incident export from disk; it is verified here">
+              Open a file
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                data-testid="open-bundle"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void open(file);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            {SERVED && (
+              <button onClick={() => setControlsOpen(true)} data-testid="controls-open"
+                title="Rules for your agents: what they must not do, and what you prefer (controls.md)"
+                className="flex-1 rounded-md border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
+                Controls
+              </button>)}
+          </div>
           {problem && <p className="mt-2 text-xs text-red-700 dark:text-red-400">{problem}</p>}
           {signedIn === false && (
             <p data-testid="signed-out" className="mt-2 rounded bg-amber-50 p-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-200">
@@ -179,60 +250,90 @@ export function App() {
               setOpened(null);
               setSelected(waitingRuns[0]?.name ?? null);
               setWhole(false);
-            }} className="mt-2 block w-full rounded bg-amber-500 px-2 py-1 text-center text-xs font-semibold text-white hover:bg-amber-600">
+            }} className="mt-2 block w-full rounded-md bg-amber-500 px-2 py-1 text-center text-xs font-semibold text-white hover:bg-amber-600">
               {waitingWords(waiting, choosing)}
             </button>
           )}
-          {SERVED && (
-            <button onClick={() => setControlsOpen(true)} data-testid="controls-open"
-              title="Rules for your agents: what they must not do, and what you prefer (controls.md)"
-              className="mt-2 block w-full rounded border border-neutral-300 px-2 py-1 text-center text-xs hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900">
-              Controls
-            </button>)}
           <NotifyToggle />
+          {runs && runs.length > 0 && (
+            <>
+              <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search runs"
+                     data-testid="runs-search" aria-label="Search the runs"
+                     className="mt-2 w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900" />
+              <div className="mt-1.5 flex flex-wrap gap-1" role="group" aria-label="Show runs">
+                {RUN_FILTERS.map(([f, label]) => {
+                  const n = runs.filter((r) => keeps(factsOf(r), f, "", "", r.name)).length;
+                  return (
+                    <button key={f} type="button" onClick={() => setRunFilter(f)} aria-pressed={runFilter === f}
+                            data-testid={`runs-filter-${f}`} disabled={f !== "all" && n === 0}
+                            className={`rounded-full border px-2 py-0.5 text-[11px] disabled:opacity-40 ${runFilter === f
+                              ? "border-violet-600 bg-violet-600 text-white"
+                              : "border-neutral-300 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"}`}>
+                      {label} <span className="tabular-nums opacity-80">{n}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </header>
         <nav className="flex-1 overflow-y-auto" aria-label="Runs">
           {!SERVED && (
             <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json or an incident export.</p>
           )}
           {SERVED && runs?.length === 0 && <p className="p-3 text-xs text-neutral-500">No runs yet.</p>}
-          {runs && visibleRows(inTreeOrder(runs), expanded, opened ? null : selected).map(({ run: r, depth, children }) => {
+          {runs && listed.length === 0 && runs.length > 0 && (
+            <p className="p-3 text-xs text-neutral-500" data-testid="runs-empty">No run matches.</p>
+          )}
+          {listed.map(({ run: r, depth, children, day }) => {
             const open = expanded.has(r.name);
             return (
-              <div key={r.name} data-testid="run-row" data-depth={depth}
-                   className={`flex border-b border-neutral-100 text-xs dark:border-neutral-900 ${
-                     !opened && selected === r.name ? "bg-neutral-100 dark:bg-neutral-900" : ""}`}
-                   style={depth ? { paddingLeft: `${depth}rem` } : undefined}>
-                {children > 0 ? (
-                  <button aria-expanded={open} data-testid="expand"
-                          aria-label={`${open ? "Collapse" : "Expand"} ${children} sub-run${children === 1 ? "" : "s"}`}
-                          title={`${open ? "Hide" : "Show"} the ${children} run${children === 1 ? "" : "s"} it delegated`}
-                          onClick={() => setExpanded(r.name, !open)}
-                          className="w-6 shrink-0 self-stretch text-sm font-semibold text-neutral-700 hover:bg-neutral-200 dark:text-neutral-300 dark:hover:bg-neutral-800">
-                    <span className={`inline-block transition-transform ${open ? "rotate-90" : ""}`}>&gt;</span>
+              <div key={r.name}>
+                {day && (
+                  <div className="sticky top-0 z-[1] border-b border-neutral-100 bg-neutral-50 px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-500 dark:border-neutral-900 dark:bg-neutral-900"
+                       data-testid="runs-day">{day}</div>
+                )}
+                <div data-testid="run-row" data-depth={depth}
+                     className={`flex border-b border-neutral-100 text-xs dark:border-neutral-900 ${
+                       !opened && selected === r.name ? "bg-violet-50 dark:bg-violet-950/40" : "hover:bg-neutral-50 dark:hover:bg-neutral-900"}`}
+                     style={depth ? { paddingLeft: `${depth}rem` } : undefined}>
+                  {children > 0 && !filtering ? (
+                    <button aria-expanded={open} data-testid="expand"
+                            aria-label={`${open ? "Collapse" : "Expand"} ${children} sub-run${children === 1 ? "" : "s"}`}
+                            title={`${open ? "Hide" : "Show"} the ${children} run${children === 1 ? "" : "s"} it delegated`}
+                            onClick={() => setExpanded(r.name, !open)}
+                            className="w-6 shrink-0 self-stretch text-[10px] text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-800">
+                      <span className={`inline-block transition-transform ${open ? "rotate-90" : ""}`}>▶</span>
+                    </button>
+                  ) : <span className="w-6 shrink-0" />}
+                  <button
+                    onClick={() => {
+                      setOpened(null);
+                      setSelected(r.name);
+                      setWhole(true); // a run chosen in the list opens on its group, if it has one
+                    }}
+                    className="min-w-0 flex-1 py-2 pr-3 text-left"
+                  >
+                    {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
+                    <RunSummary summary={r} checked={checked.get(r.name)} quiet={quietOf(r.name)}
+                                children={children} expanded={open} now={wall} />
                   </button>
-                ) : <span className="w-6 shrink-0" />}
-                <button
-                  onClick={() => {
-                    setOpened(null);
-                    setSelected(r.name);
-                    setWhole(true); // a run chosen in the list opens on its group, if it has one
-                  }}
-                  className="min-w-0 flex-1 py-2 pr-3 text-left"
-                >
-                  {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
-                  <RunSummary summary={r} checked={checked.get(r.name)} quiet={quietOf(r.name)} />
-                  {children > 0 && (
-                    <div className="text-[10px] text-orange-700 dark:text-orange-400">
-                      {children} sub-run{children === 1 ? "" : "s"}{open ? "" : " (collapsed)"}
-                    </div>
-                  )}
-                </button>
+                </div>
               </div>
             );
           })}
         </nav>
       </aside>
+      ) : (
+        <div className="flex w-10 shrink-0 flex-col items-center gap-2 border-r border-neutral-200 py-3 dark:border-neutral-800" data-testid="sidebar-rail">
+          <button type="button" onClick={() => setSideOpen(true)} data-testid="sidebar-show" aria-label="Show the run list"
+                  title="Show the run list" className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">»</button>
+          {waiting + choosing > 0 && (
+            <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white" title={waitingWords(waiting, choosing)}>
+              {waiting + choosing}</span>
+          )}
+        </div>
+      )}
       <main className="flex min-w-0 flex-1 flex-col">
         {group && (
           <div className="flex gap-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800" role="tablist">
@@ -263,7 +364,7 @@ export function App() {
         )}
         <div className={`absolute inset-0 ${group && whole ? "invisible" : ""}`}
              aria-hidden={group && whole ? true : undefined}>
-        {views.length ? views.map((v) => (
+        {views.length && (opened || selected) ? views.map((v) => (
           <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
             <RunView run={v.run} served={v.served} label={v.label}
@@ -275,7 +376,14 @@ export function App() {
                      knownNames={v.served ? checked.get(v.run.name)?.names : undefined}
                      quiet={v.served ? quietOf(v.run.name) : null} />
           </div>
-        )) : (
+        )) : SERVED ? (
+          <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
+                onOpen={(name) => {
+                  setOpened(null);
+                  setSelected(name);
+                  setWhole(true);
+                }} />
+        ) : (
           <p className="p-6 text-sm text-neutral-500">
             Choose a run, or open a bundle.json. Every run is verified here, in this browser.
           </p>
@@ -384,6 +492,19 @@ function useLiveRun(name: string | null): { run: RunData | null; asks: readonly 
 }
 
 const NOTIFY_KEY = "agentrust.notify";
+const SIDE_KEY = "agentrust.sidebar";
+const RUN_FILTERS: [RunFilter, string][] = [["all", "All"], ["waiting", "Needs you"], ["live", "Live"], ["problems", "Problems"]];
+
+/** The time now, by this browser's clock, kept current each half minute: for
+ * "5 min ago" and the day headings. */
+function useWallClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
 
 /** Whether this browser should notify when an action starts waiting (kept per browser). */
 function notifyOn(): boolean {
@@ -447,9 +568,13 @@ function NotifyToggle() {
     setOn(granted);
   };
   return (
-    <button data-testid="notify" aria-pressed={on} onClick={() => void toggle()}
-            className="mt-1 block w-full text-center text-[10px] text-neutral-500 hover:underline">
-      {on ? "Notifying when an action waits (turn off)" : "Notify me when an action waits"}
+    <button data-testid="notify" role="switch" aria-checked={on} aria-pressed={on} onClick={() => void toggle()}
+            title={on ? "This browser notifies you when an action waits. Click to turn off." : "Get a browser notification when an action waits for you"}
+            className="mt-2 flex w-full items-center gap-2 text-left text-xs text-neutral-600 dark:text-neutral-400">
+      <span aria-hidden className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${on ? "bg-violet-600" : "bg-neutral-300 dark:bg-neutral-700"}`}>
+        <span className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform ${on ? "translate-x-3.5" : "translate-x-0.5"}`} />
+      </span>
+      Notify me when an action waits
     </button>
   );
 }
@@ -471,32 +596,33 @@ interface Checked {
   finished: boolean;
 }
 
-const LIST_STATUS: Record<Status["state"], [string, string]> = {
-  failed: ["verification failed", "bg-red-700 text-white"],
-  truncated: ["truncated", "border border-red-700 text-red-800 dark:text-red-300"],
-  live: ["live", "border border-neutral-400 text-neutral-700 dark:text-neutral-300"],
-  hard: ["hard rule fired", "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200"],
-  info: ["verified, signals", "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200"],
-  none: ["verified", "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"],
-};
-
-const QUIET_STYLE = "border border-amber-600 text-amber-800 dark:text-amber-300";
-
-function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Checked | undefined; quiet: Quiet | null }) {
+function RunSummary({ summary, checked, quiet, children, expanded, now }: {
+  summary: Summary; checked: Checked | undefined; quiet: Quiet | null; children: number; expanded: boolean; now: number;
+}) {
   const time = startedAt(summary.name);
+  const at = startedMs(summary.name);
   const title = titleOf(checked?.names ?? NO_NAMES, summary.label);
-  const [label, style] = !summary.finished
-    ? (quiet ? [quietWords(quiet).short, quiet.process === "gone" ? LIST_STATUS.truncated[1] : QUIET_STYLE] : LIST_STATUS.live)
-    : checked ? LIST_STATUS[checked.status.state] : ["checking…", "text-neutral-500"];
-  const count = checked && (checked.status.state === "hard" || checked.status.state === "info")
-    ? ` (${checked.status.count})` : "";
+  const pill = pillOf({ finished: summary.finished, waiting: 0, status: checked?.status ?? null,
+                        quiet: quiet ? { short: quietWords(quiet).short, gone: quiet.process === "gone" } : null });
   const outcome = checked ? checked.outcome : null;
+  const said = summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended")
+    : quiet ? `nothing recorded for ${span(quiet.seconds)}` : "running";
   return (
-    <>
+    <div title={`${title ?? time ?? summary.name}\n${time ? `${time} · ` : ""}${summary.name}\nedges: ${summary.edges.join(", ")}`}>
       <div className="flex items-center gap-2">
-        <span className="truncate font-semibold" data-testid="run-title">{title ?? time ?? summary.name}</span>
-        <span className={`rounded px-1 text-[10px] ${style}`} data-testid="run-status"
-              title={quiet ? quietWords(quiet).detail : undefined}>{label}{count}</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-neutral-900 dark:text-neutral-100" data-testid="run-title">
+          {title ?? time ?? summary.name}</span>
+        {/* The run's own name, for assistive tech and finding it: shown on hover. */}
+        <span className="sr-only">{summary.name}</span>
+        <Pill tone={pill.tone} testId="run-status" title={quiet ? quietWords(quiet).detail : undefined}>{pill.text}</Pill>
+      </div>
+      <div className="mt-0.5 flex items-center gap-1.5 text-neutral-500">
+        <span className="truncate">{at !== null ? `${ago(at, now)} · ` : ""}{said}</span>
+        {children > 0 && (
+          <span className="shrink-0 rounded bg-orange-50 px-1 text-[10px] text-orange-700 dark:bg-orange-950/40 dark:text-orange-300"
+                title={expanded ? "Its sub-runs are listed under it" : "Its sub-runs are folded under it"}>
+            {children} sub-run{children === 1 ? "" : "s"}</span>
+        )}
         {(summary.waiting ?? 0) > 0 && (
           <span className="shrink-0 rounded bg-amber-500 px-1 text-[10px] font-semibold text-white" data-testid="run-waiting"
                 title="Actions this run holds until you answer them">
@@ -510,17 +636,7 @@ function RunSummary({ summary, checked, quiet }: { summary: Summary; checked: Ch
           </span>
         )}
       </div>
-      <div className="text-neutral-500">
-        {summary.finished ? (outcome ? `run ${outcome}` : checked ? "no run_end" : "ended")
-          : quiet ? `nothing recorded for ${span(quiet.seconds)}` : "running"}
-        {" · "}{summary.edges.join(", ")}
-      </div>
-      {(title || time) && (
-        <div className="truncate font-mono text-[10px] text-neutral-400">
-          {title && time ? `${time} · ` : ""}{summary.name}
-        </div>
-      )}
-    </>
+    </div>
   );
 }
 
