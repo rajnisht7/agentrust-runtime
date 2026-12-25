@@ -76,9 +76,10 @@ def test_the_graph_is_the_default_and_the_switch_sits_under_its_legend(
         _status(page)
         assert page.get_by_test_id("graph").is_visible()
         assert page.get_by_test_id("list").count() == 0
-        _below(page, "legend-open", "view-list")  # under the folded legend
+        # The switch (to the list and the timeline) under the folded legend, and the open one.
+        _below(page, "legend-open", "view-switch")
         page.get_by_test_id("legend-open").click()
-        _below(page, "legend", "view-list")  # and under the open one
+        _below(page, "legend", "view-switch")
         _to_list(page)
         assert page.get_by_test_id("graph").count() == 0
         # In the list, the switch back sits beside its key, in the toolbar.

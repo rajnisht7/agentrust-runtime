@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { checkKept, mergeKept, NOTHING_KEPT, summary, type Context, type Kept } from "./content";
 import { AGENT_SEP, agentColour, Graph } from "./Graph";
-import { RunList, ViewSwitch } from "./RunList";
+import { RunList, ViewSwitch, type View } from "./RunList";
+import { Timeline } from "./Timeline";
 import { GROUP_WORD, type GroupCheck } from "./linked";
 import {
   askedBy, causes, describe, howEnded, labelled, LANE_ORDER, layout, quietWords, verify, view,
@@ -140,7 +141,7 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
   const [drawn, setDrawn] = useState<{ analysis: Analysis; bands: Band[]; signed: Map<string, Block> } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   // The group as a graph (the default) or as a list, top to bottom.
-  const [display, setDisplay] = useState<"graph" | "list">("graph");
+  const [display, setDisplay] = useState<View>("graph");
   const [details, setDetails] = useState(false);
   const [kept, setKept] = useState<Kept>(NOTHING_KEPT);
   const [hovered, setHovered] = useState<{ digest: string; x: number; y: number } | null>(null);
@@ -270,11 +271,14 @@ export function GroupView({ runs, check, onOpenRun, titleOf, quietOf }: {
         <Graph analysis={analysis} selected={selected} highlight={false} onSelect={setSelected}
                fitKey={heartbeats ? "all" : "no-heartbeats"} opening textOf={stepText}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
-               corner={<ViewSwitch to="list" onSwitch={() => setDisplay("list")} />} />
-        ) : (
+               corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
+        ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={false} onSelect={setSelected} textOf={stepText}
                  onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
-                 corner={<ViewSwitch to="graph" onSwitch={() => setDisplay("graph")} />} />
+                 corner={<ViewSwitch current="list" onSwitch={setDisplay} />} />
+        ) : (
+        <Timeline analysis={analysis} selected={selected} onSelect={setSelected}
+                  corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
         )}
       </div>
       <div className="flex h-72 shrink-0 border-t border-neutral-200 dark:border-neutral-800">

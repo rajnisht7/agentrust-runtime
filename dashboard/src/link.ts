@@ -6,14 +6,14 @@ export interface Place {
   run: string;
   step: string | null;
   tab: string | null;
-  view: "graph" | "list" | null;
+  view: "graph" | "list" | "timeline" | null;
 }
 
 const STEP = /^(sha256:[0-9a-f]{64}|ask:[A-Za-z0-9_-]{1,64}|ways:[A-Za-z0-9_-]{1,64})$/;
 const TAB = /^[a-z]{1,20}$/;
 
 /** The place a link names (`#run=NAME`, as `agentrust <agent>` opens the page,
- * optionally `&step=…&tab=…&view=list|graph`), or null. A link with anything
+ * optionally `&step=…&tab=…&view=list|graph|timeline`), or null. A link with anything
  * else in it names no place. */
 export function placeInLink(hash: string): Place | null {
   if (!hash.startsWith("#run=")) return null;
@@ -35,7 +35,8 @@ export function placeInLink(hash: string): Place | null {
       place.step = value;
     } else if (key === "tab" && TAB.test(value) && place.tab === null) {
       place.tab = value;
-    } else if (key === "view" && (value === "graph" || value === "list") && place.view === null) {
+    } else if (key === "view" && (value === "graph" || value === "list" || value === "timeline")
+               && place.view === null) {
       place.view = value;
     } else {
       return null;
@@ -55,6 +56,6 @@ export function linkTo(place: Place): string {
   const parts = [`run=${encodeURIComponent(place.run)}`];
   if (place.step) parts.push(`step=${encodeURIComponent(place.step)}`);
   if (place.tab && place.tab !== "steps") parts.push(`tab=${place.tab}`);
-  if (place.view === "list") parts.push("view=list");
+  if (place.view === "list" || place.view === "timeline") parts.push(`view=${place.view}`);
   return `#${parts.join("&")}`;
 }

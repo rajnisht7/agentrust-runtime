@@ -4,7 +4,8 @@ import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from ".
 import { contractSections } from "./contract";
 import { clock } from "./time";
 import { Graph } from "./Graph";
-import { RunList, ViewSwitch } from "./RunList";
+import { RunList, ViewSwitch, type View } from "./RunList";
+import { Timeline } from "./Timeline";
 import { linkTo, placeInLink, runInLink } from "./link";
 import { plainGroups, type PlainGroup } from "./signals";
 import { runBrief, type Figure, type Go } from "./brief";
@@ -92,7 +93,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [tab, setTab] = useState<Tab>(() => (TABS as readonly string[]).includes(opening?.tab ?? "")
     ? opening?.tab as Tab : "steps");
   // The run as a graph (the default) or as a list, top to bottom.
-  const [display, setDisplay] = useState<"graph" | "list">(() => opening?.view ?? "graph");
+  const [display, setDisplay] = useState<View>(() => opening?.view ?? "graph");
   const [selected, setSelected] = useState<string | null>(() => opening?.step ?? null);
   // Your reviews of the run's steps (a served run only), and which the incidents show.
   const [reviews, setReviews] = useState<Reviews | null>(null);
@@ -494,14 +495,17 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                ways={ways}
                fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
-               corner={<ViewSwitch to="list" onSwitch={() => setDisplay("list")} />} />
-        ) : (
+               corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
+        ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                  asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
                  ways={ways} follow={!run.finished}
                  textOf={details && context ? (n) => summary(n.block, context) ?? describe(n.block, blocks) : undefined}
                  onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
-                 corner={<ViewSwitch to="graph" onSwitch={() => setDisplay("graph")} />} />
+                 corner={<ViewSwitch current="list" onSwitch={setDisplay} />} />
+        ) : (
+        <Timeline analysis={analysis} selected={selected} onSelect={setSelected} asks={asks} ways={ways}
+                  follow={!run.finished} corner={<ViewSwitch current="timeline" onSwitch={setDisplay} />} />
         )}
       </div>
       <div className="flex shrink-0 items-stretch border-t border-neutral-200 bg-neutral-100 dark:border-neutral-800 dark:bg-neutral-900">

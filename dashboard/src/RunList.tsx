@@ -713,13 +713,24 @@ function Drawer({ node, out }: { node: Node; out: ReactNode }) {
 }
 
 /** The switch between the graph and the list. */
-export function ViewSwitch({ to, onSwitch }: { to: "graph" | "list"; onSwitch: () => void }) {
+export type View = "graph" | "list" | "timeline";
+const VIEWS: [View, string, string][] = [
+  ["graph", "⇄ Graph view", "The run as a graph: each edge a lane, linked as the record links them"],
+  ["list", "☰ List view", "Read the run as a list, top to bottom"],
+  ["timeline", "⏱ Timeline", "The run in time: what ran when, and how long the run waited for you"],
+];
+
+/** The other views, one button each. */
+export function ViewSwitch({ current, onSwitch }: { current: View; onSwitch: (view: View) => void }) {
   return (
-    <button type="button" onClick={onSwitch} data-testid={`view-${to}`}
-            className="rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95"
-            title={to === "list" ? "Read the run as a list, top to bottom" : "Back to the graph"}>
-      {to === "list" ? "☰ List view" : "⇄ Graph view"}
-    </button>
+    <span className="flex gap-1" data-testid="view-switch">
+      {VIEWS.filter(([v]) => v !== current).map(([v, word, title]) => (
+        <button key={v} type="button" onClick={() => onSwitch(v)} data-testid={`view-${v}`} title={title}
+                className="rounded border border-neutral-200 bg-white/95 px-2 py-0.5 text-[10px] dark:border-neutral-800 dark:bg-neutral-950/95">
+          {word}
+        </button>
+      ))}
+    </span>
   );
 }
 
