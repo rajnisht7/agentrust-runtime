@@ -191,3 +191,33 @@ def test_controls_are_given_once(setup):
         run({**_template(), "controls": {"restrict": [], "limit": 3}}, setup["requester"],
             AGENT, runs_dir=setup["tmp"] / "runs", model_upstream=setup["upstream"],
             controls=_rules("- restrict tool x\n"))
+
+
+# ── This run's own rules ─────────────────────────────────────────────────────
+
+
+def test_a_runs_own_rule_is_enforced_and_marked_as_the_runs(setup):
+    rules = controls.with_run(_rules("- prefer: be brief\n"),
+                              ["restrict tool weather.get: not in this run",
+                               "prefer: also say the date"])
+    result = _run(setup, [["loop", "fake-agent"]], rules)
+    assert result.exit_code == 0
+    step = _loop(setup)
+    assert step["called"] == []  # refused, as a rule from the file would be
+    bundle = _bundle(result)
+    [refusal] = _of(bundle, "model-gateway", "approval")
+    assert refusal["body"]["approver"] == "controls" and refusal["body"]["rule"] == 0
+    contract = bundle["contract"]
+    assert contract["controls"]["restrict"] == [{"kind": "tool", "pattern": "weather.get",
+                                                 "layer": "run"}]
+    # The model gets the file's preferences and this run's, marked as the run's.
+    kept = _kept(result)
+    assert kept["run_prefer"] == ["also say the date"]
+    said = kept["instructions"]
+    assert "be brief" in said and "For this run: also say the date" in said
+    salt = base64.urlsafe_b64decode(kept["salt"] + "==")
+    assert contract["controls"]["prefer"] == task_commitment(said, salt)
+    systems = [json.loads(b).get("system") for p, _, b in fake_model.RECEIVED
+               if p.endswith("/messages")]
+    assert systems and all(_said(s, "For this run: also say the date") for s in systems)
+    assert result.report["verification"]["classification"] == "verified"

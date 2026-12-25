@@ -32,6 +32,8 @@ import re
 
 FILE = "controls.md"
 SHARED = "All agents"
+#: The section a run's own rules are read as (given when it starts, or added while it runs).
+RUN = "This run"
 DEFAULT_LIMIT = 3
 MAX_LIMIT = 100
 MAX_RULES = 256
@@ -120,15 +122,20 @@ class Controls:
     limit: int = DEFAULT_LIMIT
     #: A refused action is explored: the model proposes other ways, the person chooses.
     explore: bool = False
+    #: This run's own preferences (with_run); its own restrictions are in restrict,
+    #: their section RUN.
+    run_prefer: tuple[str, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.restrict or self.prefer)
+        return bool(self.restrict or self.prefer or self.run_prefer)
 
 
 class ControlsError(ValueError):
-    def __init__(self, path: pathlib.Path | None, problems: list[Problem]) -> None:
-        where = f"{path}" if path is not None else FILE
-        lines = "; ".join(f"line {p.line}: {p.message}" for p in problems[:5])
+    def __init__(self, path: pathlib.Path | None, problems: list[Problem],
+                 what: str | None = None) -> None:
+        where = what or (f"{path}" if path is not None else FILE)
+        word = "rule" if what else "line"
+        lines = "; ".join(f"{word} {p.line}: {p.message}" for p in problems[:5])
         more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
         super().__init__(f"{where} has problems: {lines}{more}")
         self.problems = problems
@@ -268,6 +275,28 @@ def for_agent(text: str, agent: str, path: pathlib.Path | None = None) -> Contro
     return Controls(tuple(r for s in parts for r in s.restrict),
                     tuple(p for s in parts for p in s.prefer), limit,
                     any(s.explore for s in parts))
+
+
+def with_run(controls: Controls, rules: list[str]) -> Controls:
+    """*controls* and this run's own *rules*, each a rule line as in the file
+    (with or without its leading "- "): they only add to the others, so a run's
+    rules may restrict or prefer, never set the limit or explore. Raises
+    ControlsError (line numbers count the rules given) on any problem."""
+    if not rules:
+        return controls
+    lines = [r.strip() if r.strip().startswith("- ") else f"- {r.strip()}" for r in rules]
+    sections, problems = parse(f"## {RUN}\n" + "\n".join(lines))
+    problems = [Problem(p.line - 1, p.message) for p in problems]
+    own = sections.get(RUN)
+    if own is not None and (own.limit is not None or own.explore):
+        problems.append(Problem(own.last - 1, "a run's own rule may restrict or prefer; the limit "
+                                              "and explore are set in the file"))
+    if problems or own is None:
+        raise ControlsError(None, problems or [Problem(1, "no rule given")],
+                            what="this run's rules (--rule)")
+    restrict = tuple(dataclasses.replace(r, line=r.line - 1) for r in own.restrict)
+    return dataclasses.replace(controls, restrict=controls.restrict + restrict,
+                               run_prefer=controls.run_prefer + tuple(own.prefer))
 
 
 def load(path: pathlib.Path, agent: str) -> Controls:

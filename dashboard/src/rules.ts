@@ -339,6 +339,8 @@ export interface RuleView {
   source: "signed" | "kept" | null;
   /** Why, as kept with the run: not signed, so not checked. */
   reason: string | null;
+  /** A rule given for this run alone (signed layer "run"), on top of the file's. */
+  run: boolean;
 }
 
 export interface ControlsView {
@@ -350,6 +352,8 @@ export interface ControlsView {
   instructions: string | null;
   /** Whether the contract commits to such a text. */
   instructed: boolean;
+  /** This run's own preferences, as kept (part of the instructions text above). */
+  runPrefer: string[];
 }
 
 /** A run's controls: the contract's, with what was kept checked against it
@@ -368,17 +372,21 @@ export async function controlsView(
     const reason = typeof mine?.reason === "string" ? mine.reason : null;
     if (typeof r.pattern === "string") {
       rules.push({ kind: String(r.kind), pattern: r.pattern, source: "signed",
-                   reason: mine?.pattern === r.pattern ? reason : null });
+                   reason: mine?.pattern === r.pattern ? reason : null, run: r.layer === "run" });
       continue;
     }
     const pattern = await check({ statement: mine?.pattern, salt: given.salt }, r.commitment);
     rules.push({ kind: String(r.kind), pattern, source: pattern === null ? null : "kept",
-                 reason: pattern === null ? null : reason });
+                 reason: pattern === null ? null : reason, run: r.layer === "run" });
   }
   const instructions = typeof signed.prefer === "string"
     ? await check({ statement: given.instructions, salt: given.salt }, signed.prefer) : null;
+  // The run's own preferences count only as part of a kept text that matches.
+  const own = (given as { run_prefer?: unknown }).run_prefer;
+  const runPrefer = instructions !== null && Array.isArray(own)
+    ? own.filter((x): x is string => typeof x === "string" && instructions.includes(`For this run: ${x}`)) : [];
   return { rules, limit: Number(signed.limit), explore: signed.explore === true, instructions,
-           instructed: typeof signed.prefer === "string" };
+           instructed: typeof signed.prefer === "string", runPrefer };
 }
 
 /** A restriction in a few words: "tool WebSearch", or its kind when its pattern is not known. */

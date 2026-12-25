@@ -131,6 +131,20 @@ export function contractSections(contract: unknown, v: Verified, facts: Contract
   pair("max_output_tokens", "max output tokens", "output tokens used", used.outputTokens);
   sections.push({ title: "Limits and use", lines: limitLines });
 
+  // Your rules: those kept for every run and the agent, then this run's own.
+  const controls = c.controls as Record<string, any> | undefined;
+  if (controls && Array.isArray(controls.restrict)) {
+    const lines: Line[] = (controls.restrict as Record<string, unknown>[]).map((r, n) => signed(
+      `restrict ${String(r.kind)} (rule ${n})${r.layer === "run" ? ", this run only" : ""}`,
+      typeof r.pattern === "string" ? r.pattern : "its pattern is a commitment (the run keeps the pattern)"));
+    lines.push(signed("refusals before the run stops", String(controls.limit)));
+    if (controls.explore === true) lines.push(signed("a refusal", "is explored: the model proposes other ways"));
+    lines.push(typeof controls.prefer === "string"
+      ? signed("preferences sent to the model", `a text this commits to: ${String(controls.prefer).slice(0, 19)}…`)
+      : absent("preferences sent to the model", "none"));
+    sections.push({ title: "Your rules", lines });
+  }
+
   const beat = (c.heartbeat ?? {}) as Record<string, unknown>;
   const setting = (key: string, label: string, fallback: number) =>
     typeof beat[key] === "number" ? signed(label, String(beat[key])) : absent(label, `${fallback} (the default; not in the contract)`);

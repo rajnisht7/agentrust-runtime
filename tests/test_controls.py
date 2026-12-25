@@ -433,11 +433,36 @@ def test_a_runs_kept_controls_are_served_in_their_shape_only(served) -> None:
         (directory / sub).mkdir(parents=True)
     (directory / "contract.json").write_text("{}")
     (directory / "controls.json").write_text(json.dumps({
-        "salt": "c2FsdA", "instructions": "RULES", "extra": "no",
-        "restrict": [{"kind": "tool", "pattern": "x", "reason": "why", "other": 1}, "bad",
-                     {"kind": 5}]}))
+        "salt": "c2FsdA", "instructions": "RULES", "extra": "no", "run_prefer": ["be brief", 7],
+        "restrict": [{"kind": "tool", "pattern": "x", "reason": "why", "other": 1, "layer": "run"},
+                     "bad", {"kind": 5}]}))
     got = httpx.get(f"{url}/api/runs/{directory.name}/inputs").json()
-    assert got["controls"] == {"salt": "c2FsdA", "instructions": "RULES", "restrict": [
-        {"kind": "tool", "pattern": "x", "reason": "why"}, {}]}
+    assert got["controls"] == {
+        "salt": "c2FsdA", "instructions": "RULES", "run_prefer": ["be brief"],
+        "restrict": [{"kind": "tool", "pattern": "x", "reason": "why", "layer": "run"}, {}]}
     (directory / "controls.json").write_text('["not", "kept"]')
     assert httpx.get(f"{url}/api/runs/{directory.name}/inputs").json()["controls"] is None
+
+
+def test_a_runs_own_rules_add_to_the_files() -> None:
+    base = controls.for_agent("## All agents\n- restrict tool rm\n- prefer: be brief\n- limit 2\n",
+                              "x")
+    got = controls.with_run(base, ["restrict path `~/secret/*`: private", "- prefer: say the date"])
+    assert [(r.kind, r.pattern, r.section) for r in got.restrict] == [
+        ("tool", "rm", controls.SHARED), ("path", "~/secret/*", controls.RUN)]
+    assert got.prefer == ("be brief",) and got.run_prefer == ("say the date",)
+    assert got.limit == 2  # the file's
+    assert controls.with_run(base, []) is base
+    assert controls.with_run(controls.Controls(), ["prefer: hi"])  # rules from nothing but the run
+
+
+@pytest.mark.parametrize(("rule", "says"), [
+    ("limit 9", "may restrict or prefer"), ("explore", "may restrict or prefer"),
+    ("restrict weather", "cannot be restricted"), ("prefer:", "needs its text"),
+    ("do something", "not a rule"),
+])
+def test_a_bad_run_rule_stops_the_run(rule: str, says: str) -> None:
+    with pytest.raises(controls.ControlsError) as caught:
+        controls.with_run(controls.Controls(), ["prefer: fine", rule])
+    assert says in str(caught.value) and "this run's rules (--rule)" in str(caught.value)
+    assert "rule 2" in str(caught.value)

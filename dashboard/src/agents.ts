@@ -283,13 +283,14 @@ export function agentInfo(input: AgentInput): AgentInfo {
 export function rulesOf(controls: ControlsView | null, blocks: readonly Block[]): Fact[] {
   if (!controls) return [];
   const out: Fact[] = controls.rules.map((r, n) => ({
-    label: `restrict ${r.kind} (rule ${n})`,
+    label: `restrict ${r.kind} (rule ${n}${r.run ? ", this run only" : ""})`,
     value: r.pattern === null ? "its pattern is a commitment; the pattern is not kept with this run"
       : `${r.pattern}${r.reason ? ` (${r.reason}, as kept; not signed)` : ""}`,
     source: r.source ?? "signed",
   }));
   out.push({ label: "refusals before the run stops", value: String(controls.limit), source: "signed" });
   if (controls.explore) out.push({ label: "a refusal", value: "is explored: the model proposes other ways, you choose", source: "signed" });
+  for (const p of controls.runPrefer) out.push({ label: "prefer (this run only)", value: p, source: "kept" });
   if (controls.instructed) {
     out.push(controls.instructions !== null
       ? { label: "told the model", value: controls.instructions, source: "kept" }

@@ -274,14 +274,20 @@ def _with_controls(
     from agentrust_runtime.model_gateway.restrict import Restriction, instructions
 
     salt = secrets.token_bytes(32)
+    from agentrust_runtime.controls import RUN
+
+    own = {"layer": "run"}
     signed_restrict = [
-        {"kind": r.kind, "pattern": r.pattern} if r.kind in ("tool", "model", "agent")
-        else {"kind": r.kind, "commitment": task_commitment(r.pattern, salt)}
+        {"kind": r.kind, "pattern": r.pattern, **(own if r.section == RUN else {})}
+        if r.kind in ("tool", "model", "agent")
+        else {"kind": r.kind, "commitment": task_commitment(r.pattern, salt),
+              **(own if r.section == RUN else {})}
         for r in controls.restrict]
-    written = [{"kind": r.kind, "pattern": r.pattern, "reason": r.reason}
-               for r in controls.restrict]
+    written = [{"kind": r.kind, "pattern": r.pattern, "reason": r.reason,
+                **(own if r.section == RUN else {})} for r in controls.restrict]
     text = instructions(tuple(Restriction(r.kind, r.pattern, r.reason)
-                              for r in controls.restrict), controls.prefer)
+                              for r in controls.restrict),
+                        controls.prefer + tuple(f"For this run: {p}" for p in controls.run_prefer))
     signed: dict[str, Any] = {"restrict": signed_restrict, "limit": controls.limit}
     if text is not None:
         signed["prefer"] = task_commitment(text, salt)
@@ -289,7 +295,8 @@ def _with_controls(
         signed["explore"] = True
     rules = {"restrict": written, "limit": controls.limit, "explore": controls.explore,
              "instructions": text, "cwd": cwd}
-    kept = {"salt": _b64(salt), "restrict": written, "instructions": text}
+    kept = {"salt": _b64(salt), "restrict": written, "instructions": text,
+            **({"run_prefer": list(controls.run_prefer)} if controls.run_prefer else {})}
     return {**template, "controls": signed}, rules, kept
 
 

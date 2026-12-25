@@ -806,3 +806,13 @@ def test_your_passkeys_are_pinned_in_each_run_with_approvals(home, upstream, mon
     (launch.config_dir(home) / passkeys.FILE).write_text('{"approvers": [{"credential": "x"}]}')
     code, said = _run(home, "--no-open", "--approvals", *AGENT, plan=[])
     assert code == EXIT_SETUP and "set your passkeys up again" in said
+
+
+def test_rules_for_this_run_are_options_of_their_own() -> None:
+    options, command = launch.parse(["--rule", "restrict tool rm", "--approvals",
+                                     "--rule", "prefer: be brief", "claude", "--rule", "x"])
+    assert options.rules == ["restrict tool rm", "prefer: be brief"] and options.approvals
+    assert command == ["claude", "--rule", "x"]  # the agent's own arguments, untouched
+    assert options.words()[-4:] == ["--rule", "restrict tool rm", "--rule", "prefer: be brief"]
+    with pytest.raises(ValueError, match="needs a rule"):
+        launch.parse(["--rule"])

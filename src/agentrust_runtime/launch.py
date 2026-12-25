@@ -453,6 +453,8 @@ class Options:
     #: Started by a shim (`agentrust track`): inside a recorded run, the real
     #: program runs as it is, unrecorded twice.
     from_shim: bool = False
+    #: This run's own rules (--rule), on top of controls.md's.
+    rules: list[str] = dataclasses.field(default_factory=list)
 
     def words(self) -> list[str]:
         """These options as they are typed."""
@@ -463,15 +465,19 @@ class Options:
         for flag, value in (("--name", self.name), ("--task", self.task)):
             if value is not None:
                 out += [flag, value]
+        for rule in self.rules:
+            out += ["--rule", rule]
         return out
 
 
 USAGE = """usage: agentrust [--approvals] [--no-watch] [--no-open] [--no-content] [--name NAME]
-                 [--task TEXT] <agent> [the agent's own arguments]
+                 [--task TEXT] [--rule RULE]... <agent> [the agent's own arguments]
 
 Record an agent as one run, with the dashboard open on it, watching what it does
 on this machine (Linux; --no-watch to leave that out). Known agents: {known}.
 Any other program runs with its model SDKs pointed at AgenTrust's gateway.
+--rule adds a rule for this run alone, as a controls.md line: for example
+--rule "restrict tool admin.*: not in this run" or --rule "prefer: be brief".
 `agentrust -- <program> ...` runs a program whose name is also an agentrust command."""
 
 
@@ -501,6 +507,10 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
             if not rest:
                 raise ValueError(f"{word} needs a value")
             setattr(options, word[2:], rest.pop(0))
+        elif word == "--rule":
+            if not rest:
+                raise ValueError("--rule needs a rule")
+            options.rules.append(rest.pop(0))
         else:
             raise ValueError(f"unknown option {word}")
     if not rest:
@@ -571,7 +581,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         return EXIT_SETUP
     try:  # rules that may be wrong are not half applied: the run does not start
-        rules = controls_file.load(config_dir(environ) / controls_file.FILE, program)
+        rules = controls_file.with_run(
+            controls_file.load(config_dir(environ) / controls_file.FILE, program), options.rules)
     except (controls_file.ControlsError, OSError, UnicodeDecodeError) as exc:
         say(f"{exc}; fix it (the dashboard's Controls shows each problem)")
         return EXIT_SETUP

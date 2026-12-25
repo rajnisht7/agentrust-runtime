@@ -761,11 +761,14 @@ def _controls(kept: Any) -> dict[str, Any] | None:
     rules = kept.get("restrict")
     return {
         "salt": kept["salt"],
-        "restrict": [{k: r.get(k) for k in ("kind", "pattern", "reason")
+        "restrict": [{k: r.get(k) for k in ("kind", "pattern", "reason", "layer")
                       if isinstance(r.get(k), str)} for r in rules if isinstance(r, dict)]
         if isinstance(rules, list) else [],
         "instructions": kept.get("instructions") if isinstance(
             kept.get("instructions"), str) else None,
+        # This run's own preferences (part of the instructions; the page checks that).
+        "run_prefer": [p for p in kept.get("run_prefer", []) if isinstance(p, str)][:256]
+        if isinstance(kept.get("run_prefer"), list) else [],
     }
 
 

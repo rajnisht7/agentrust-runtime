@@ -164,12 +164,12 @@ describe("controlsView", () => {
       { kind: "path", pattern: "/etc/x" }] };
     const shifted = await controlsView(contract, { ...kept, restrict: [{ kind: "tool", pattern: "Other", reason: "not its" }] },
                                        checkedTask);
-    expect(shifted?.rules[0]).toEqual({ kind: "tool", pattern: "WebSearch", source: "signed", reason: null });
+    expect(shifted?.rules[0]).toEqual({ kind: "tool", pattern: "WebSearch", source: "signed", reason: null, run: false });
     const view = await controlsView(contract, kept, checkedTask);
     expect(view?.rules).toEqual([
-      { kind: "tool", pattern: "WebSearch", source: "signed", reason: "no web" },
-      { kind: "command", pattern: "rm *", source: "kept", reason: "never" },
-      { kind: "path", pattern: null, source: null, reason: null }]);  // kept, but not what was signed
+      { kind: "tool", pattern: "WebSearch", source: "signed", reason: "no web", run: false },
+      { kind: "command", pattern: "rm *", source: "kept", reason: "never", run: false },
+      { kind: "path", pattern: null, source: null, reason: null, run: false }]);  // kept, but not what was signed
     expect(view?.instructions).toBe("RULES");
     expect(ruleWords(view?.rules[1])).toBe("command rm *");
     expect(ruleWords(view?.rules[2])).toBe("a path rule (its pattern is not kept)");
@@ -183,5 +183,25 @@ describe("controlsView", () => {
     expect(await controlsView({}, kept, checkedTask)).toBeNull();
     const wrong = await controlsView(contract, { ...kept, instructions: "OTHER" }, checkedTask);
     expect(wrong?.instructions).toBeNull();
+  });
+});
+
+describe("a run's own rules", () => {
+  it("are marked as the run's, and its preferences count only inside the signed text", async () => {
+    const salt = new Uint8Array(32).fill(3);
+    const b64 = btoa(String.fromCharCode(...salt)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const told = "Prefer: be brief\nFor this run: say the date";
+    const contract = { controls: { limit: 3, prefer: await commit(told, salt), restrict: [
+      { kind: "tool", pattern: "rm" }, { kind: "tool", pattern: "admin.*", layer: "run" }] } };
+    const kept = { salt: b64, instructions: told, run_prefer: ["say the date", "not in the text"],
+                   restrict: [{ kind: "tool", pattern: "rm" }, { kind: "tool", pattern: "admin.*", layer: "run" }] };
+    const view = await controlsView(contract, kept, checkedTask);
+    expect(view?.rules.map((r) => r.run)).toEqual([false, true]);
+    expect(view?.runPrefer).toEqual(["say the date"]);
+    const facts = rulesOf(view, []).map((f) => f.label);
+    expect(facts).toContain("restrict tool (rule 1, this run only)");
+    expect(facts).toContain("prefer (this run only)");
+    // A kept text that is not the signed one: no preference of it is shown as the run's.
+    expect((await controlsView(contract, { ...kept, instructions: "other" }, checkedTask))?.runPrefer).toEqual([]);
   });
 });
