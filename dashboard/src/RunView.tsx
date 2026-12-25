@@ -7,6 +7,7 @@ import { Graph } from "./Graph";
 import { RunList, ViewSwitch } from "./RunList";
 import { linkTo, placeInLink, runInLink } from "./link";
 import { plainGroups, type PlainGroup } from "./signals";
+import { runBrief, type Figure, type Go } from "./brief";
 import { sinceStart } from "./list";
 import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
          type Session, type Stop } from "./audit";
@@ -329,6 +330,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const machine = useMemo(() => (verified
     ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
     : null), [verified, kept]);
+  const brief = useMemo(() => (analysis ? runBrief(analysis.nodes, machine) : []), [analysis, machine]);
   const context = useMemo((): Context | null => {
     if (!verified) return null;
     const blocks = new Map<string, Block>(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
@@ -421,9 +423,18 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         </div>
       </header>
       <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
+      <RunBrief figures={brief} onGo={(go) => {
+        if ("step" in go) {
+          setSelected(go.step);
+          setTab("steps");
+        } else if ("tab" in go) setTab(go.tab);
+        else setMachineOpen(true);
+      }} />
       {links}
       {details && <DetailsNote kept={kept} available={available} />}
-      <div className="min-h-0 flex-1">
+      {/* Clipped: when the panel takes most of the height, nothing of the graph
+          (its corner controls) spills over the bar below. */}
+      <div className="min-h-0 flex-1 overflow-hidden">
         {display === "graph" ? (
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
@@ -675,6 +686,34 @@ function usePanelHeight(): [number, (height: number) => void] {
 }
 
 /** Share the height in one click: most to the graph, half each, or most to the panel. */
+const FIGURE_TONE: Record<Figure["tone"], string> = {
+  plain: "text-neutral-800 dark:text-neutral-200",
+  warn: "text-amber-800 dark:text-amber-300",
+  bad: "font-semibold text-red-700 dark:text-red-400",
+};
+
+/** The run in a line: each figure from the record, each leading to where it comes from. */
+function RunBrief({ figures, onGo }: { figures: readonly Figure[]; onGo: (go: Go) => void }) {
+  if (!figures.length) return null;
+  return (
+    <section aria-label="The run in brief" data-testid="brief"
+             className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800">
+      <span className="mr-1 font-semibold text-neutral-600 dark:text-neutral-400">In brief</span>
+      {figures.map((f, i) => (
+        <span key={f.key} className="flex items-baseline">
+          {i > 0 && <span aria-hidden className="mr-1 text-neutral-400">·</span>}
+          {f.go ? (
+            <button type="button" onClick={() => f.go && onGo(f.go)} title={f.title} data-testid={`brief-${f.key}`}
+                    className={`rounded hover:underline ${FIGURE_TONE[f.tone]}`}>{f.text}</button>
+          ) : (
+            <span title={f.title} data-testid={`brief-${f.key}`} className={FIGURE_TONE[f.tone]}>{f.text}</span>
+          )}
+        </span>
+      ))}
+    </section>
+  );
+}
+
 function LayoutButtons({ height, setHeight }: { height: number; setHeight: (height: number) => void }) {
   const most = () => Math.round(window.innerHeight - 200);
   const half = () => Math.round(Math.max(PANEL_MIN, (window.innerHeight - 160) / 2));

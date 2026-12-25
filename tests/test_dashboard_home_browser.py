@@ -286,3 +286,81 @@ def test_controls_without_a_rules_file_say_how_to_get_one(page: Any, two: pathli
     finally:
         stop()
     assert [p for p in page.problems if "404" not in p] == []
+
+
+# ── The run in brief ─────────────────────────────────────────────────────────
+
+
+def test_the_brief_counts_the_run_and_leads_to_each_figure(page: Any,
+                                                          setup: dict[str, Any]) -> None:
+    from tests.test_dashboard_browser import _open_run
+
+    directory = _go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER],
+                            ["tool", "admin.delete", {"id": "x"}]],
+                    scope={"tools": ["weather.get"]}).directory
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        _status(page)
+        brief = page.get_by_test_id("brief")
+        assert brief.get_by_test_id("brief-model").inner_text().startswith("1 model call")
+        assert brief.get_by_test_id("brief-tools").inner_text() == "2 tool calls"
+        assert brief.get_by_test_id("brief-refused").inner_text() == "1 refused by policy"
+        assert brief.get_by_test_id("brief-look").inner_text() == "1 step to look at"
+        assert brief.get_by_test_id("brief-time").inner_text()  # how long it ran
+        # A figure leads to its step...
+        page.get_by_test_id("tab-contract").click()
+        brief.get_by_test_id("brief-refused").click()
+        sync_api.expect(page.get_by_test_id("detail")).to_contain_text("admin.delete: deny")
+        steps_tab = page.get_by_test_id("tab-steps")
+        sync_api.expect(steps_tab).to_have_attribute("aria-selected", "true")
+        # ...or to the incidents.
+        brief.get_by_test_id("brief-look").click()
+        incidents_tab = page.get_by_test_id("tab-incidents")
+        sync_api.expect(incidents_tab).to_have_attribute("aria-selected", "true")
+    finally:
+        stop()
+    assert page.problems == []
+
+
+def test_the_brief_says_what_a_watched_agent_did_on_the_machine(
+        page: Any, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from agentrust_runtime.run import run_agent
+    from agentrust_runtime.watch import Watch, unavailable
+
+    if unavailable() is not None:
+        pytest.skip(str(unavailable()))
+    home, work = tmp_path / "home", tmp_path / "home" / "project"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_test").write_text("secret")
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    script = tmp_path / "agent.py"
+    script.write_text(f"import subprocess\nopen({str(home / '.ssh' / 'id_test')!r}).read()\n"
+                      f"open({str(home / 'outside.txt')!r}, 'w').write('x')\n"
+                      "subprocess.run(['/bin/echo', 'hello'], check=True)\n")
+    result = run_agent({"requester": {"id": "workload:test"},
+                        "task": {"statement_commitment": "sha256:" + "1" * 64}},
+                       Ed25519PrivateKey.generate(), [sys.executable, "-I", str(script)],
+                       runs_dir=tmp_path / "runs", watch=Watch(work))
+    url, stop = serve(create_app(result.directory.parent))
+    try:
+        page.goto(f"{url}/#run={result.directory.name}")
+        _status(page, result.directory.name)
+        brief = page.get_by_test_id("brief")
+        programs = brief.get_by_test_id("brief-programs").inner_text()
+        # Python and echo, at least.
+        assert int(programs.split()[0]) >= 2 and programs.endswith("programs run"), programs
+        assert brief.get_by_test_id("brief-private").inner_text() == "1 private file read"
+        assert brief.get_by_test_id("brief-outside").inner_text() == (
+            "1 file changed outside the work folder")
+        brief.get_by_test_id("brief-outside").click()
+        sync_api.expect(page.get_by_test_id("machine-panel")).to_be_visible()
+    finally:
+        stop()
+    assert page.problems == []
