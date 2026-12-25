@@ -264,6 +264,115 @@ def test_no_label_for_a_run_that_does_not_exist(dashboard) -> None:
     assert got.status_code == 404
 
 
+# ── Reviews: a mark and a note on a step, beside the run ────────────────────
+
+STEP = "sha256:" + "b" * 64
+
+
+def _review(url: str, body: Any, **headers: str) -> httpx.Response:
+    return httpx.post(url + f"/api/runs/{NAME}/reviews", content=json.dumps(body),
+                      cookies=signed_in(url),
+                      headers={"content-type": "application/json", "origin": url, **headers})
+
+
+def test_a_review_is_set_read_changed_and_removed(dashboard) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    assert httpx.get(url + f"/api/runs/{NAME}/reviews").json() == {"reviews": {}}
+    got = _review(url, {"on": STEP, "mark": "follow_up", "note": "ask why"}).json()
+    assert got["on"] == STEP
+    assert (got["review"]["mark"], got["review"]["note"]) == ("follow_up", "ask why")
+    assert isinstance(got["review"]["at"], int)
+    assert (directory / "reviews.json").stat().st_mode & 0o777 == 0o600
+    assert _review(url, {"on": "run", "mark": "fine", "note": ""}).status_code == 200
+    _review(url, {"on": STEP, "mark": "fine", "note": "checked"})
+    listed = httpx.get(url + f"/api/runs/{NAME}/reviews").json()["reviews"]
+    assert {k: (v["mark"], v["note"]) for k, v in listed.items()} == {STEP: ("fine", "checked"),
+                                                                      "run": ("fine", "")}
+    _review(url, {"on": STEP, "mark": None, "note": ""})
+    assert set(httpx.get(url + f"/api/runs/{NAME}/reviews").json()["reviews"]) == {"run"}
+    _review(url, {"on": "run", "mark": None, "note": ""})
+    assert not (directory / "reviews.json").exists()  # the last one removed: no file
+    assert [p.name for p in directory.iterdir() if p.name.startswith(".")] == []
+
+
+@pytest.mark.parametrize("body", [
+    {"on": STEP, "mark": "ok", "note": ""},                 # not a mark
+    {"on": "sha256:" + "b" * 63, "mark": "fine", "note": ""},  # not a digest
+    {"on": "../x", "mark": "fine", "note": ""},
+    {"on": STEP, "mark": "fine", "note": "x" * 2001},       # too long
+    {"on": STEP, "mark": "fine", "note": 7},
+    {"on": STEP, "mark": "fine"},                           # a member missing
+    {"on": STEP, "mark": "fine", "note": "", "by": "me"},   # one too many
+    [STEP],
+])
+def test_a_bad_review_is_refused(dashboard, body: Any) -> None:
+    url, root = dashboard
+    _live_run(root)
+    assert _review(url, body).status_code == 400
+    assert not (root / NAME / "reviews.json").exists()
+
+
+@pytest.mark.parametrize("headers", [{"origin": "https://evil.example"},
+                                     {"content-type": "text/plain"}])
+def test_only_the_signed_in_page_may_review(dashboard, headers: dict[str, str]) -> None:
+    url, root = dashboard
+    _live_run(root)
+    body = {"on": STEP, "mark": "fine", "note": ""}
+    assert _review(url, body, **headers).status_code == 403
+    not_signed_in = httpx.post(url + f"/api/runs/{NAME}/reviews", json=body,
+                               headers={"origin": url})
+    assert not_signed_in.status_code == 401
+    assert not (root / NAME / "reviews.json").exists()
+
+
+def test_reviews_ignore_what_is_malformed_and_never_follow_a_symlink(dashboard, tmp_path) -> None:
+    url, root = dashboard
+    directory = _live_run(root)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"reviews": {STEP: {"mark": "fine", "note": "", "at": 1}}}))
+    (directory / "reviews.json").symlink_to(outside)
+    # Not read through it.
+    assert httpx.get(url + f"/api/runs/{NAME}/reviews").json() == {"reviews": {}}
+    assert _review(url, {"on": STEP, "mark": "fine", "note": ""}).status_code == 200
+    assert not (directory / "reviews.json").is_symlink()
+    assert json.loads(outside.read_text())["reviews"][STEP]["at"] == 1  # untouched
+    good = {"mark": "fine", "note": "", "at": 5}
+    (directory / "reviews.json").write_text(json.dumps({"reviews": {
+        STEP: good, "run": {**good, "mark": "maybe"}, "../x": good,
+        "sha256:" + "c" * 64: {**good, "at": True}}}))
+    assert httpx.get(url + f"/api/runs/{NAME}/reviews").json() == {"reviews": {STEP: good}}
+
+
+def test_reviews_are_capped_and_changes_never_lose_each_other(dashboard, monkeypatch) -> None:
+    import concurrent.futures
+
+    from agentrust_runtime import dashboard as module
+
+    url, root = dashboard
+    directory = _live_run(root)
+    steps = [f"sha256:{i:064x}" for i in range(20)]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:  # at once: none may be lost
+        done = list(pool.map(lambda s: _review(url, {"on": s, "mark": "fine", "note": ""}), steps))
+    assert all(r.status_code == 200 for r in done)
+    assert set(json.loads((directory / "reviews.json").read_text())["reviews"]) == set(steps)
+    monkeypatch.setattr(module, "MAX_REVIEWS", 20)
+    full = _review(url, {"on": "sha256:" + "f" * 64, "mark": "fine", "note": ""})
+    assert full.status_code == 409
+    # A change to a review it holds is still taken.
+    assert _review(url, {"on": steps[0], "mark": "follow_up", "note": ""}).status_code == 200
+
+
+def test_no_reviews_for_a_run_that_does_not_exist(dashboard) -> None:
+    url, _ = dashboard
+    gone = "20991231T000000Z-00000000"
+    assert httpx.get(url + f"/api/runs/{gone}/reviews").status_code == 404
+    got = httpx.post(url + f"/api/runs/{gone}/reviews",
+                     json={"on": "run", "mark": "fine", "note": ""},
+                     headers={"origin": url}, cookies=signed_in(url))
+    assert got.status_code == 404
+
+
 # ── Kept content, for the Details view ───────────────────────────────────────
 
 ITEM = {"commitment": "hmac-sha256:" + "a" * 64, "data": "UGFyaXM"}

@@ -10,9 +10,10 @@ commitment itself, and the task text the wrapper kept with its salt, which the
 page checks against the contract's commitment. A run directory also holds the
 edge keys while the run is live and the cMCP config; those are never read.
 
-The one thing written is a run's label (``label.json``), a name the owner gives
-it on the page. It is the owner's note, never part of the record: the bundle
-and the signed name are untouched. Files are
+The things written beside a run are the owner's own notes, never part of the
+record: its label (``label.json``), a name given on the page, and its reviews
+(``reviews.json``), a mark and a note on a step. The bundle and the signed name
+are untouched. Files are
 opened without following symlinks, since the agent knows its run directory and
 could plant one.
 
@@ -100,6 +101,14 @@ _EDGE_NAME = re.compile(r"^(model-gateway|cmcp|ca2a|egress-proxy|sandbox)$")
 LOG_TAIL_BYTES = 4096
 #: The longest label, as for the contract's signed name.
 MAX_LABEL = 200
+REVIEWS_FILE = "reviews.json"
+#: A review's marks: the step was looked at and is fine, or needs following up.
+REVIEW_MARKS = ("fine", "follow_up")
+#: The longest note on a review, and the most reviews one run keeps.
+MAX_NOTE = 2000
+MAX_REVIEWS = 10_000
+#: What a review is on: a block's digest, or "run" for the record as a whole.
+_REVIEWED = re.compile(r"^(?:sha256:[0-9a-f]{64}|run)$")
 _NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AgenTrust dashboard</title>
 <p>The dashboard page is not built. Run <code>npm ci && npm run build</code> in
 <code>agentrust-runtime/dashboard</code>, then restart <code>agentrust dashboard</code>.</p>"""
@@ -265,6 +274,34 @@ def _lines(data: bytes) -> tuple[list[Any], int]:
     return blocks, end
 
 
+def _replace(directory: pathlib.Path, name: str, value: Any) -> None:
+    """Write *value* as JSON to *name* in *directory* (None removes it): to a new
+    file renamed into place, so a symlink planted there is replaced, never followed."""
+    target = directory / name
+    if value is None:
+        target.unlink(missing_ok=True)
+        return
+    temp = directory / f".{name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(temp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(value) + "\n")
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _review_ok(value: Any) -> bool:
+    """A review as kept: a mark, a note, and when it was made (ms)."""
+    return (isinstance(value, dict) and set(value) == {"mark", "note", "at"}
+            and value["mark"] in REVIEW_MARKS
+            and isinstance(value["note"], str) and len(value["note"]) <= MAX_NOTE
+            and isinstance(value["at"], int) and not isinstance(value["at"], bool)
+            and value["at"] >= 0)
+
+
 class Runs:
     """The runs in one runs directory, read from disk on every request."""
 
@@ -273,6 +310,8 @@ class Runs:
         # Each run's id and parent, from its run_start, which never changes.
         self._starts: dict[str, tuple[str, Any]] = {}
         self._gone: set[str] = set()
+        # Reviews are read, changed and written whole: one change at a time.
+        self._reviewing = threading.Lock()
 
     def directory(self, name: str) -> pathlib.Path | None:
         if not _RUN_NAME.match(name):
@@ -436,20 +475,33 @@ class Runs:
         directory = self.directory(name)
         if directory is None:
             return False
-        target = directory / LABEL_FILE
-        if label is None:
-            target.unlink(missing_ok=True)
-            return True
-        temp = directory / f".{LABEL_FILE}.{secrets.token_hex(8)}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(temp, flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"label": label}) + "\n")
-            os.replace(temp, target)
-        except BaseException:
-            temp.unlink(missing_ok=True)
-            raise
+        _replace(directory, LABEL_FILE, None if label is None else {"label": label})
+        return True
+
+    def reviews(self, directory: pathlib.Path) -> dict[str, dict[str, Any]]:
+        """The run's reviews, by what each is on; anything malformed left out."""
+        found = _json(directory / REVIEWS_FILE)
+        listed = found.get("reviews") if isinstance(found, dict) else None
+        if not isinstance(listed, dict):
+            return {}
+        return {key: value for key, value in listed.items()
+                if isinstance(key, str) and _REVIEWED.match(key) and _review_ok(value)}
+
+    def set_review(self, name: str, key: str, review: dict[str, Any] | None) -> bool | None:
+        """Set (or, for None, remove) the review on *key*. False: no such run;
+        None: the run already holds as many reviews as it may."""
+        directory = self.directory(name)
+        if directory is None:
+            return False
+        with self._reviewing:
+            reviews = self.reviews(directory)
+            if review is None:
+                reviews.pop(key, None)
+            elif key not in reviews and len(reviews) >= MAX_REVIEWS:
+                return None
+            else:
+                reviews[key] = review
+            _replace(directory, REVIEWS_FILE, {"reviews": reviews} if reviews else None)
         return True
 
     def summaries(self) -> list[dict[str, Any]]:
@@ -872,6 +924,41 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
         return _event_stream(stream())
 
+    async def run_reviews(request: Request) -> Response:
+        """GET: the run's reviews. POST ``{"on", "mark", "note"}``: set the review
+        on a step (``on`` its digest, or "run"); a null mark removes it."""
+        name = request.path_params["name"]
+        if request.method == "GET":
+            directory = runs.directory(name)
+            if directory is None:
+                return JSONResponse({"error": "no such run"}, 404)
+            found = await asyncio.to_thread(runs.reviews, directory)
+            return JSONResponse({"reviews": found}, headers={"cache-control": "no-store"})
+        if (no := refused(request, "review a step")) is not None:
+            return no
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        if (not isinstance(body, dict) or set(body) != {"on", "mark", "note"}
+                or not isinstance(body["on"], str) or not _REVIEWED.match(body["on"])
+                or (body["mark"] is not None and body["mark"] not in REVIEW_MARKS)
+                or not isinstance(body["note"], str) or len(body["note"]) > MAX_NOTE):
+            return JSONResponse(
+                {"error": 'send {"on": a digest or "run", "mark": "fine", "follow_up" or null, '
+                          f'"note": text of at most {MAX_NOTE}}}'}, 400)
+        review = None if body["mark"] is None else {
+            "mark": body["mark"], "note": body["note"], "at": int(time.time() * 1000)}
+        try:
+            done = await asyncio.to_thread(runs.set_review, name, body["on"], review)
+        except OSError:
+            return JSONResponse({"error": "the review could not be written"}, 500)
+        if done is False:
+            return JSONResponse({"error": "no such run"}, 404)
+        if done is None:
+            return JSONResponse({"error": f"a run keeps at most {MAX_REVIEWS} reviews"}, 409)
+        return JSONResponse({"on": body["on"], "review": review})
+
     async def run_label(request: Request) -> Response:
         """Set a run's label from ``{"label": text}``; null or "" removes it."""
         if (no := refused(request, "set a label")) is not None:
@@ -1025,6 +1112,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/audit", run_audit),
         Route("/api/runs/{name}/log/{edge}", run_log),
         Route("/api/runs/{name}/label", run_label, methods=["POST"]),
+        Route("/api/runs/{name}/reviews", run_reviews, methods=["GET", "POST"]),
         Route("/api/runs/{name}/asks", run_asks, methods=["GET", "POST"]),
         Route("/api/runs/{name}/authority", run_authority),
         Route("/api/events", list_events),

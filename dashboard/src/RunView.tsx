@@ -8,6 +8,8 @@ import { RunList, ViewSwitch } from "./RunList";
 import { linkTo, placeInLink, runInLink } from "./link";
 import { plainGroups, type PlainGroup } from "./signals";
 import { runBrief, type Figure, type Go } from "./brief";
+import { keepsReview, loadReviews, MARK_WORD, reviewCounts, saveReview, type Mark, type Review,
+         type ReviewFilter, type Reviews } from "./reviews";
 import { sinceStart } from "./list";
 import { claimChecks, claimFacts, claimSignature, guardLines, guardMark, pairEntries, readChain, readStops, type Check,
          type Session, type Stop } from "./audit";
@@ -90,6 +92,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // The run as a graph (the default) or as a list, top to bottom.
   const [display, setDisplay] = useState<"graph" | "list">(() => opening?.view ?? "graph");
   const [selected, setSelected] = useState<string | null>(() => opening?.step ?? null);
+  // Your reviews of the run's steps (a served run only), and which the incidents show.
+  const [reviews, setReviews] = useState<Reviews | null>(null);
+  const [reviewFilter, setReviewFilter] = useState<ReviewFilter>("all");
   // The link keeps to what is shown, so it can be shared as it is.
   useEffect(() => {
     if (!served || runInLink(location.hash) !== run.name) return;
@@ -331,6 +336,26 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
     : null), [verified, kept]);
   const brief = useMemo(() => (analysis ? runBrief(analysis.nodes, machine) : []), [analysis, machine]);
+  useEffect(() => {
+    setReviews(null);
+    setReviewFilter("all");
+    if (!served) return;
+    let current = true;
+    void loadReviews(run.name).then((found) => current && setReviews(found));
+    return () => {
+      current = false;
+    };
+  }, [served, run.name]);
+  const keyOfIncident = (i: Incident) => i.block ?? "run";
+  const shownIncidents = useMemo(() => (analysis && reviews
+    ? analysis.incidents.filter((i) => keepsReview(keyOfIncident(i), reviews, reviewFilter))
+    : analysis?.incidents ?? []), [analysis, reviews, reviewFilter]);
+  const onReviewed = (on: string, review: Review | null) => setReviews((old) => {
+    const next = { ...(old ?? {}) };
+    if (review) next[on] = review;
+    else delete next[on];
+    return next;
+  });
   const context = useMemo((): Context | null => {
     if (!verified) return null;
     const blocks = new Map<string, Block>(verified.digests.map((d, i) => [d, verified.blocks[i] as Block]));
@@ -488,7 +513,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                   </label>
                 </>
               ) : (
-                <ExportButton run={run} verified={analysis} />
+                <>
+                  {reviews && analysis.incidents.length > 0 && (
+                    <ReviewFilters counts={reviewCounts(analysis.incidents.map(keyOfIncident), reviews)}
+                                   filter={reviewFilter} setFilter={setReviewFilter} />
+                  )}
+                  <span className="ml-auto"><ExportButton run={run} verified={analysis} /></span>
+                </>
               )}
             </div>
           )}
@@ -517,13 +548,18 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                   <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
                     text={(details && context ? summary(r.node.block, context) : null) ?? describe(r.node.block, blocks)}
                     onHover={(x, y) => setHovered(details ? { digest: r.node.digest, x, y } : null)}
-                    onLeave={() => setHovered(null)} start={runStart} />
+                    onLeave={() => setHovered(null)} start={runStart} review={reviews?.[r.node.digest]} />
                 )} />
+            ) : analysis.incidents.length && !shownIncidents.length ? (
+              <p className="p-3 text-xs text-neutral-500" data-testid="incidents">
+                None here. <button type="button" className="underline" onClick={() => setReviewFilter("all")}>Show all</button>
+              </p>
             ) : analysis.incidents.length ? (
-              <VirtualList testId="incidents" items={analysis.incidents} selected={selected}
+              <VirtualList testId="incidents" items={shownIncidents} selected={selected}
                 keyOf={(i) => i.block ?? "run"}
                 render={(i) => <IncidentRow incident={i} node={i.block ? byDigest.get(i.block) : undefined}
-                                            selected={selected === i.block} onSelect={setSelected} />} />
+                                            selected={selected === i.block} onSelect={setSelected}
+                                            review={reviews?.[keyOfIncident(i)]} />} />
             ) : (
               <p className="p-3 text-xs text-neutral-500" data-testid="incidents">
                 No signals fired, no action was refused, and the record has no problems.
@@ -558,8 +594,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                     className="mb-2 rounded border border-neutral-300 px-2 py-0.5 dark:border-neutral-700">
                     Add to controls…</button>)}
                 <Detail node={node} context={details ? context : null} />
+                {reviews && <ReviewBox key={node.digest} run={run.name} on={node.digest} review={reviews[node.digest]}
+                                       onSaved={onReviewed} />}
               </>
-            : <Findings run={run} verified={analysis} />}
+            : <>
+                <Findings run={run} verified={analysis} />
+                {reviews && analysis.incidents.some((i) => i.block === null) && (
+                  <ReviewBox key="run" run={run.name} on="run" review={reviews.run} onSaved={onReviewed} />)}
+              </>}
         </section>
       </div>
       {machineOpen && machine && <MachinePanel view={machine} onClose={() => setMachineOpen(false)}
@@ -1689,9 +1731,9 @@ function AskDetail({ ask, left, busy, onAnswer }: {
   );
 }
 
-function StepRow({ node, selected, onSelect, text, onHover, onLeave, start }: {
+function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, review }: {
   node: Node; selected: boolean; onSelect: (d: string) => void; text: string | null;
-  onHover: (x: number, y: number) => void; onLeave: () => void;
+  onHover: (x: number, y: number) => void; onLeave: () => void; review?: Review;
   /** When the run started (ms), for the time column; null if not known. */
   start: number | null;
 }) {
@@ -1704,6 +1746,7 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave, start }: {
       <span className="w-24 shrink-0 truncate text-neutral-500">{node.block.edge}</span>
       <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
       <ReasonBadges reasons={node.reasons} />
+      {review && <ReviewMark review={review} />}
       <span className="w-16 shrink-0 text-right tabular-nums text-neutral-500" data-testid="step-time"
             title={typeof at === "number" ? new Date(at).toLocaleString() : undefined}>
         {typeof at === "number" && start !== null && !node.missing ? sinceStart(at - start) : ""}</span>
@@ -1711,8 +1754,8 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave, start }: {
   );
 }
 
-function IncidentRow({ incident, node, selected, onSelect }: {
-  incident: Incident; node: Node | undefined; selected: boolean; onSelect: (d: string) => void;
+function IncidentRow({ incident, node, selected, onSelect, review }: {
+  incident: Incident; node: Node | undefined; selected: boolean; onSelect: (d: string) => void; review?: Review;
 }) {
   const worst = worstOf(incident.reasons);
   const where = incident.block === null ? "The record as a whole"
@@ -1726,7 +1769,89 @@ function IncidentRow({ incident, node, selected, onSelect }: {
       <span className="w-24 shrink-0 text-neutral-500">{SEVERITY_WORD[worst]}</span>
       <span className="min-w-0 flex-1 truncate">{where}</span>
       <ReasonBadges reasons={incident.reasons} code />
+      {review && <ReviewMark review={review} />}
     </button>
+  );
+}
+
+/** A step's review, as a small mark: its note on hover. */
+function ReviewMark({ review }: { review: Review }) {
+  const fine = review.mark === "fine";
+  return (
+    <span data-testid="review-mark" data-mark={review.mark}
+          title={`${MARK_WORD[review.mark]}${review.note ? `: ${review.note}` : ""} (your review, not part of the record)`}
+          className={`shrink-0 rounded px-1 text-[11px] font-medium ${fine
+            ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+            : "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300"}`}>
+      {fine ? "✓ fine" : "⚑ follow up"}
+    </span>
+  );
+}
+
+function ReviewFilters({ counts, filter, setFilter }: {
+  counts: Record<ReviewFilter, number>; filter: ReviewFilter; setFilter: (f: ReviewFilter) => void;
+}) {
+  const options: [ReviewFilter, string][] = [["all", "All"], ["new", "New"], ["follow_up", "Follow up"], ["fine", "Reviewed: fine"]];
+  return (
+    <div className="flex items-center gap-1" role="group" aria-label="Show incidents by your review" data-testid="review-filters">
+      {options.map(([id, word]) => (
+        <button key={id} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}
+                data-testid={`review-filter-${id}`}
+                className={`rounded-full border px-2 py-0.5 ${filter === id
+                  ? "border-violet-600 bg-violet-600 text-white"
+                  : "border-neutral-300 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-900"}`}>
+          {word} {counts[id]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Your review of a step: a mark and a note, kept beside the run, not signed. */
+function ReviewBox({ run, on, review, onSaved }: {
+  run: string; on: string; review: Review | undefined; onSaved: (on: string, review: Review | null) => void;
+}) {
+  const [note, setNote] = useState(review?.note ?? "");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const save = async (mark: Mark | null) => {
+    setBusy(true);
+    const got = await saveReview(run, on, mark, mark ? note.trim() : "");
+    setBusy(false);
+    if ("error" in got) {
+      setProblem(got.error);
+      return;
+    }
+    setProblem(null);
+    if (!mark) setNote("");
+    onSaved(on, got.review);
+  };
+  return (
+    <section className="mt-3 rounded border border-neutral-200 p-2 dark:border-neutral-800" data-testid="review-box"
+             aria-label="Your review">
+      <h4 className="font-semibold">Your review</h4>
+      <p className="mb-1.5 text-neutral-500">Kept beside the run by this dashboard; not part of the signed record.</p>
+      <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} rows={2}
+                placeholder="A note (optional)" aria-label="Your note" data-testid="review-note"
+                className="w-full resize-y rounded border border-neutral-300 p-1.5 dark:border-neutral-700 dark:bg-neutral-950" />
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        {(["fine", "follow_up"] as const).map((mark) => (
+          <button key={mark} type="button" disabled={busy} onClick={() => void save(mark)} data-testid={`review-${mark}`}
+                  aria-pressed={review?.mark === mark}
+                  className={`rounded border px-2 py-0.5 ${review?.mark === mark
+                    ? "border-violet-600 bg-violet-600 text-white"
+                    : "border-neutral-300 hover:bg-neutral-100 dark:border-neutral-700 dark:hover:bg-neutral-900"}`}>
+            {MARK_WORD[mark]}
+          </button>
+        ))}
+        {review && (
+          <button type="button" disabled={busy} onClick={() => void save(null)} data-testid="review-clear"
+                  className="text-neutral-500 underline">Clear</button>
+        )}
+        {review && <span className="text-neutral-500" data-testid="review-when">saved {new Date(review.at).toLocaleString()}</span>}
+      </div>
+      {problem && <p className="mt-1 text-red-700 dark:text-red-400" data-testid="review-problem">{problem}</p>}
+    </section>
   );
 }
 

@@ -364,3 +364,60 @@ def test_the_brief_says_what_a_watched_agent_did_on_the_machine(
     finally:
         stop()
     assert page.problems == []
+
+
+# ── Reviews: your marks and notes on the steps ──────────────────────────────
+
+
+def test_a_step_is_reviewed_and_the_incidents_count_and_filter_by_review(
+        page: Any, setup: dict[str, Any]) -> None:
+    import json
+
+    from tests.test_dashboard_browser import _open_run
+
+    plan = [["tool", "weather.get", WEATHER], ["tool", "admin.delete", {"id": "x"}]]
+    directory = _go(setup, plan, model=False, scope={"tools": ["weather.get"]}).directory
+    bundle_before = (directory / "bundle.json").read_bytes()
+    url, stop = serve(create_app(directory.parent))
+    try:
+        _open_run(page, url, directory.name)
+        assert _status(page) == ("hard", "Hard rule fired (1)")
+        page.get_by_test_id("tab-incidents").click()
+        filters = page.get_by_test_id("review-filters")
+        total = len(page.get_by_test_id("incidents").locator("li").all())
+        sync_api.expect(filters.get_by_test_id("review-filter-new")).to_have_text(f"New {total}")
+        page.get_by_test_id("incidents").locator("li").filter(has_text="admin.delete").get_by_role(
+            "button").click()
+        box = page.get_by_test_id("review-box")
+        box.get_by_test_id("review-note").fill("Expected: the agent was told not to delete.")
+        box.get_by_test_id("review-follow_up").click()
+        pressed = box.get_by_test_id("review-follow_up")
+        sync_api.expect(pressed).to_have_attribute("aria-pressed", "true")
+        denial = page.get_by_test_id("incidents").locator("li").filter(has_text="admin.delete")
+        mark = denial.get_by_test_id("review-mark")
+        sync_api.expect(mark).to_have_attribute("data-mark", "follow_up")
+        new = filters.get_by_test_id("review-filter-new")
+        sync_api.expect(new).to_have_text(f"New {total - 1}")
+        filters.get_by_test_id("review-filter-follow_up").click()
+        shown = page.get_by_test_id("incidents").locator("li").all_text_contents()
+        assert len(shown) == 1 and "admin.delete" in shown[0], shown
+        # Kept beside the run, never in the record; still there after a reload.
+        kept = json.loads((directory / "reviews.json").read_text())["reviews"]
+        assert [(r["mark"], r["note"]) for r in kept.values()] == [
+            ("follow_up", "Expected: the agent was told not to delete.")]
+        assert (directory / "bundle.json").read_bytes() == bundle_before
+        page.reload()
+        assert _status(page) == ("hard", "Hard rule fired (1)")  # verifies as before
+        page.get_by_test_id("tab-incidents").click()
+        denial = page.get_by_test_id("incidents").locator("li").filter(has_text="admin.delete")
+        sync_api.expect(denial.get_by_test_id("review-mark")).to_be_visible()
+        denial.get_by_role("button").click()
+        box = page.get_by_test_id("review-box")
+        sync_api.expect(box.get_by_test_id("review-note")).to_have_value(
+            "Expected: the agent was told not to delete.")
+        box.get_by_test_id("review-clear").click()
+        sync_api.expect(denial.get_by_test_id("review-mark")).to_have_count(0)
+        assert not (directory / "reviews.json").exists()
+    finally:
+        stop()
+    assert page.problems == []
