@@ -154,13 +154,21 @@ def test_a_restart_from_the_page_links_the_two_runs(page: Any, upstream: str,
                 f"agentrust rerun {second} --rule 'prefer: say the date too'")
             page.keyboard.press("Escape")
             assert page.get_by_test_id("run-stop").count() == 0  # nothing to stop
-            # The old run links to the new, and the new to the old.
+            # One entry in the list, its latest attempt, and Attempt 1 · 2 in the run.
             page.goto(url + f"/#run={first.name}")
             page.reload()
-            sync_api.expect(page.get_by_test_id("restarted-as")).to_be_visible(timeout=20000)
-            page.get_by_test_id("restarted-as").click()
-            sync_api.expect(page.get_by_test_id("restarted-from")).to_be_visible(timeout=20000)
+            row = page.get_by_test_id("run-row")
+            sync_api.expect(row).to_have_count(1, timeout=20000)
+            sync_api.expect(row.get_by_test_id("run-attempts")).to_have_text("2\u00a0attempts")
+            attempts = page.get_by_test_id("attempt")
+            sync_api.expect(attempts).to_have_text(["Attempt\u00a01", "Attempt\u00a02"])
+            sync_api.expect(attempts.nth(0)).to_have_attribute("aria-current", "true")
+            attempts.nth(1).click()
+            sync_api.expect(page.get_by_test_id("attempt").nth(1)).to_have_attribute(
+                "aria-current", "true")
             assert second.name in page.evaluate("location.hash")
+            page.go_back()  # each attempt has its own link
+            assert first.name in page.evaluate("location.hash")
         finally:
             stop()
     finally:

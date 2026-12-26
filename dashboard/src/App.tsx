@@ -3,13 +3,14 @@ import { answersOf, type Answer } from "./answers";
 import { Answers } from "./Answers";
 import { Find, type Searchable } from "./Find";
 import { indexOf, type Committed, type Fact } from "./find";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { waitingTotals, waitingWords, type Ask, type Ways } from "./asks";
 import { embeddedEvidence, quietFor, quietWords, readFile, span, verify, type Quiet, type RunData, type ServerClock, type Status, type Verified } from "./model";
 import { NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
+import { attemptsOf, latestAttempts, type Attempt } from "./attempts";
 import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
@@ -284,14 +285,35 @@ export function App() {
     };
   };
   const childCount = (r: Summary) => (r.run_id ? (runs ?? []).filter((c) => c.parent?.run === r.run_id).length : 0);
+  // A run re-run is listed once, as its latest attempt (its others, and the runs
+  // they delegated, inside it); each row knows its attempts.
+  const folded = useMemo(() => {
+    const latest = latestAttempts(runs ?? []);
+    const shown = new Set(latest.map((l) => l.run.name));
+    const hidden = new Set((runs ?? []).filter((r) => !shown.has(r.name) && r.run_id).map((r) => r.run_id as string));
+    const under = (r: Summary): boolean => {
+      for (let at: Summary | undefined = r, steps = 0; at?.parent && steps < 64; steps++) {
+        if (hidden.has(at.parent.run)) return true;
+        at = (runs ?? []).find((x) => x.run_id === at?.parent?.run);
+      }
+      return false;
+    };
+    const count = new Map(latest.map((l) => [l.run.name, l.attempts]));
+    const list = (runs ?? []).filter((r) => shown.has(r.name) && !under(r));
+    return { list, count };
+  }, [runs]);
+  const attemptNames = (name: string) => attemptsOf(runs ?? [], name).map((a) => a.name);
   // Each row, and the day heading over the first top-level run of each day.
   const listed = (() => {
     if (!runs) return [];
     const rows = filtering
-      ? runs.filter((r) => keeps(factsOf(r), runFilter, query, titleFor(r.name), r.name))
+      ? folded.list.filter((r) => attemptNames(r.name).some((n) => {
+          const run = runs.find((x) => x.name === n);
+          return run !== undefined && keeps(factsOf(run), runFilter, query, titleFor(n), n);
+        }))
         .sort((a, b) => (startedMs(b.name) ?? 0) - (startedMs(a.name) ?? 0))
         .map((r) => ({ run: r, depth: 0, children: childCount(r) }))
-      : visibleRows(inTreeOrder(runs), expanded, opened ? null : selected);
+      : visibleRows(inTreeOrder(folded.list), expanded, opened ? null : selected);
     let last: string | null = null;
     return rows.map((row) => {
       const day = row.depth === 0 ? dayOf(row.run.name, wall) : null;
@@ -300,7 +322,7 @@ export function App() {
       return { ...row, day: heading };
     });
   })();
-  const homeRuns: HomeRun[] = (runs ?? []).map((r) => ({
+  const homeRuns: HomeRun[] = folded.list.map((r) => ({
     name: r.name, title: titleFor(r.name), facts: factsOf(r), sub: Boolean(r.parent),
     outcome: checked.get(r.name)?.outcome ?? null, children: childCount(r),
   }));
@@ -312,7 +334,7 @@ export function App() {
     return c && c.status.state !== "failed"
       ? [{ run: r.name, title: titleFor(r.name), facts: c.facts, committed: c.committed, host: r.host }] : [];
   });
-  const restarts = runs && shownName ? restartsOf(runs, shownName) : null;
+  const attempts = runs && shownName ? attemptsOf(runs, shownName) : [];
   const linked = group && runs && shownName ? (
     <LinkedRuns runs={runs} name={shownName} check={group} titleOf={titleFor}
                 onOpen={(name) => {
@@ -320,11 +342,10 @@ export function App() {
                   setSelected(name);
                 }} />
   ) : null;
-  const links = linked || restarts?.from || restarts?.as.length ? (
+  const links = linked || attempts.length > 1 ? (
     <>
-      {(restarts?.from || restarts?.as.length) ? (
-        <RestartLinks from={restarts.from} as={restarts.as} titleOf={titleFor}
-                      onOpen={(name) => go({ kind: "run", run: name })} />) : null}
+      {attempts.length > 1 && shownName ? (
+        <AttemptLinks attempts={attempts} current={shownName} onOpen={(name) => go({ kind: "run", run: name })} />) : null}
       {linked}
     </>
   ) : undefined;
@@ -464,7 +485,7 @@ export function App() {
                 )}
                 <div data-testid="run-row" data-depth={depth}
                      className={`flex border-b border-neutral-100 text-xs dark:border-neutral-900 ${
-                       !opened && selected === r.name ? "bg-violet-50 dark:bg-violet-950/40" : "hover:bg-neutral-50 dark:hover:bg-neutral-900"}`}
+                       !opened && selected !== null && attemptNames(r.name).includes(selected) ? "bg-violet-50 dark:bg-violet-950/40" : "hover:bg-neutral-50 dark:hover:bg-neutral-900"}`}
                      style={depth ? { paddingLeft: `${depth}rem` } : undefined}>
                   {children > 0 && !filtering ? (
                     <button aria-expanded={open} data-testid="expand"
@@ -485,7 +506,7 @@ export function App() {
                   >
                     {depth > 0 && <div className="text-[10px] text-orange-700 dark:text-orange-400">↳ delegated</div>}
                     <RunSummary summary={r} checked={checked.get(r.name)} quiet={quietOf(r.name)}
-                                children={children} expanded={open} now={wall} />
+                                children={children} expanded={open} now={wall} attempts={folded.count.get(r.name) ?? 1} />
                   </button>
                 </div>
               </div>
@@ -718,28 +739,22 @@ function notifyOn(): boolean {
   }
 }
 
-/** The runs a restart links to *name*: the run it took over from, and those that
- * took over from it (by run_start's continues, as the run list read it). */
-export function restartsOf(runs: readonly Summary[], name: string): { from: string | null; as: string[] } {
-  const me = runs.find((r) => r.name === name);
-  if (!me) return { from: null, as: [] };
-  const from = me.continues ? runs.find((r) => r.run_id === me.continues)?.name ?? null : null;
-  const as = me.run_id ? runs.filter((r) => r.continues === me.run_id).map((r) => r.name) : [];
-  return { from, as };
-}
-
-function RestartLinks({ from, as, titleOf, onOpen }: {
-  from: string | null; as: readonly string[]; titleOf: (name: string) => string; onOpen: (name: string) => void;
+/** A run's attempts, to switch between: Attempt 1 · 2 · 3, the shown one marked;
+ * one that re-ran an earlier attempt than the one before it says so. */
+function AttemptLinks({ attempts, current, onOpen }: {
+  attempts: readonly Attempt[]; current: string; onOpen: (name: string) => void;
 }) {
-  const link = (name: string, testId: string) => (
-    <button type="button" onClick={() => onOpen(name)} data-testid={testId} title={name}
-            className="font-medium text-violet-700 underline decoration-dotted dark:text-violet-400">{titleOf(name)}</button>
-  );
   return (
-    <div className="flex flex-wrap items-center gap-x-3 border-b border-neutral-200 bg-sky-50 px-3 py-1 text-xs dark:border-neutral-800 dark:bg-sky-950/30"
-         data-testid="restarts">
-      {from && <span>↺ You restarted this run from {link(from, "restarted-from")} with new rules</span>}
-      {as.map((name) => <span key={name}>↻ You restarted it as {link(name, "restarted-as")}</span>)}
+    <div className="flex flex-wrap items-center gap-x-1 gap-y-1 border-b border-neutral-200 bg-sky-50 px-3 py-1 text-xs dark:border-neutral-800 dark:bg-sky-950/30"
+         data-testid="attempts" role="group" aria-label="The run's attempts">
+      <span className="mr-1 text-neutral-600 dark:text-neutral-400">↻ Re-run:</span>
+      {attempts.map((a) => (
+        <button key={a.name} type="button" onClick={() => onOpen(a.name)} aria-current={a.name === current || undefined}
+                data-testid="attempt" title={`${a.name}${a.from !== null && a.from !== a.number - 1 ? `, re-run from attempt ${a.from}` : ""}`}
+                className={`whitespace-nowrap rounded-full border px-2 py-0.5 ${a.name === current
+                  ? "border-sky-700 bg-sky-700 text-white" : "border-sky-300 text-sky-900 hover:bg-sky-100 dark:border-sky-800 dark:text-sky-200 dark:hover:bg-sky-900"}`}>
+          Attempt{"\u00a0"}{a.number}{a.from !== null && a.from !== a.number - 1 ? ` (from ${a.from})` : ""}</button>
+      ))}
     </div>
   );
 }
@@ -832,8 +847,9 @@ interface Checked {
   finished: boolean;
 }
 
-function RunSummary({ summary, checked, quiet, children, expanded, now }: {
+function RunSummary({ summary, checked, quiet, children, expanded, now, attempts = 1 }: {
   summary: Summary; checked: Checked | undefined; quiet: Quiet | null; children: number; expanded: boolean; now: number;
+  attempts?: number;
 }) {
   const time = startedAt(summary.name);
   const at = startedMs(summary.name);
@@ -858,6 +874,11 @@ function RunSummary({ summary, checked, quiet, children, expanded, now }: {
       </div>
       <div className="mt-0.5 flex items-center gap-1.5 text-neutral-500">
         <span className="truncate">{at !== null ? `${ago(at, now)} · ` : ""}{said}</span>
+        {attempts > 1 && (
+          <span className="shrink-0 whitespace-nowrap rounded bg-sky-50 px-1 text-[10px] text-sky-800 dark:bg-sky-950/40 dark:text-sky-300"
+                data-testid="run-attempts" title="Re-run: this is its latest attempt; the others are inside it">
+            {attempts}{"\u00a0"}attempts</span>
+        )}
         {children > 0 && (
           <span className="shrink-0 rounded bg-orange-50 px-1 text-[10px] text-orange-700 dark:bg-orange-950/40 dark:text-orange-300"
                 title={expanded ? "Its sub-runs are listed under it" : "Its sub-runs are folded under it"}>
