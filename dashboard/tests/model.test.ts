@@ -384,6 +384,17 @@ group("status box", () => {
     expect(statusOf(report("verified"), null, [], true, [reason("info")])).toEqual({ state: "info", count: 1 });
     expect(statusOf(report("verified"), null, [], true, [reason("info"), reason("hard")]))
       .toEqual({ state: "hard", count: 1 });
+    // A step's decision is counted only where no signal speaks for it: a person's
+    // denial with its approval_denied signal is one thing, a refusal alone is one.
+    const step = (...reasons: { type: string; name: string; severity: string }[]) => ({ block: "b", reasons }) as never;
+    expect(statusOf(report("verified"), null, [], true, [
+      step({ type: "signal", name: "approval_denied", severity: "info" },
+           { type: "decision", name: "rejected", severity: "info" }),
+      step({ type: "signal", name: "first_touch.tool", severity: "info" }),
+    ])).toEqual({ state: "info", count: 2 });
+    expect(statusOf(report("verified"), null, [], true, [
+      step({ type: "decision", name: "deny", severity: "hard" }),
+    ])).toEqual({ state: "hard", count: 1 });
     expect(statusOf(report("rejected"), null, [], true)).toEqual({ state: "failed", reasons: ["fork"] });
     expect(statusOf(report("rejected"), null, [], false).state).toBe("failed"); // failure beats live
     expect(statusOf(report("truncated"), null, [], false)).toEqual({ state: "live" });

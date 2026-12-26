@@ -151,12 +151,14 @@ export function claimChecks(claim: any, sessions: Session[], blocks: Block[]): C
   compare("policy bundle", claim?.trace?.policy?.bundle_hash, "policy_bundle");
   compare("tool catalog", claim?.gateway?.catalog?.hash, "catalog");
   compare("platform", claim?.trace?.runtime?.platform, "attestation");
+  const calls_ = (n: number) => `${n} call${n === 1 ? "" : "s"}`;
   const calls = blocks.filter((b) => b.edge === "cmcp" && b.kind === "tool_call");
   const allowed = calls.filter((b) => b.body.decision === "allow").length;
   const summary = claim?.gateway?.call_summary ?? {};
   checks.push({ label: "calls", ok: summary.tool_calls_total === calls.length && summary.tool_calls_allowed === allowed,
-                detail: `claim: ${summary.tool_calls_total} calls, ${summary.tool_calls_allowed} allowed; ` +
-                        `signed blocks: ${calls.length} calls, ${allowed} allowed` });
+                detail: `claim: ${typeof summary.tool_calls_total === "number"
+                          ? `${calls_(summary.tool_calls_total)}, ${summary.tool_calls_allowed} allowed` : "states no call count"}; ` +
+                        `signed blocks: ${calls_(calls.length)}, ${allowed} allowed` });
   return checks;
 }
 

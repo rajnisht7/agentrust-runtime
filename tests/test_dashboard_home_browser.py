@@ -960,3 +960,28 @@ def test_back_and_forward_move_between_the_pages(page: Any, two: pathlib.Path) -
     finally:
         stop()
     assert [p for p in page.problems if "404" not in p] == []
+
+
+def test_the_page_never_grows_past_the_window(page: Any, two: pathlib.Path) -> None:
+    """A run list longer than the window scrolls inside its panel: nothing in it
+    (its labels for screen readers included) makes the page itself taller,
+    where the browser could scroll the whole dashboard up when it brings
+    something into view."""
+    import shutil
+
+    for k, run in enumerate(sorted(two.iterdir()) * 12):
+        shutil.copytree(run, two / f"{run.name[:-8]}{k:08d}")
+    url, stop = serve(create_app(two))
+    try:
+        page.goto(url + "/")
+        _checked(page)
+        sync_api.expect(page.get_by_test_id("run-row")).to_have_count(26, timeout=20000)
+        fits = ("() => { const s = document.scrollingElement;"
+                " return [s.scrollHeight - s.clientHeight, s.scrollWidth - s.clientWidth]; }")
+        assert page.evaluate(fits) == [0, 0]
+        page.get_by_test_id("run-row").last.click()
+        sync_api.expect(page.get_by_test_id("status")).to_be_visible(timeout=20000)
+        assert page.evaluate(fits) == [0, 0]
+    finally:
+        stop()
+    assert page.problems == []

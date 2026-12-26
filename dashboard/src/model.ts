@@ -149,7 +149,14 @@ export function statusOf(
   if (reasons.length || !report) return { state: "failed", reasons: reasons.length ? reasons : ["not verified"] };
   if (!finished) return { state: "live" };
   if (report.verification.classification === "truncated") return { state: "truncated" };
-  const all = incidents.flatMap((i) => i.reasons);
+  // What fired, each thing once: every signal, and a step's own decision (a
+  // refusal, a person's denial) only where it says more than the step's signals
+  // do (a deny is hard; a denial with its approval_denied signal is one thing).
+  const rank = (r: Reason) => (r.severity === "hard" ? 2 : r.severity === "info" ? 1 : 0);
+  const all = incidents.flatMap((i) => {
+    const said = Math.max(0, ...i.reasons.filter((r) => r.type === "signal").map(rank));
+    return i.reasons.filter((r) => r.type !== "decision" || rank(r) > said);
+  });
   const hard = all.filter((r) => r.severity === "hard").length;
   if (hard) return { state: "hard", count: hard };
   if (all.length) return { state: "info", count: all.length };

@@ -3,7 +3,7 @@
 // table view; series keep their colour (fixed slot order), named in a legend.
 
 import { useState } from "react";
-import type { Answer } from "./answers";
+import { medianWait, type Answer } from "./answers";
 import { took } from "./list";
 import { busiestTools, dayOf, daysOf, OUTCOMES, type Day, type RunUsage } from "./usage";
 
@@ -169,10 +169,8 @@ export function UsageSection({ runs, answers, now }: {
   const recent = runs.filter((r) => shown.has(r.day));
   if (recent.length === 0) return null;
   const sum = (f: (d: Day) => number) => days.reduce((n, d) => n + f(d), 0);
-  const waits = answers.filter((a) => shown.has(dayOf(a.at)))
-    .filter((a) => (a.kind === "allowed" || a.kind === "denied") && a.waited !== null).map((a) => a.waited as number)
-    .sort((a, b) => a - b);
-  const median = waits.length ? waits[Math.floor((waits.length - 1) / 2)]! : null;
+  // As the approval history counts it: every answer you gave (not a timeout).
+  const median = medianWait(answers.filter((a) => shown.has(dayOf(a.at)) && a.kind !== "timeout"));
   const outcomes: Series[] = OUTCOMES.map((o) => ({ key: o, label: OUTCOME_WORD[o], values: days.map((d) => d.runs[o]) }));
   const tokens: Series[] = [{ key: "in", label: "input", values: days.map((d) => d.tokensIn) },
                             { key: "out", label: "output", values: days.map((d) => d.tokensOut) }];
@@ -228,7 +226,7 @@ export function UsageSection({ runs, answers, now }: {
           {tools.length === 0 ? <p className="text-xs text-neutral-500">No tool calls in these runs.</p> : (
             <ul className="viz space-y-1 text-xs" data-testid="usage-tools">
               {tools.map((t) => (
-                <li key={t.tool} className="flex items-center gap-2" title={`${t.tool}: ${t.calls} calls, ${t.refused} refused`}>
+                <li key={t.tool} className="flex items-center gap-2" title={`${t.tool}: ${t.calls} call${t.calls === 1 ? "" : "s"}, ${t.refused} refused`}>
                   <span className="w-36 shrink-0 truncate font-mono">{t.tool}</span>
                   <span className="flex h-3 min-w-0 flex-1 gap-[2px]">
                     {t.calls - t.refused > 0 && (

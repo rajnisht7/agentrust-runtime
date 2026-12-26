@@ -70,7 +70,9 @@ export function Compare({ runs, a, b, onPick, onBack, onOpen, titleOf }: {
   const failed = [left, right].find((x) => x?.state === "failed") as { why: string } | undefined;
   const unverified = both && [both.l, both.r].some((x) => x.v.status.state === "failed");
   return (
-    <div className="h-full overflow-y-auto px-6 py-5" data-testid="compare">
+    <div className="h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="compare">
+      {/* Laid out as the other pages are: a centred column. */}
+      <div className="mx-auto max-w-5xl px-6 py-6">
       <button type="button" onClick={onBack} className="text-sm text-violet-700 hover:underline dark:text-violet-400"
               data-testid="compare-back">← Back</button>
       <h2 className="mt-2 text-xl font-semibold">Compare two runs</h2>
@@ -96,6 +98,7 @@ export function Compare({ runs, a, b, onPick, onBack, onOpen, titleOf }: {
             {both.l.v.status.state === "failed" ? "A" : "B"}'s record does not verify here: nothing of it can be relied on, so the runs are not compared.
           </p>)
         : <Sides l={both.l} r={both.r} onOpen={onOpen} a={a} b={b} />}
+      </div>
     </div>
   );
 }

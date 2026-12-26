@@ -446,7 +446,7 @@ export function App() {
             </>
           )}
         </header>
-        <nav className="flex-1 overflow-y-auto" aria-label="Runs">
+        <nav className="relative flex-1 overflow-y-auto" aria-label="Runs">
           {!SERVED && (
             <p className="p-3 text-xs text-neutral-500">Opened from disk: open or drop a bundle.json or an incident export.</p>
           )}

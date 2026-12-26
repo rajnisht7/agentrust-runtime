@@ -71,6 +71,19 @@ group("the TRACE claim", () => {
     ]);
   });
 
+  it("says how many calls each side counts, in words", async () => {
+    const sessions = await readChain(RUN.entries);
+    const of = (claim: any) => claimChecks(claim, sessions, RUN.bundle.blocks).find((c) => c.label === "calls");
+    const one = RUN.bundle.blocks.filter((b) => b.kind === "tool_call").slice(0, 1);
+    const said = claimChecks({ ...RUN.claim, gateway: { ...RUN.claim.gateway,
+      call_summary: { tool_calls_total: 1, tool_calls_allowed: 1 } } }, sessions, one).find((c) => c.label === "calls");
+    expect(said?.detail).toMatch(/^claim: 1 call, 1 allowed; signed blocks: 1 call, /);
+    // A claim with no call summary says so, not "undefined calls".
+    const none = of({ ...RUN.claim, gateway: { ...RUN.claim.gateway, call_summary: undefined } });
+    expect(none).toMatchObject({ ok: false });
+    expect(none?.detail).toMatch(/^claim: states no call count; signed blocks: \d+ calls?, /);
+  });
+
   it("disagrees when the chain it signed is not the chain here", async () => {
     const shorter = RUN.entries.filter((e) => !e.includes('"entry_type":"session_end"'));
     const [chain] = claimChecks(RUN.claim, await readChain(shorter), RUN.bundle.blocks);
