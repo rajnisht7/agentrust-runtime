@@ -48,7 +48,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from types import FrameType
 from typing import Any
 
@@ -94,6 +94,13 @@ _AGENT_GRACE = 10.0
 #: The gateway's approvals rules, with the guidance texts (0600; the agent may
 #: read them in the quick tier: they are what it is told on a denial anyway).
 APPROVALS_RULES = "approvals-rules.json"
+#: How a run its caller re-runs was started (the agentrust command line, its
+#: folder, the agent's command): `agentrust rerun` starts it again from this,
+#: once its signed run_start shows the agent's command is the one recorded.
+LAUNCH = "launch.json"
+#: Set by `agentrust rerun` for the command it starts: the run it re-runs and
+#: the new attempt's own rules (JSON), read once by the loop that runs it.
+RERUN_ENV = "AGENTRUST_RERUN"
 #: Who a person is, as the run's blocks name the one running it.
 PERSON = "local-user"
 #: The rules of the run's controls as written (patterns, reasons, the text added
@@ -331,6 +338,8 @@ class RecordedRun:
         continues: Mapping[str, str] | None = None,
         delegate: Mapping[str, str] | None = None,
         restartable: bool = False,
+        relaunch: Sequence[str] | None = None,
+        own_rules: Sequence[str] = (),
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -417,6 +426,8 @@ class RecordedRun:
         self.stopped: str | None = None
         #: The rules a person restarted the run with, once they did.
         self.restart: list[str] | None = None
+        #: A person stopped it from the dashboard (a stop, not a block).
+        self.person_stopped = False
         # A person may restart it from the dashboard: the launcher starts the
         # agent again (asks.RESTARTABLE marks the run so).
         self.restartable = restartable
@@ -444,6 +455,12 @@ class RecordedRun:
         asks.create(directory / asks.ASKS)
         if self.restartable:
             _write(directory / asks.RESTARTABLE, "", 0o600)
+            if command is not None and relaunch is not None:
+                _write(directory / LAUNCH, json.dumps({
+                    "argv": list(relaunch), "cwd": os.getcwd(), "command": list(command),
+                    "rules": list(own_rules)}) + "\n", 0o600)
+                if watch is not None:  # the agent may not change how it is re-run
+                    watch.guard.append((directory / LAUNCH).resolve())
         if watch is not None:
             # The watch holds what breaks a restriction, and keeps the agent off
             # the run's answers (with or without controls).
@@ -601,14 +618,23 @@ class RecordedRun:
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
         for entry in entries:
             restart = entry.get("restart")
-            if isinstance(restart, list) and restart and all(isinstance(r, str) for r in restart):
-                # A person restarts the run with new rules: this run stops, and the
-                # launcher starts the agent again with them (run_start continues).
-                why = "you restarted it with new rules"
+            if isinstance(restart, list) and all(isinstance(r, str) for r in restart):
+                # A person re-runs it: this run stops, and its caller starts the
+                # agent again (run_start continues), with exactly these rules as
+                # the new attempt's own (none: the first attempt's rules).
+                why = "you re-ran it with new rules" if restart else "you re-ran it"
                 self.restart = list(restart)
                 self.stopped = f"{PERSON} stopped the run: {why}"
                 self.notes.append(self.stopped)
                 self.say_stopped(why, PERSON)
+                self.stop_agent()
+                return
+            if entry.get("stop") == "person" and entry.get("by") == PERSON:
+                # A person stopped it from the dashboard: not blocked by a rule.
+                self.person_stopped = True
+                self.stopped = f"{PERSON} stopped the run: you stopped it"
+                self.notes.append(self.stopped)
+                self.say_stopped("you stopped it", PERSON)
                 self.stop_agent()
                 return
             if isinstance(entry.get("stop"), str):
@@ -767,11 +793,33 @@ class RecordedRun:
         for edge in self.edges.values():
             if edge.run_file is not None:
                 edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
+        # Ended: re-run with `agentrust rerun`, no longer from the dashboard.
+        (self.directory / asks.RESTARTABLE).unlink(missing_ok=True)
         (self.directory / "edges" / DELEGATE_FILE).unlink(missing_ok=True)
         try:
             self.bundle, self.report = _assemble(self.directory, self.contract)
         finally:
             self._release_lock()  # the run has its end and its bundle
+
+
+def rerun_request(environ: MutableMapping[str, str] | None = None
+                  ) -> tuple[list[str], dict[str, str] | None]:
+    """What `agentrust rerun` asked of the command it started: the new attempt's
+    own rules and the run it continues, or ([], None). Read once: taken out of
+    the environment, so the agent never sees it."""
+    environ = os.environ if environ is None else environ
+    raw = environ.pop(RERUN_ENV, None)
+    if raw is None:
+        return [], None
+    try:
+        asked = json.loads(raw)
+        rules, run = asked["rules"], asked["run"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RunError(f"{RERUN_ENV} is not what `agentrust rerun` sets") from exc
+    if not isinstance(run, str) or not isinstance(rules, list) \
+            or not all(isinstance(r, str) for r in rules):
+        raise RunError(f"{RERUN_ENV} is not what `agentrust rerun` sets")
+    return list(rules), {"run": run, "by": PERSON}
 
 
 def run_agent(
@@ -793,6 +841,8 @@ def run_agent(
     controls: Controls | None = None,
     continues: Mapping[str, str] | None = None,
     restartable: bool = False,
+    relaunch: Sequence[str] | None = None,
+    own_rules: Sequence[str] = (),
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -805,7 +855,9 @@ def run_agent(
     the person keeps for it (RecordedRun). *continues*, ``{"run", "by"}``: the
     run this one takes over from, which a person restarted with new rules; a
     run a person restarts returns them (RunResult.restart); only a *restartable*
-    run, whose caller starts the agent again, takes a restart."""
+    run, whose caller starts the agent again, takes a restart. *relaunch*, the
+    agentrust command line (after its name) that started it, and *own_rules*,
+    the rules a person re-ran it with, are kept for re-running it again."""
     if not command:
         raise RunError("no agent command given")
     recorded = RecordedRun(template, requester, runs_dir=runs_dir,
@@ -813,7 +865,8 @@ def run_agent(
                            keep_content=keep_content,
                            task=task, name=name, command=command, delegate=delegate,
                            approvals=approvals, watch=watch, controls=controls,
-                           continues=continues, restartable=restartable)
+                           continues=continues, restartable=restartable,
+                           relaunch=relaunch, own_rules=own_rules)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -845,7 +898,8 @@ def run_agent(
             # An edge asks to stop before it answers the agent, so by now every
             # request is written; the watcher may not have read it yet.
             recorded._check_stop()
-            if recorded.stopped is not None and recorded.restart is None:
+            if recorded.stopped is not None and recorded.restart is None \
+                    and not recorded.person_stopped:
                 outcome = "blocked"
         finally:
             recorded.finish(outcome, returned)

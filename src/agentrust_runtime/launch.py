@@ -45,7 +45,7 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
@@ -555,7 +555,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
            out: Any = None) -> int:
     """Run `agentrust <agent> ...`. Returns the agent's exit code, or EXIT_SETUP
     when the run could not be set up."""
-    from agentrust_runtime.run import EXIT_SETUP, Approvals, RunError, run_agent
+    from agentrust_runtime.run import EXIT_SETUP, Approvals, RunError, rerun_request, run_agent
     from agentrust_runtime.watch import Watch, unavailable
 
     environ = os.environ if environ is None else environ
@@ -641,8 +641,11 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
             with contextlib.suppress(OSError):
                 open_browser(signed_in_link(url, f"#run={directory.name}"))
 
-    added: list[str] = []  # rules a person restarted the agent with, so far
-    continues: dict[str, str] | None = None
+    try:  # the rules a person re-ran the agent with (this attempt's own), and the run before
+        added, continues = rerun_request(environ if isinstance(environ, MutableMapping) else None)
+    except RunError as exc:
+        say(str(exc))
+        return EXIT_SETUP
     while True:
         try:
             result = run_agent(
@@ -655,18 +658,19 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 arguments=arguments(profile, options.approvals or rules.explore),
                 watch=new_watch(),
                 controls=controls_file.with_run(rules, added) or None, continues=continues,
-                restartable=True)
+                restartable=True, relaunch=list(argv), own_rules=added)
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP
         for note in result.notes:
             say(note)
-        if not result.restart or result.run_id is None:
+        if result.restart is None or result.run_id is None:
             break
-        added += result.restart
+        added = list(result.restart)  # exactly the new attempt's own (none: the first's)
         continues = {"run": result.run_id, "by": "local-user"}
         restarts += 1
-        say(f"restarting {profile.title} with your new rules: {'; '.join(result.restart)}")
+        say(f"re-running {profile.title}" + (f" with your new rules: {'; '.join(added)}"
+                                              if added else ", with the first attempt's rules"))
     if result.report is not None:
         verification = result.report["verification"]
         say(f"run {verification['classification']}; dashboard: {url}/#run={result.directory.name}")

@@ -60,7 +60,7 @@ def test_a_rule_added_from_the_page_is_applied_and_shown(page: Any, setup: dict[
         menu = page.get_by_test_id("rule-menu")
         sync_api.expect(menu).to_be_visible()
         page.wait_for_timeout(500)  # the menu asked whether the run restarts
-        assert page.get_by_test_id("restart-open").count() == 0  # not the launcher's run
+        assert page.get_by_test_id("restart-open").count() == 1  # `agentrust run` re-runs too
         menu.get_by_test_id("rule-mode").select_option("tool")
         menu.get_by_test_id("rule-text").fill("weather.get")
         menu.get_by_test_id("rule-reason").fill("not after all")

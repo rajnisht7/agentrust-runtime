@@ -38,6 +38,8 @@ line, only ever appended to:
 - ``{"chosen": id, "path": index or null, "by": who, "choice": digest}``: the
   gateway signed the choice (``by`` as for ``closed``; null when declined).
 - ``{"stop": reason, "by": edge}``: an edge asks the wrapper to stop the run.
+  ``{"stop": "person", "by": "local-user"}``: a person stopped it from the
+  dashboard.
 - ``{"authority": "revoke" | "restore", "kind", "name"}`` (or ``"approval"``, a
   digest, for an ``allowance``): a person takes back, or gives back, what the
   agent may do (``AUTHORITY``). Each edge enforcing that kind acts on it. With
@@ -54,10 +56,11 @@ line, only ever appended to:
   ``{"rule_added": block, "line", "nonce"}``, or ``{"rule_refused": nonce,
   "why", "line"}`` for one it does not take. *salt* (base64url) is what its commitments
   are made with, so the person can sign them.
-- ``{"restart": [line, ...]}``: a person stops the run to restart its agent
-  with these rules (as in controls.md, restrict or prefer) added as the new
-  run's own; the wrapper stops this run and the launcher starts the next, whose
-  run_start names this one (``continues``).
+- ``{"restart": [line, ...]}``: a person re-runs it: the wrapper stops this run
+  and its caller (the launcher, or ``agentrust run``) starts the agent again,
+  with exactly these rules (as in controls.md, restrict or prefer) as the new
+  attempt's own; none, the first attempt's rules. Its run_start names this one
+  (``continues``).
 - ``{"held_target": id, "commitment"}``: beside a call the watch held (an ask
   with ``"edge": "watch"``), in a run that pins a person's passkeys, the
   commitment the record makes to its target, which the person's answer signs.
@@ -385,6 +388,17 @@ def _regular(fd: int) -> bool:
     return stat.S_ISREG(os.fstat(fd).st_mode)
 
 
+def takes_rules(directory: pathlib.Path) -> bool:
+    """Whether the run in *directory* had a model gateway, which enforces a run's
+    own rules: only then may it be re-run with new ones."""
+    try:
+        keys = json.loads((directory / "contract.json").read_text(encoding="utf-8")).get(
+            "edge_keys", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(keys, dict) and "model-gateway" in keys
+
+
 def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     """Take a person's reply from a page or a relay, as (HTTP status, JSON body):
     ``{"id", "allow"}``, optionally ``"remember": "action"`` or ``"tool"``
@@ -395,14 +409,26 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     ``{"ways", "path"}`` (a path's number, or null for none) chooses a way;
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
+    if isinstance(body, dict) and body.get("stop") == "person":
+        if set(body) != {"stop"}:
+            return 400, {"error": 'send {"stop": "person"}'}
+        try:
+            append(path, {"stop": "person", "by": "local-user"})
+        except OSError:
+            return 500, {"error": "the stop could not be written"}
+        return 200, {"stop": "person"}
     if isinstance(body, dict) and "restart" in body:
         rules = body["restart"]
-        if (set(body) != {"restart"} or not isinstance(rules, list) or not 1 <= len(rules) <= 32
+        if (set(body) != {"restart"} or not isinstance(rules, list) or len(rules) > 32
                 or not all(isinstance(r, str) and len(r) <= 1024 for r in rules)):
-            return 400, {"error": 'send {"restart": [one to 32 rule lines]}'}
+            return 400, {"error": 'send {"restart": [up to 32 rule lines]} (none: the first '
+                                  "attempt's rules)"}
         if not (path.parent / RESTARTABLE).exists():
-            return 409, {"error": "this run cannot be restarted: only a run `agentrust <agent>` "
-                                  "started is restarted with new rules"}
+            return 409, {"error": "this run cannot be re-run from here: only a live run "
+                                  "`agentrust <agent>` or `agentrust run` started is"}
+        if rules and not takes_rules(path.parent):
+            return 409, {"error": "this run has no model gateway, which enforces a run's rules: "
+                                  "re-run it with the first attempt's rules"}
         try:
             from agentrust_runtime import controls
 

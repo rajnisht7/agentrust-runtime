@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -17,7 +18,7 @@ from agentrust_trace.signals import run_report
 
 from agentrust_runtime import asks
 from agentrust_runtime.watch import Watch
-from agentrust_runtime.run import BUNDLE, EXIT_SETUP, Approvals, RunError, run_agent
+from agentrust_runtime.run import BUNDLE, EXIT_SETUP, Approvals, RunError, rerun_request, run_agent
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -157,6 +158,16 @@ def main(argv: list[str] | None = None) -> int:
                           "(set up in the dashboard); `approvers import` reads JSON on stdin")
     keys.add_argument("words", nargs="*")
 
+    again = sub.add_parser("rerun", help="start an ended run's agent again, as the run's next "
+                           "attempt (the dashboard re-runs a live one)")
+    again.add_argument("run", help="the run: its folder, or its name in --runs-dir")
+    again.add_argument("--rule", action="append", default=[], metavar="LINE",
+                       help="a rule (as in controls.md, restrict or prefer) the new attempt gets "
+                            "as its own; repeatable. None: the first attempt's rules")
+    again.add_argument("--runs-dir", type=pathlib.Path,
+                       help="where to look for the run by name (default: where `agentrust "
+                            "<agent>` keeps its runs)")
+
     check = sub.add_parser("verify", help="verify a run bundle")
     check.add_argument("bundle", type=pathlib.Path)
     check.add_argument("--trusted-requester", type=pathlib.Path, action="append",
@@ -179,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(given)
     try:
         if args.command == "run":
-            return _run(args)
+            return _run(args, given)
+        if args.command == "rerun":
+            return _rerun(args)
         if args.command == "dashboard":
             return _dashboard(args)
         if args.command == "open":
@@ -392,25 +405,101 @@ def _controls(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
+    from agentrust_runtime import controls
+
     agent = args.agent[1:] if args.agent[:1] == ["--"] else args.agent
-    try:
-        template = json.loads(args.contract.read_text(encoding="utf-8"))
-        requester = load_key(args.requester_key.read_text(encoding="utf-8"))
-        result = run_agent(template, requester, agent, runs_dir=args.runs_dir,
-                           model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
-                           keep_content=not args.no_content,
-                           task=args.task, name=args.name,
-                           delegate=_peers(args.delegate), approvals=_approvals(args),
-                           watch=_watch(args))
-    except (OSError, ValueError, RunError) as exc:
+    try:  # the rules a person re-ran the agent with (this attempt's own), and the run before
+        added, continues = rerun_request()
+    except RunError as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
-    for note in result.notes:
-        print(f"agentrust: {note}", file=sys.stderr)
+    while True:  # once, and again each time a person re-runs it from the dashboard
+        try:
+            template = json.loads(args.contract.read_text(encoding="utf-8"))
+            requester = load_key(args.requester_key.read_text(encoding="utf-8"))
+            result = run_agent(template, requester, agent, runs_dir=args.runs_dir,
+                               model_upstream=args.model_upstream, cmcp_config=args.cmcp_config,
+                               keep_content=not args.no_content,
+                               task=args.task, name=args.name,
+                               delegate=_peers(args.delegate), approvals=_approvals(args),
+                               watch=_watch(args),
+                               controls=controls.with_run(controls.Controls(), added) if added
+                               else None,
+                               continues=continues, restartable=True, relaunch=given,
+                               own_rules=added)
+        except (OSError, ValueError, RunError) as exc:
+            print(f"agentrust: {exc}", file=sys.stderr)
+            return EXIT_SETUP
+        for note in result.notes:
+            print(f"agentrust: {note}", file=sys.stderr)
+        if result.restart is None or result.run_id is None:
+            break
+        added = list(result.restart)
+        continues = {"run": result.run_id, "by": "local-user"}
+        print("agentrust: re-running the agent" + (f" with your new rules: {'; '.join(added)}"
+                                                    if added else ""), file=sys.stderr)
     if result.report is not None:
         _summary(result.report, result.bundle)
     return result.exit_code
+
+
+def _rerun(args: argparse.Namespace) -> int:
+    """`agentrust rerun`: start an ended run's agent again, in its folder, with the
+    agentrust command line it was started with, as the run's next attempt; only
+    once its signed run_start shows the agent's command is the one kept."""
+    from agentrust_trace.behavior import block_digest
+    from agentrust_trace.edge import Committer
+
+    from agentrust_runtime import controls
+    from agentrust_runtime.launch import data_dir
+    from agentrust_runtime.run import LAUNCH, RERUN_ENV
+
+    given = pathlib.Path(args.run)
+    directory = given if given.is_dir() else (
+        args.runs_dir or data_dir(os.environ) / "runs") / args.run
+    if (directory / asks.RESTARTABLE).exists():
+        print(f"agentrust: {directory.name} is still running: re-run it from the dashboard, "
+              "or stop it first", file=sys.stderr)
+        return 1
+    try:
+        kept = json.loads((directory / LAUNCH).read_text(encoding="utf-8"))
+        argv, cwd, command = kept["argv"], kept["cwd"], kept["command"]
+        if not (isinstance(argv, list) and all(isinstance(a, str) for a in argv) and argv
+                and isinstance(cwd, str) and isinstance(command, list)):
+            raise ValueError("not a launch record")
+        blocks = json.loads((directory / "bundle.json").read_text(encoding="utf-8"))["blocks"]
+        [start] = [b for b in blocks if b.get("kind") == "run_start" and b.get("edge") == "wrapper"]
+        text = (directory / "commitment.key").read_text(encoding="utf-8").strip()
+        key = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except FileNotFoundError as exc:
+        missing = pathlib.Path(exc.filename or "").name
+        print(f"agentrust: {directory} cannot be re-run: it has no {missing} (only an ended run "
+              "`agentrust <agent>` or `agentrust run` started is)", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"agentrust: {directory} cannot be re-run: {exc}", file=sys.stderr)
+        return 1
+    if Committer(key).json(command) != start.get("body", {}).get("command"):
+        print(f"agentrust: {directory.name} cannot be re-run: its kept command is not the one its "
+              "record signed", file=sys.stderr)
+        return 1
+    try:
+        controls.with_run(controls.Controls(), args.rule)  # each a rule the run takes
+    except ValueError as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return 1
+    if args.rule and not asks.takes_rules(directory):
+        print(f"agentrust: {directory.name} had no model gateway, which enforces a run's rules: "
+              "re-run it without --rule", file=sys.stderr)
+        return 1
+    print(f"agentrust: re-running {directory.name} in {cwd}: agentrust {' '.join(argv)}"
+          + (f", with your rules: {'; '.join(args.rule)}" if args.rule else ""), file=sys.stderr)
+    os.chdir(cwd)
+    # A run's id is its run_start's digest.
+    env = {**os.environ, RERUN_ENV: json.dumps({"run": block_digest(start), "rules": args.rule})}
+    os.execve(sys.executable, [sys.executable, "-m", "agentrust_runtime.cli", *argv], env)
+    return 0  # not reached
 
 
 def _watch(args: argparse.Namespace) -> Watch | None:

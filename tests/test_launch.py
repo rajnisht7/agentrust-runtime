@@ -844,7 +844,7 @@ def test_a_person_restarts_the_agent_with_new_rules(home, upstream):
     code, said = _run({**home, "ANTHROPIC_BASE_URL": upstream}, "--no-open", *AGENT,
                       plan=plan)
     assert code == 0, said
-    assert "restarting" in said and "say the date too" in said
+    assert "re-running" in said and "say the date too" in said
     first, second = sorted(runs.iterdir())
     old = json.loads((first / "bundle.json").read_text())
     new = json.loads((second / "bundle.json").read_text())
@@ -859,3 +859,68 @@ def test_a_person_restarts_the_agent_with_new_rules(home, upstream):
     # The old run stopped because you restarted it, and was not counted as blocked.
     assert old["blocks"][-1]["body"]["outcome"] != "blocked"
     assert [b["kind"] for b in new["blocks"]].count("model_call") == 2  # all of its plan
+
+
+def test_a_re_run_gets_exactly_its_own_rules_and_a_stop_ends_it(home, upstream):
+    """Re-run with new rules, then again with none: the third attempt has the
+    first attempt's rules (none of the second's); each names the one before.
+    Kept for `agentrust rerun`: how each was started. Then a person's stop ends
+    a run, not blocked, and nothing starts again."""
+    import threading
+    import time
+
+    from agentrust_runtime import asks
+    from agentrust_runtime.run import LAUNCH
+
+    runs = launch.data_dir(home) / "runs"
+    said_to: list[str] = []
+
+    def answer() -> None:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and len(said_to) < 2:
+            for gateway in (sorted(runs.glob("*/blocks/model-gateway.jsonl"))
+                            if runs.exists() else []):
+                run = gateway.parent.parent
+                if run.name in said_to or '"model_call"' not in gateway.read_text():
+                    continue
+                asks.reply(run / asks.ASKS,
+                           {"restart": ["prefer: be brief"] if not said_to else []})
+                said_to.append(run.name)
+            time.sleep(0.1)
+
+    threading.Thread(target=answer, daemon=True).start()
+    plan = [["model", "fake-text"], ["sleep", 4], ["model", "fake-text"]]
+    code, said = _run({**home, "ANTHROPIC_BASE_URL": upstream}, "--no-open", *AGENT, plan=plan)
+    assert code == 0, said
+    assert "with the first attempt's rules" in said
+    first, second, third = sorted(runs.iterdir())
+    bundles = [json.loads((r / "bundle.json").read_text()) for r in (first, second, third)]
+    from agentrust_trace.behavior import block_digest
+
+    starts = [next(b for b in x["blocks"] if b["kind"] == "run_start") for x in bundles]
+    assert starts[1]["body"]["continues"]["run"] == block_digest(starts[0])
+    assert starts[2]["body"]["continues"]["run"] == block_digest(starts[1])
+    assert json.loads((second / "controls.json").read_text())["run_prefer"] == ["be brief"]
+    assert not (third / "controls.json").exists() or \
+        not json.loads((third / "controls.json").read_text()).get("run_prefer")
+    for run in (first, second, third):  # how each was started, for `agentrust rerun`
+        kept = json.loads((run / LAUNCH).read_text())
+        assert kept["argv"][-len(AGENT):] == AGENT and kept["command"] == AGENT
+        assert not (run / asks.RESTARTABLE).exists()  # ended: not re-run from the page
+
+    def stop() -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            fresh = [r for r in sorted(runs.iterdir()) if r not in (first, second, third)]
+            gateway = fresh[0] / "blocks" / "model-gateway.jsonl" if fresh else None
+            if gateway is not None and gateway.exists() and '"model_call"' in gateway.read_text():
+                asks.reply(fresh[0] / asks.ASKS, {"stop": "person"})
+                return
+            time.sleep(0.1)
+
+    threading.Thread(target=stop, daemon=True).start()
+    code, said = _run({**home, "ANTHROPIC_BASE_URL": upstream}, "--no-open", *AGENT, plan=plan)
+    assert "you stopped it" in said and "re-running" not in said
+    [stopped] = [r for r in sorted(runs.iterdir()) if r not in (first, second, third)]
+    end = json.loads((stopped / "bundle.json").read_text())["blocks"][-1]
+    assert end["kind"] == "run_end" and end["body"]["outcome"] != "blocked"

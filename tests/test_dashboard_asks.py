@@ -304,14 +304,34 @@ def test_a_restart_names_rules_the_run_takes(tmp_path):
     path = tmp_path / asks.ASKS
     asks.create(path)
     status, said = asks.reply(path, {"restart": ["prefer: be brief"]})
-    assert status == 409 and "cannot be restarted" in said["error"]  # not the launcher's
+    assert status == 409 and "cannot be re-run" in said["error"]  # not a live run's caller
     (tmp_path / asks.RESTARTABLE).touch()
+    # Rules only for a run with the model gateway that enforces them.
+    status, said = asks.reply(path, {"restart": ["prefer: be brief"]})
+    assert status == 409 and "no model gateway" in said["error"]
+    (tmp_path / "contract.json").write_text(json.dumps({"edge_keys": {"model-gateway": {}}}))
     assert asks.reply(path, {"restart": ["prefer: be brief", "restrict tool rm"]}) == (
         200, {"restart": 2})
     assert asks.read(path)[0] == [{"restart": ["prefer: be brief", "restrict tool rm"]}]
-    for bad in ({"restart": []}, {"restart": ["limit 2"]}, {"restart": [5]},
+    for bad in ({"restart": ["limit 2"]}, {"restart": [5]},
                 {"restart": ["prefer: x"], "other": 1}, {"restart": "prefer: x"},
                 {"restart": ["prefer: x"] * 33}):
         status, said = asks.reply(path, bad)
         assert status == 400, bad
     assert len(asks.read(path)[0]) == 1  # nothing else written
+    # No rules: re-run with the first attempt's rules.
+    assert asks.reply(path, {"restart": []}) == (200, {"restart": 0})
+    assert asks.read(path)[0][-1] == {"restart": []}
+
+
+def test_a_person_stops_the_run(tmp_path):
+    from agentrust_runtime import asks
+
+    path = tmp_path / asks.ASKS
+    asks.create(path)
+    assert asks.reply(path, {"stop": "person"}) == (200, {"stop": "person"})
+    assert asks.read(path)[0] == [{"stop": "person", "by": "local-user"}]
+    # Only that: no other reason, no other member, and not said by someone else.
+    for bad in ({"stop": "person", "by": "cmcp"}, {"stop": "deny_limit"}):
+        assert asks.reply(path, bad)[0] == 400, bad
+    assert len(asks.read(path)[0]) == 1

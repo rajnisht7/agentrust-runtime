@@ -40,6 +40,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import shlex
 import os
 import pathlib
 import re
@@ -803,6 +804,21 @@ def _controls(kept: Any) -> dict[str, Any] | None:
     }
 
 
+def _rerun_facts(directory: pathlib.Path) -> dict[str, Any] | None:
+    """How a run is re-run, for the page: the rules its attempt was started with
+    (to edit for the next), whether it takes rules, and, once ended, the command
+    that re-runs it. None for a run that cannot be re-run (no launch record)."""
+    try:
+        kept = json.loads((directory / "launch.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    own = kept.get("rules") if isinstance(kept, dict) else None
+    return {"rules": [r for r in own if isinstance(r, str)] if isinstance(own, list) else [],
+            "takes_rules": asks.takes_rules(directory),
+            **({"command": f"agentrust rerun {shlex.quote(str(directory))}"}
+               if (directory / "bundle.json").exists() else {})}
+
+
 class SignIn:
     """The sign-in codes not yet spent, and the sessions they bought (as
     digests), for one dashboard process: a restart signs every browser out."""
@@ -1259,8 +1275,10 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
             rules = (await asyncio.to_thread(asks.rule_results, directory / asks.ASKS)
                      if directory is not None and (directory / asks.ASKS).exists() else [])
             restartable = directory is not None and (directory / asks.RESTARTABLE).exists()
+            again = await asyncio.to_thread(_rerun_facts, directory) if directory else None
             return JSONResponse({"asks": waiting, "ways": ways, "rules": rules,
                                  "restartable": restartable,
+                                 **({"rerun": again} if again else {}),
                                  **({"signing": signing} if signing else {})})
         if (no := refused(request, "answer")) is not None:
             return no
