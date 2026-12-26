@@ -620,6 +620,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
 
     guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem",
              config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE,
+             config_dir(environ) / "trusted-requesters.json",
              *runs_ledger.guarded(runs, config_dir(environ), environ)]
     book, why = runs_ledger.for_runs(runs, config_dir(environ), environ)
     if why:

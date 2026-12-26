@@ -273,7 +273,7 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
     kept = [p.resolve() for p in ledger.guarded(launch.data_dir(home) / "runs",
                                                 launch.config_dir(home), home)]
     assert watch.guard == [config / "controls.md", config / "requester.pem", config / "hosts.json",
-                           config / "approvers.json", *kept]
+                           config / "approvers.json", config / "trusted-requesters.json", *kept]
     # Nor use the dashboard's SSH connections to servers.
     assert watch.closed_paths == [str(launch.ssh_folder(home).resolve())]
 

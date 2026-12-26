@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { originOf, originWords, trustRequester, type Origin, type Requesters } from "./origin";
 import { ScanReport } from "./ScanReport";
 import { RerunMenu, StopButton } from "./RunControls";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
@@ -176,6 +177,31 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
   const [rerunOpen, setRerunOpen] = useState(false);
   const [scanOpen, setScanOpen] = useState(false);
+  // Who started the run: its requester key, against this user's own and trusted ones.
+  const [requestersAt, setRequestersAt] = useState(0);
+  const [requesters, setRequesters] = useState<Requesters | null>(null);
+  useEffect(() => {
+    if (!served) return;
+    let current = true;
+    void fetch("api/requesters", { cache: "no-store" })
+      .then((r) => (r.ok ? (r.json() as Promise<Requesters>) : null))
+      .then((got) => current && setRequesters(got))
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [served, requestersAt]);
+  const [origin, setOrigin] = useState<Origin | null>(null);
+  const scanned = verified?.scan ?? null;
+  const contractSigned = scanned !== null
+    && !scanned.codes.some((c) => c === "contract_signature_invalid" || c === "contract_schema_invalid");
+  useEffect(() => {
+    let current = true;
+    void originOf(run.contract, contractSigned, requesters).then((o) => current && setOrigin(o));
+    return () => {
+      current = false;
+    };
+  }, [run.contract, contractSigned, requesters]);
   const answering = async (id: string, sent: Promise<string | null>, done?: string) => {
     setBusy((b) => new Set(b).add(id));
     const problem = await sent;
@@ -490,6 +516,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           <div className="min-w-0 flex-1">
             <RunTitle run={run} names={names} label={label} served={served}
                       outcome={outcomeOf(analysis.blocks)} />
+            <OriginLine origin={origin} served={served} onTrusted={() => setRequestersAt((n) => n + 1)} />
           </div>
           <StatusBox status={analysis.status} coverage={analysis.coverage} onClick={() => setTab("incidents")} quiet={quiet} />
         </div>
@@ -750,7 +777,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
                                 onClose={() => setRulesOpen(null)} />}
       {scanOpen && (
-        <ScanReport run={run.name} scan={analysis.scan} served={served}
+        <ScanReport run={run.name} scan={analysis.scan} served={served} origin={origin}
                     kept={available && kept.any ? { matched: kept.values.size, rejected: kept.rejected } : null}
                     digests={analysis.digests} onOpenStep={setSelected} onClose={() => setScanOpen(false)} />)}
       {agentsOpen && verified && (
@@ -944,6 +971,39 @@ export function outcomeOf(blocks: readonly Block[]): string | null {
 
 /** The run's title and where it comes from, with the directory name; when
  * served, a rename that sets the owner's label (never the signed record). */
+/** Who started the run, under its title: and, for a requester not yet trusted, a
+ * way to trust it (a run made up elsewhere would be signed by such a key too). */
+function OriginLine({ origin, served, onTrusted }: { origin: Origin | null; served: boolean; onTrusted: () => void }) {
+  const [naming, setNaming] = useState(false);
+  const [name, setName] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  if (!origin) return null;
+  const tone = origin.kind === "you" || origin.kind === "trusted" ? "text-emerald-700 dark:text-emerald-400"
+    : "text-amber-800 dark:text-amber-300";
+  return (
+    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]" data-testid="run-origin" data-kind={origin.kind}>
+      <span className={tone}>{originWords(origin)}</span>
+      {origin.kind === "untrusted" && served && origin.key && !naming && (
+        <button type="button" onClick={() => setNaming(true)} data-testid="origin-trust"
+                className="text-violet-700 underline decoration-dotted dark:text-violet-300">Trust this requester…</button>)}
+      {naming && origin.key && (
+        <span className="flex items-center gap-1">
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} placeholder="who it is"
+                 aria-label="The requester's name" data-testid="origin-name"
+                 className="rounded border border-neutral-300 bg-transparent px-1 dark:border-neutral-700" />
+          <button type="button" disabled={!name.trim()} data-testid="origin-trust-send"
+                  onClick={() => void trustRequester(origin.key as Record<string, unknown>, name).then((no) => {
+                    setProblem(no);
+                    if (!no) { setNaming(false); onTrusted(); }
+                  })}
+                  className="rounded bg-violet-700 px-2 text-white disabled:opacity-40">Trust</button>
+          <button type="button" onClick={() => setNaming(false)} className="text-neutral-500">Cancel</button>
+        </span>)}
+      {problem && <span className="text-red-700 dark:text-red-400">{problem}</span>}
+    </div>
+  );
+}
+
 function RunTitle({ run, names, label, served, outcome }: {
   run: RunData; names: Names; label: string | null; served: boolean; outcome: string | null;
 }) {

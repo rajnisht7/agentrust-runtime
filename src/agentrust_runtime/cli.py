@@ -247,11 +247,13 @@ def _dashboard(args: argparse.Namespace) -> int:
 
     path = args.controls or launch.config_dir(os.environ) / controls.FILE
     from agentrust_runtime import approvers as passkeys
+    from agentrust_runtime import requesters
 
     app = create_app(args.runs_dir, controls=path, sign_in=sign_in,
                      hosts=launch.config_dir(os.environ) / servers.HOSTS_FILE,
                      ssh_folder=launch.ssh_folder(os.environ),
-                     approvers=launch.config_dir(os.environ) / passkeys.FILE)
+                     approvers=launch.config_dir(os.environ) / passkeys.FILE,
+                     requesters=launch.config_dir(os.environ) / requesters.FILE)
     # Stopping, the page's open event streams end after 2 seconds: else a stopped
     # dashboard would wait on them, not listening and never gone.
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning",
@@ -540,6 +542,7 @@ def _watch(args: argparse.Namespace) -> Watch | None:
 
     return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
                                             args.requester_key.resolve(),
+                                            config / "trusted-requesters.json",
                                             *runs_ledger.guarded(args.runs_dir.resolve(), config)],
                  closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 

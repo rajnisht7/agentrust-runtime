@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { checkRun, scanContractedRun, type RunInLedger } from "@agentrust-io/trust-record-verify";
 import { examineLedger, keptHere, ledgerWords, type LedgerView, type ServedLedger } from "./ledger";
+import { originWords, type Origin } from "./origin";
 import type { Scan } from "./model";
 import { agreement, findingWords, verdictWords, type ServiceScan } from "./scan";
 
@@ -14,8 +15,10 @@ const TONE = {
   bad: "border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200",
 };
 
-export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClose }: {
+export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClose, origin = null }: {
   run: string;
+  /** Who started it (its requester key, against this user's own and trusted ones). */
+  origin?: Origin | null;
   /** This page's scan of the run as it shows it (TypeScript). */
   scan: Scan | null;
   served: boolean;
@@ -147,6 +150,14 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
             </li>)}
         </ul>
 
+        {origin && (
+          <>
+            <h3 className="mb-1 mt-4 font-semibold">Who started it</h3>
+            <p data-testid="scan-origin" data-kind={origin.kind}
+               className={origin.kind === "you" || origin.kind === "trusted" ? "text-neutral-700 dark:text-neutral-300"
+                 : "font-semibold text-amber-800 dark:text-amber-300"}>{originWords(origin)}.</p>
+          </>
+        )}
         {ledger && (
           <>
             <h3 className="mb-1 mt-4 font-semibold">This machine's run ledger</h3>
@@ -169,8 +180,9 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
         <h3 className="mb-1 mt-4 font-semibold">What this shows</h3>
         <p className="text-neutral-600 dark:text-neutral-400">
           Every block is checked against the key the contract pins for its edge, and every link between blocks: an edited,
-          removed, added or reordered block is found, and where. It does not show who started the run or that no run was
-          deleted, beyond what this machine's ledger and this browser's memory of it show; and a page served by a
+          removed, added or reordered block is found, and where. Who started it is as sure as the requester keys you trust
+          are kept from others; that no run was deleted, as this machine's ledger and this browser's memory of it show;
+          only a TPM proves a run was recorded by genuine AgenTrust. A page served by a
           tampered dashboard could say anything, so check important runs with
           <code className="mx-1">agentrust verify</code>, installed separately.
         </p>

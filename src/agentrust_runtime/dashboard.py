@@ -982,7 +982,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                poll: float = POLL_SECONDS, controls: pathlib.Path | None = None,
                sign_in: SignIn | None = None, hosts: pathlib.Path | None = None,
                ssh_folder: pathlib.Path | None = None,
-               approvers: pathlib.Path | None = None) -> Starlette:
+               approvers: pathlib.Path | None = None,
+               requesters: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
     (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
@@ -1026,6 +1027,43 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         return JSONResponse(await all_summaries())
 
     approving = threading.Lock()
+
+    async def requesters_file(request: Request) -> Response:
+        """GET: who may be said to have started a run here: this machine's
+        requester key (``own``, public) and the requesters this user trusts.
+        POST ``{"add": {"key", "name"}}`` or ``{"remove": kid}``: from the page,
+        signed in, only (a requester trusted by mistake makes runs look yours)."""
+        from agentrust_runtime import requesters as trust
+
+        if requesters is None:
+            return JSONResponse({"own": None, "trusted": [], "available": False},
+                                headers={"cache-control": "no-store"})
+        if request.method == "GET":
+            try:
+                found = await asyncio.to_thread(trust.load, requesters)
+            except trust.RequestersError as exc:
+                return JSONResponse({"error": str(exc)}, 500)
+            mine = await asyncio.to_thread(trust.own, requesters.parent)
+            return JSONResponse({"own": mine, "trusted": found, "available": True},
+                                headers={"cache-control": "no-store"})
+        if (no := refused(request, "change who you trust")) is not None:
+            return no
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or len(body) != 1 or not (
+                isinstance(body.get("add"), dict) or isinstance(body.get("remove"), str)):
+            return JSONResponse({"error": 'send {"add": {key, name}} or {"remove": kid}'}, 400)
+        try:
+            if "add" in body:
+                found = await asyncio.to_thread(trust.add, requesters, body["add"].get("key"),
+                                                body["add"].get("name"))
+            else:
+                found = await asyncio.to_thread(trust.remove, requesters, body["remove"])
+        except trust.RequestersError as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        return JSONResponse({"trusted": found})
 
     async def passkeys_file(request: Request) -> Response:
         """GET: your passkeys (their names and credential ids). POST ``{"add":
@@ -1499,6 +1537,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/hosts", list_hosts),
         Route("/api/search", search_runs),
         Route("/api/approvers", passkeys_file, methods=["GET", "POST"]),
+        Route("/api/requesters", requesters_file, methods=["GET", "POST"]),
     ]
 
     class Proxy:
