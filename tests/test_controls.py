@@ -466,3 +466,23 @@ def test_a_bad_run_rule_stops_the_run(rule: str, says: str) -> None:
         controls.with_run(controls.Controls(), ["prefer: fine", rule])
     assert says in str(caught.value) and "this run's rules (--rule)" in str(caught.value)
     assert "rule 2" in str(caught.value)
+
+
+def test_a_protected_place_is_allowed_by_its_path_only():
+    from agentrust_runtime import controls
+
+    got = controls.for_agent("## All agents\n- allow path `~/.config/google-chrome/*`: "
+                             "it drives the browser\n## claude\n- allow path `~/snap/firefox/*`\n",
+                             "claude")
+    assert [(r.kind, r.pattern, r.reason) for r in got.allow] == [
+        ("path", "~/.config/google-chrome/*", "it drives the browser"),
+        ("path", "~/snap/firefox/*", None)]
+    assert bool(got)
+    sections, problems = controls.parse("## All agents\n- allow tool WebSearch\n- allow\n")
+    assert [p.line for p in problems] == [2, 3]
+    assert all("only a path can be allowed" in p.message for p in problems)
+    # Not a rule a run may give itself: allowing is the file's to say.
+    import pytest
+
+    with pytest.raises(controls.ControlsError, match="allow are set in the file"):
+        controls.with_run(controls.Controls(), ["allow path `~/.mozilla/*`"])

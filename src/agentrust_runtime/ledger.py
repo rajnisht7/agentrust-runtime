@@ -147,8 +147,9 @@ def for_runs(runs_dir: pathlib.Path, config: pathlib.Path,
         return None, f"the run ledger cannot be written: {exc}"
 
 
-def guarded(runs_dir: pathlib.Path, config: pathlib.Path,
-            environ: Mapping[str, str] | None = None) -> list[pathlib.Path]:
-    """What a watched agent may not change: the ledger, its public key, its key."""
+def guarded(runs_dir: pathlib.Path, environ: Mapping[str, str] | None = None
+            ) -> list[pathlib.Path]:
+    """What a watched agent may not change: the ledger and its public key. (Its
+    key, ``config / KEY``, it may not even read.)"""
     at = location(runs_dir, environ)
-    return [at / FILE, at / PUBLIC, config / KEY]
+    return [at / FILE, at / PUBLIC]

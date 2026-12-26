@@ -541,9 +541,10 @@ def _watch(args: argparse.Namespace) -> Watch | None:
     from agentrust_runtime import ledger as runs_ledger
 
     return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
-                                            args.requester_key.resolve(),
                                             config / "trusted-requesters.json",
-                                            *runs_ledger.guarded(args.runs_dir.resolve(), config)],
+                                            *runs_ledger.guarded(args.runs_dir.resolve())],
+                 # Keys it may not even read: with them it could sign runs as you.
+                 secrets=[args.requester_key.resolve(), config / runs_ledger.KEY],
                  closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 
 

@@ -255,10 +255,11 @@ def test_a_held_action_is_allowed_from_the_list(page: Any, setup: dict[str, Any]
         # The watch's batches fold into one line, which opens on a click.
         machine = listed.get_by_test_id("list-machine").first
         sync_api.expect(machine).to_contain_text("batches")
+        # (A live run: a batch that came after the fold may be shown on its own.)
         inside = listed.get_by_test_id("list-block").filter(has_text="on the machine")
-        assert inside.count() == 0
+        before = inside.count()
         machine.click()
-        assert inside.count() >= 2
+        assert inside.count() >= before + 2
         machine.click()
         sync_api.expect(inside).to_have_count(0)
         # Filtered to the machine, each batch is listed on its own.

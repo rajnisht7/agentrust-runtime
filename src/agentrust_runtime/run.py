@@ -319,9 +319,14 @@ def _with_controls(
         signed["explore"] = True
     if controls.locked:
         signed["locked"] = True
+    if controls.allow:  # a protected place this run may use: signed, its pattern committed
+        signed["allow"] = [{"kind": "path", "commitment": task_commitment(r.pattern, salt)}
+                           for r in controls.allow]
+    allowed = [{"kind": "path", "pattern": r.pattern, "reason": r.reason} for r in controls.allow]
     rules = {"restrict": written, "limit": controls.limit, "explore": controls.explore,
              "instructions": text, "cwd": cwd, "locked": controls.locked}
     kept = {"salt": _b64(salt), "restrict": written, "instructions": text,
+            **({"allow": allowed} if allowed else {}),
             **({"run_prefer": list(controls.run_prefer)} if controls.run_prefer else {})}
     return {**template, "controls": signed}, rules, kept
 
@@ -480,6 +485,8 @@ class RecordedRun:
             # the run's answers (with or without controls).
             from agentrust_runtime.model_gateway.restrict import Restriction
 
+            # The protected places (browser profiles) the controls let the agent use.
+            watch.allow(r.pattern for r in (controls.allow if controls else ()))
             watch.govern(((n, r.kind, r.pattern, Restriction(r.kind, r.pattern, r.reason).words())
                           for n, r in enumerate(controls.restrict if controls else ())),
                          directory / asks.ASKS,

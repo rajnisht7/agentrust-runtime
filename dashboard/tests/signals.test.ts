@@ -3,7 +3,7 @@ import { PLAIN_SIGNALS, plainGroups, plainReason } from "../src/signals";
 
 /** Every signal trace-spec's verifiers report (agentrust_trace.signals.SEVERITY). */
 const TRACE_SIGNALS = [
-  "out_of_scope.tool", "out_of_scope.model", "off_plan", "first_touch.tool", "first_touch.model", "loop", "failure_streak", "outcome_unknown", "budget", "baseline", "silence", "heartbeat_missed", "edge_stopped", "agent_failed", "model_error", "approval_missing", "approval_invalid", "approval_denied", "unapproved_action", "continuation_invalid", "exploration_invalid", "path_chosen", "handover_mismatch", "handover_exceeds", "revoked_used", "authority_invalid", "stopped_used", "limit_exceeded", "watch_missing", "private_read", "outside_change", "network_out", "unapproved_program", "program_unlinked", "action_not_seen", "restricted_used", "preferences_not_sent", "controls_tampered", "restriction_allowed",
+  "out_of_scope.tool", "out_of_scope.model", "off_plan", "first_touch.tool", "first_touch.model", "loop", "failure_streak", "outcome_unknown", "budget", "baseline", "silence", "heartbeat_missed", "edge_stopped", "agent_failed", "model_error", "approval_missing", "approval_invalid", "approval_denied", "unapproved_action", "continuation_invalid", "exploration_invalid", "path_chosen", "handover_mismatch", "handover_exceeds", "revoked_used", "authority_invalid", "stopped_used", "limit_exceeded", "watch_missing", "private_read", "outside_change", "network_out", "unapproved_program", "program_unlinked", "action_not_seen", "restricted_used", "preferences_not_sent", "controls_tampered", "protected_refused", "restriction_allowed",
 ];
 
 group("signals in plain words", () => {

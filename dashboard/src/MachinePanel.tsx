@@ -60,6 +60,7 @@ const FLAG_WORD: Record<string, string> = {
   private_read: "private read", outside_change: "change outside the work folder",
   network_out: "on the internet",
   controls_tampered: "a change to the run's controls",
+  protected_refused: "a protected place (a key, a browser profile), refused",
   restriction_allowed: "broke a rule, and was allowed",
   unapproved_program: "no approved action asked for this",
   program_unlinked: "no action's command matches (one could not be read)",

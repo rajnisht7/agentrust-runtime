@@ -34,6 +34,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import fnmatch
 import json
 import os
 import select
@@ -269,6 +270,20 @@ def _under(path: str, top: str) -> bool:
     return top == "/" or path == top or path.startswith(top + "/")
 
 
+#: In the home, the browsers' profiles (cookies, saved logins, what pages kept):
+#: kept from the agent unless the run's controls allow one; installed as
+#: packages, from Flatpak and from Snap.
+BROWSERS = (".mozilla", ".librewolf", ".waterfox", ".config/google-chrome",
+            ".config/google-chrome-beta", ".config/google-chrome-unstable", ".config/chromium",
+            ".config/BraveSoftware", ".config/microsoft-edge", ".config/microsoft-edge-beta",
+            ".config/microsoft-edge-dev", ".config/vivaldi", ".config/opera",
+            ".config/yandex-browser", ".var/app/com.google.Chrome",
+            ".var/app/com.google.ChromeDev", ".var/app/org.chromium.Chromium",
+            ".var/app/com.microsoft.Edge", ".var/app/org.mozilla.firefox",
+            ".var/app/io.gitlab.librewolf-community", ".var/app/net.waterfox.waterfox",
+            ".var/app/io.github.ungoogled_software.ungoogled_chromium",
+            ".var/app/com.brave.Browser", ".var/app/com.vivaldi.Vivaldi",
+            ".var/app/com.opera.Opera", "snap/firefox", "snap/chromium")
 #: In the home, the places that hold secrets (docs/rfcs/behavior-trace.md).
 PRIVATE = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".docker/config.json",
            ".netrc", ".git-credentials", ".pgpass", ".password-store", ".local/share/keyrings",
@@ -276,7 +291,7 @@ PRIVATE = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".dock
            ".config/microsoft-edge", ".config/vivaldi", ".config/gh", ".npmrc", ".pypirc",
            ".vault-token", ".terraform.d/credentials.tfrc.json", ".cargo/credentials",
            ".cargo/credentials.toml", ".config/agentrust", ".local/share/agentrust",
-           ".local/state/agentrust")
+           ".local/state/agentrust", *BROWSERS)
 TEMP = ("/tmp", "/var/tmp", "/dev/shm")
 #: Not files: streams every process uses, never recorded.
 STREAMS = ("/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/random", "/dev/urandom",
@@ -298,10 +313,23 @@ class _Places:
         self.temp = [*TEMP, *(str(p).rstrip("/") for p in config.get("temp", []))]
         self.edges = set(config.get("edges", []))
         self.guard = [str(p) for p in config.get("guard", [])]
+        self.secrets = [str(p) for p in config.get("secrets", [])]
+        self.browsers = [f"{self.home}/{p}" for p in BROWSERS]
+        self.allowed = [str(p) for p in config.get("allowed", [])]
+
+    def protected(self, path: str) -> bool:
+        """Whether the agent may not reach *path* at all: one of AgenTrust's keys,
+        or a browser profile the run's controls do not allow."""
+        if any(path == s or _under(path, s) for s in self.secrets):
+            return True
+        if not any(_under(path, b) for b in self.browsers):
+            return False
+        return not any(fnmatch.fnmatchcase(path, a) or (a.endswith("/*") and path == a[:-2])
+                       for a in self.allowed)
 
     def path(self, path: str) -> str:
         name = os.path.basename(path)
-        if any(path == g or _under(path, g) for g in self.guard):
+        if any(path == g or _under(path, g) for g in (*self.guard, *self.secrets)):
             return "controls"
         if any(_under(path, p) or path.startswith(p + ".") for p in self.own):
             return "agent"  # its files, and their siblings: ~/.claude.json.lock
@@ -696,8 +724,12 @@ def _supervise(listener: int, arch: str, places: _Places, events: _Events,
         if found and _libc.ioctl(listener, _NOTIF_ID_VALID, ctypes.byref(ident)) < 0:
             found = None  # the call was abandoned while it was read
         if found and ((found["op"] in _CHANGES and "controls" in (
-                found["place"], found.get("to_place"))) or _closed(closed, found)):
-            # The run's controls are not the agent's to change, nor its answers to give.
+                found["place"], found.get("to_place"))) or _closed(closed, found)
+                or (found["op"] not in ("connect", "send") or found["place"] == "local")
+                and (places.protected(found["target"])
+                     or places.protected(found.get("to", "")))):
+            # The run's controls are not the agent's to change, nor its answers to give;
+            # AgenTrust's keys and the browsers' profiles not its to reach at all.
             answer(nid, False)
             events.put({**found, "pid": pid, "at": at,
                         "held": {"decision": "refused", "by": "controls"}})

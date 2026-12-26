@@ -595,3 +595,70 @@ def test_a_rename_onto_a_restricted_path_is_held(place, tmp_path):
     assert (place["work"] / "notes.txt").exists()
     [held] = [e for e in _entries(result) if e["op"] == "rename"]
     assert held["held"] == {"decision": "refused", "by": "timeout", "rule": 0}
+
+
+PROTECTED = """
+    import os, pathlib
+    home = pathlib.Path(os.path.expanduser("~"))
+    said = []
+    chrome = home / ".config/google-chrome/Default/Cookies"
+    flatpak = home / ".var/app/org.mozilla.firefox/x"
+    for name, act in (("key", lambda: (home / "keys" / "requester.pem").read_text()),
+                      ("cookies", lambda: chrome.read_bytes()),
+                      ("flatpak", lambda: flatpak.write_text("x")),
+                      ("notes", lambda: pathlib.Path("notes.txt").read_text())):
+        try:
+            act()
+            said.append(f"{name}:ok")
+        except PermissionError:
+            said.append(f"{name}:refused")
+    pathlib.Path("result.txt").write_text(" ".join(said))
+"""
+
+
+def _browsers(home: pathlib.Path) -> None:
+    (home / "keys").mkdir()
+    (home / "keys" / "requester.pem").write_text("-----BEGIN PRIVATE KEY-----")
+    (home / ".config" / "google-chrome" / "Default").mkdir(parents=True)
+    (home / ".config" / "google-chrome" / "Default" / "Cookies").write_bytes(b"cookies")
+    (home / ".var" / "app" / "org.mozilla.firefox").mkdir(parents=True)
+
+
+def test_keys_and_browser_profiles_are_kept_from_the_agent(place, tmp_path):
+    """AgenTrust's keys it may not even read, and no browser profile (packaged or
+    Flatpak) may it read or change: each refused, said as protected_refused; its
+    own work it reads as before."""
+    from agentrust_runtime import controls
+
+    _browsers(place["home"])
+    result = run_agent(TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, PROTECTED),
+                       runs_dir=place["runs"], model_upstream="http://127.0.0.1:9",
+                       watch=Watch(place["work"],
+                                   secrets=[place["home"] / "keys" / "requester.pem"]),
+                       controls=controls.for_agent("## All agents\n- limit 3\n", "x"))
+    assert (place["work"] / "result.txt").read_text() == (
+        "key:refused cookies:refused flatpak:refused notes:ok")
+    refused = sorted((f["op"], f["place"]) for f in _signals(result)["protected_refused"])
+    assert refused == [("create", "private"), ("read", "controls"), ("read", "private")]
+    assert "private_read" not in _signals(result)  # what was refused did not happen
+
+
+def test_the_controls_may_allow_one_browser_profile(place, tmp_path):
+    """allow path names a profile the agent may use (an agent that drives your
+    browser): that one is reached; the others, and the keys, still are not. The
+    contract signs the allowance, its pattern committed."""
+    from agentrust_runtime import controls
+
+    _browsers(place["home"])
+    rules = "## All agents\n- allow path `~/.config/google-chrome/*`: it drives the browser\n"
+    result = run_agent(TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, PROTECTED),
+                       runs_dir=place["runs"], model_upstream="http://127.0.0.1:9",
+                       watch=Watch(place["work"],
+                                   secrets=[place["home"] / "keys" / "requester.pem"]),
+                       controls=controls.for_agent(rules, "x"))
+    assert (place["work"] / "result.txt").read_text() == (
+        "key:refused cookies:ok flatpak:refused notes:ok")
+    contract = json.loads(result.bundle.read_text())["contract"]
+    [allowed] = contract["controls"]["allow"]
+    assert allowed["kind"] == "path" and allowed["commitment"].startswith("sha256:")
+    assert result.report["verification"]["classification"] == "verified"

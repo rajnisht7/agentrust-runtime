@@ -114,20 +114,26 @@ class Watch:
     def __init__(self, area: pathlib.Path, own: Iterable[pathlib.Path] = (),
                  guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS,
                  closed_ports: Iterable[int] = (),
-                 closed_paths: Iterable[pathlib.Path] = ()) -> None:
+                 closed_paths: Iterable[pathlib.Path] = (),
+                 secrets: Iterable[pathlib.Path] = ()) -> None:
         """*area*, the work folder; *own*, the agent's own files; *guard*, the
         run's controls (its rules file, the requester's key), which the agent may
         not change; *hold_seconds*, how long a call that breaks a restriction
         waits for a person (govern); *closed_ports*, ports on this machine the
         agent may not connect to (the dashboard's); *closed_paths*, places whose
         Unix sockets it may not connect to (the dashboard's SSH connections to
-        servers). It may never ask a dashboard for a sign-in code (DASHBOARD_CODES)."""
+        servers). It may never ask a dashboard for a sign-in code (DASHBOARD_CODES).
+        *secrets*, AgenTrust's keys (the requester's, the run ledger's), it may
+        not read or change at all; nor any browser profile, unless the run's
+        controls allow it one (``allow``)."""
         self.area = area.resolve()
         self.own = [p.expanduser().resolve() for p in own]
         self.guard = [p.expanduser().resolve() for p in guard]
         self.hold_seconds = hold_seconds
         self.closed_ports = sorted({int(port) for port in closed_ports if port})
         self.closed_paths = [str(p.expanduser().resolve()) for p in closed_paths]
+        self.secrets = [p.expanduser().resolve() for p in secrets]
+        self.allowed: list[str] = []
         self._rules: list[dict[str, Any]] = []
         self._asks: pathlib.Path | None = None
         # With approvers: a person's answers to held calls are checked here and only
@@ -156,6 +162,12 @@ class Watch:
         #: The agent's own process id, once the launcher has said; and set once it ended.
         self.agent_pid: int | None = None
         self.ended = threading.Event()
+
+    def allow(self, patterns: Iterable[str]) -> None:
+        """Let the agent use the protected places (browser profiles) these path
+        patterns name (``*``, any text; ``~``, the home), as the controls allow."""
+        home = str(pathlib.Path.home().resolve())
+        self.allowed = [home + p[1:] if p.startswith("~") else p for p in patterns]
 
     def govern(self, restrict: Iterable[tuple[int, str, str, str]], asks: pathlib.Path,
                approvers: Iterable[Mapping[str, Any]] = ()) -> None:
@@ -208,6 +220,7 @@ class Watch:
                   "temp": [env["XDG_RUNTIME_DIR"]] if env.get("XDG_RUNTIME_DIR") else [],
                   "edges": edges,
                   "guard": [str(p) for p in (*self.guard, *([self._asks] if self._asks else []))],
+                  "secrets": [str(p) for p in self.secrets], "allowed": self.allowed,
                   "closed": {"ports": self.closed_ports, "names": ["@" + DASHBOARD_CODES],
                              "paths": self.closed_paths},
                   "rules": self._rules, "hold_seconds": self.hold_seconds,

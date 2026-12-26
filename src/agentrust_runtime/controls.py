@@ -66,7 +66,9 @@ section: `## All agents` for every agent, or `## <agent>` (for example
 
 Restrict rules are enforced: the action is refused before it runs and the agent
 goes on another way; after `limit` refusals (3 unless set) the run stops. With
-`explore`, the agent proposes other ways after a refusal and you choose one.
+`explore`, the agent proposes other ways after a refusal and you choose one. A
+watched agent is kept out of your browser profiles; `- allow path` with one's
+folder (for example `~/.config/google-chrome/*`) lets an agent use it.
 Prefer rules are advice sent to the model, which may or may not follow them. A
 pattern may use `*` for any text. Rules apply from the next run.
 
@@ -78,6 +80,7 @@ _SECTION = re.compile(r"##(?!#)\s*(.*?)\s*#*\s*$")
 _LIST = re.compile(r" {0,3}[-*+](?:\s|$)")
 _FENCE = re.compile(r" {0,3}(```|~~~)")
 _RESTRICT = re.compile(r"-\s+restrict(?:\s+(\S+))?(?:\s+(.*))?$")
+_ALLOW = re.compile(r"-\s+allow(?:\s+(\S+))?(?:\s+(.*))?$")
 _PREFER = re.compile(r"-\s+prefer\s*:\s*(.*?)\s*$")
 _LIMIT = re.compile(r"-\s+limit\s+(\S+)\s*$")
 _EXPLORE = re.compile(r"-\s+explore\s*$")
@@ -107,6 +110,8 @@ class Section:
     line: int
     restrict: list[Restriction] = dataclasses.field(default_factory=list)
     prefer: list[str] = dataclasses.field(default_factory=list)
+    #: Protected places the watch lets the agent use all the same (a browser profile).
+    allow: list[Restriction] = dataclasses.field(default_factory=list)
     limit: int | None = None
     explore: bool = False
     #: The line of the section's last rule (or its heading), where a new one goes.
@@ -127,9 +132,11 @@ class Controls:
     run_prefer: tuple[str, ...] = ()
     #: No rule may be added while the run goes on (agentrust --lock-rules).
     locked: bool = False
+    #: Protected places the agent may use all the same: browser profiles, by path.
+    allow: tuple[Restriction, ...] = ()
 
     def __bool__(self) -> bool:
-        return bool(self.restrict or self.prefer or self.run_prefer or self.locked)
+        return bool(self.restrict or self.prefer or self.run_prefer or self.locked or self.allow)
 
 
 class ControlsError(ValueError):
@@ -206,8 +213,18 @@ def parse(text: str) -> tuple[dict[str, Section], list[Problem]]:
             problems.append(Problem(number, f"a rule is at most {MAX_TEXT} characters"))
             continue
         restrict, prefer, limit = _RESTRICT.match(item), _PREFER.match(item), _LIMIT.match(item)
-        explore = _EXPLORE.match(item)
-        if restrict:
+        explore, allow = _EXPLORE.match(item), _ALLOW.match(item)
+        if allow:
+            if allow.group(1) != "path":
+                problems.append(Problem(number, "only a path can be allowed: a protected place, "
+                                                "such as a browser profile"))
+                continue
+            found = _pattern((allow.group(2) or "").strip())
+            if isinstance(found, str):
+                problems.append(Problem(number, found))
+                continue
+            current.allow.append(Restriction("path", found[0], found[1], current.name, number))
+        elif restrict:
             kind = restrict.group(1)
             if kind is None:
                 problems.append(Problem(number, "say what to restrict: one of "
@@ -247,8 +264,8 @@ def parse(text: str) -> tuple[dict[str, Section], list[Problem]]:
             current.explore = True
         else:
             problems.append(Problem(number, "not a rule: a list line in a section must start "
-                                            "'- restrict', '- prefer:', '- limit' or "
-                                            "'- explore'"))
+                                            "'- restrict', '- prefer:', '- limit', "
+                                            "'- explore' or '- allow'"))
             continue
         current.last = number
         rules += 1
@@ -276,7 +293,8 @@ def for_agent(text: str, agent: str, path: pathlib.Path | None = None) -> Contro
     limit = next((s.limit for s in reversed(parts) if s.limit is not None), DEFAULT_LIMIT)
     return Controls(tuple(r for s in parts for r in s.restrict),
                     tuple(p for s in parts for p in s.prefer), limit,
-                    any(s.explore for s in parts))
+                    any(s.explore for s in parts),
+                    allow=tuple(r for s in parts for r in s.allow))
 
 
 def with_run(controls: Controls, rules: list[str]) -> Controls:
@@ -290,9 +308,9 @@ def with_run(controls: Controls, rules: list[str]) -> Controls:
     sections, problems = parse(f"## {RUN}\n" + "\n".join(lines))
     problems = [Problem(p.line - 1, p.message) for p in problems]
     own = sections.get(RUN)
-    if own is not None and (own.limit is not None or own.explore):
-        problems.append(Problem(own.last - 1, "a run's own rule may restrict or prefer; the limit "
-                                              "and explore are set in the file"))
+    if own is not None and (own.limit is not None or own.explore or own.allow):
+        problems.append(Problem(own.last - 1, "a run's own rule may restrict or prefer; the limit, "
+                                              "explore and allow are set in the file"))
     if problems or own is None:
         raise ControlsError(None, problems or [Problem(1, "no rule given")],
                             what="this run's rules (--rule)")

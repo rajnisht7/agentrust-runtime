@@ -618,10 +618,12 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
     from agentrust_runtime import ledger as runs_ledger
 
-    guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem",
+    guard = [config_dir(environ) / controls_file.FILE,
              config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE,
              config_dir(environ) / "trusted-requesters.json",
-             *runs_ledger.guarded(runs, config_dir(environ), environ)]
+             *runs_ledger.guarded(runs, environ)]
+    # Keys the agent may not even read: with them it could sign runs as you.
+    secrets = [config_dir(environ) / "requester.pem", config_dir(environ) / runs_ledger.KEY]
     book, why = runs_ledger.for_runs(runs, config_dir(environ), environ)
     if why:
         say(why)
@@ -631,7 +633,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     def new_watch() -> Watch | None:  # one per run: a restarted run gets its own
         return Watch(pathlib.Path.cwd(), [home / own for own in profile.own], guard,
                      closed_ports=[int(urllib.parse.urlsplit(url).port or 0)],
-                     closed_paths=[ssh_folder(environ)]) if unwatched is None else None
+                     closed_paths=[ssh_folder(environ)],
+                     secrets=secrets) if unwatched is None else None
     if made:
         say(f"made this machine's requester key, {config_dir(environ) / 'requester.pem'}: it "
             "signs each run's contract; keep it private")

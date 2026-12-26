@@ -52,6 +52,8 @@ const SIGNALS: Record<string, [string, string]> = {
   restricted_used: ["Broke one of your rules", "Something one of your restrictions names was used."],
   preferences_not_sent: ["Preferences not sent", "A model call went without the preferences your rules ask for."],
   controls_tampered: ["Touched your rules", "The agent tried to change your rules file or the dashboard's sign-in."],
+  protected_refused: ["Kept out of a protected place",
+    "The agent tried to read AgenTrust's keys, or to read or change a browser profile; the watch refused it."],
   restriction_allowed: ["A rule was overridden", "Something a rule refuses was allowed, by a person, this once."],
 };
 
