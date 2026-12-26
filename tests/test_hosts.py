@@ -183,4 +183,5 @@ def test_only_a_run_name_from_a_server_is_listed(tmp_path) -> None:
     remote = hosts.Remote(Host("a", "b"), tmp_path)
     remote.summaries = hosts.usable(listed)
     assert json.dumps(remote.status()) == json.dumps(
-        {"name": "a", "destination": "b", "state": "connecting", "problem": None, "runs": 1})
+        {"name": "a", "destination": "b", "state": "connecting", "problem": None, "runs": 1,
+         "witness": {"ledger": None, "yours": None}})

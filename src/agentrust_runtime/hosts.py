@@ -29,6 +29,7 @@ import pathlib
 import re
 import secrets
 import shlex
+import socket
 import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from typing import Any
@@ -59,6 +60,11 @@ TIMEOUT = httpx.Timeout(30.0, read=60.0)
 MAX_SOCKET_PATH = 103
 #: The session cookie of a dashboard (as dashboard.COOKIE).
 COOKIE = "agentrust_session"
+
+
+#: How often the dashboard witnesses each connected server's ledger, and leaves
+#: this machine's head with it (s).
+WITNESS_EVERY = 30.0
 
 
 class HostsError(ValueError):
@@ -227,10 +233,42 @@ class Remote:
         self.cookie: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._signing = asyncio.Lock()
+        #: Witnessing (witness.py): how the server's ledger stands against the head
+        #: this machine kept of it, and how this machine's stands against the heads
+        #: the server kept of it; None until checked.
+        self.ledger_state: str | None = None
+        self.yours_state: str | None = None
 
     def status(self) -> dict[str, Any]:
         return {"name": self.host.name, "destination": self.host.destination,
-                "state": self.state, "problem": self.problem, "runs": len(self.summaries)}
+                "state": self.state, "problem": self.problem, "runs": len(self.summaries),
+                "witness": {"ledger": self.ledger_state, "yours": self.yours_state}}
+
+    async def ledger(self) -> tuple[list[Any], list[Any]]:
+        """The server's run ledger and its public key, as its dashboard serves them."""
+        async with self.client() as client:
+            response = await client.get("/api/ledger", cookies={COOKIE: self.cookie or ""})
+        if response.status_code != 200:
+            raise HostsError(f"the server's ledger: HTTP {response.status_code}")
+        got = response.json()
+        return list(got.get("entries") or []), list(got.get("keys") or [])
+
+    async def leave(self, kid: str, head: dict[str, Any], sender: str) -> list[dict[str, Any]]:
+        """Leave this machine's ledger head with the server; every head it keeps of it."""
+        async with self.client() as client:
+            sent = await client.post("/api/witness", cookies={COOKIE: self.cookie or ""},
+                                     headers={"content-type": "application/json",
+                                              "origin": "http://localhost"},
+                                     content=json.dumps({"kid": kid, "head": head,
+                                                         "from": sender}))
+            if sent.status_code != 200:
+                raise HostsError(f"the server did not keep this machine's head: "
+                                 f"HTTP {sent.status_code}")
+            kept = await client.get("/api/witness", params={"kid": kid},
+                                    cookies={COOKIE: self.cookie or ""})
+        if kept.status_code != 200:
+            raise HostsError(f"the server's heads of this machine: HTTP {kept.status_code}")
+        return list(kept.json().get("deposits") or [])
 
     async def _ssh(self, *words: str, timeout: float = 30.0,
                    given: bytes | None = None) -> tuple[int, str, str]:
@@ -353,9 +391,16 @@ class Hub:
     is read again when it changes."""
 
     def __init__(self, path: pathlib.Path, folder: pathlib.Path,
-                 approvers: pathlib.Path | None = None) -> None:
+                 approvers: pathlib.Path | None = None, witnessed: Any = None,
+                 runs_dir: pathlib.Path | None = None) -> None:
+        """*witnessed* (a witness.Witness) and *runs_dir*: each connected server's
+        ledger is held to the head kept of it, and this machine's (of *runs_dir*)
+        left with each server and held to every head the server kept of it."""
         self.path = path
         self.folder = folder
+        self.witnessed = witnessed
+        self.runs_dir = runs_dir
+        self._witnessed_at = 0.0
         #: Your passkeys file: when it changes, each server gets the change.
         self.approvers = approvers
         self.remotes: dict[str, Remote] = {}
@@ -417,11 +462,46 @@ class Hub:
             except HostsError as exc:
                 remote.problem = str(exc)
 
+    async def witness(self) -> None:
+        """Every WITNESS_EVERY seconds, for each connected server: its ledger held
+        to the head kept of it; this machine's left with it, and held to every
+        head it kept."""
+        if self.witnessed is None or time.monotonic() - self._witnessed_at < WITNESS_EVERY:
+            return
+        self._witnessed_at = time.monotonic()
+        from agentrust_trace.ledger import verify_ledger
+        from agentrust_trace.sign import jwk_thumbprint
+
+        from agentrust_runtime import ledger as runs_ledger
+        from agentrust_runtime import witness as witnesses
+
+        mine: tuple[list[Any], list[Any], dict[str, Any] | None, str] | None = None
+        if self.runs_dir is not None:
+            entries, keys = await asyncio.to_thread(runs_ledger.read, self.runs_dir)
+            if keys:
+                try:
+                    verdict = verify_ledger(entries, keys)
+                    mine = (entries, keys, verdict["head"], jwk_thumbprint(keys[0]))
+                except (ValueError, TypeError):
+                    mine = None
+        for name, remote in self.remotes.items():
+            if remote.state != "connected":
+                continue
+            try:
+                theirs = await remote.ledger()
+                remote.ledger_state = await asyncio.to_thread(self.witnessed.see, name, *theirs)
+                if mine is not None and mine[2] is not None:
+                    kept = await remote.leave(mine[3], mine[2], socket.gethostname()[:128])
+                    remote.yours_state = witnesses.holds_all(mine[0], kept)
+            except (HostsError, httpx.HTTPError, OSError, ValueError) as exc:
+                remote.problem = f"witnessing: {exc}"
+
     async def run(self) -> None:
         while True:
             with contextlib.suppress(OSError):
                 await self.refresh()
                 await self.share()
+                await self.witness()
             await asyncio.sleep(2.0)
 
     def start(self) -> None:

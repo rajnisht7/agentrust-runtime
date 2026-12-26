@@ -621,6 +621,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
     guard = [config_dir(environ) / controls_file.FILE,
              config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE,
              config_dir(environ) / "trusted-requesters.json",
+             state_dir(environ) / "witnessed.json",
              *runs_ledger.guarded(runs, environ)]
     # Keys the agent may not even read: with them it could sign runs as you.
     secrets = [config_dir(environ) / "requester.pem", config_dir(environ) / runs_ledger.KEY]

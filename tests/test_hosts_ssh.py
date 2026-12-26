@@ -423,3 +423,61 @@ def test_a_server_pins_your_passkey_and_takes_your_signed_answer(sides, setup, p
             process.kill()
         stop()
     assert page.problems == []
+
+
+def test_machines_witness_each_others_run_ledgers(sides, monkeypatch) -> None:
+    """Connected, the laptop holds the server's ledger to the head it kept of
+    it, and leaves its own ledger's head with the server, every one kept there;
+    a ledger rewritten on either side, even signed again with its own key, is
+    found from the laptop."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from agentrust_runtime import ledger as runs_ledger
+    from agentrust_runtime import witness as witnesses
+
+    monkeypatch.setattr(servers, "WITNESS_EVERY", 0.5)
+    run = "sha256:" + "1" * 64
+    server_key, laptop_key = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    server_at = runs_ledger.location(sides["runs"], _xdg(sides["server"]))
+    runs_ledger.Ledger(server_at, server_key).add("start", run, "on-server",
+                                                  contract="sha256:" + "a" * 64)
+    local = sides["laptop"] / "runs"
+    local.mkdir(mode=0o700, parents=True)
+    laptop_at = runs_ledger.location(local)
+    runs_ledger.Ledger(laptop_at, laptop_key).add("start", run, "on-laptop",
+                                                  contract="sha256:" + "b" * 64)
+    assert _connect(sides).returncode == 0
+    witnessed = sides["laptop"] / "state" / "agentrust" / witnesses.FILE
+    url, stop = serve(create_app(local, hosts=sides["laptop"] / "config" / "agentrust"
+                                 / servers.HOSTS_FILE, ssh_folder=sides["ssh"],
+                                 witnessed=witnessed, poll=0.2))
+
+    def witness(want: dict[str, str]) -> dict[str, Any]:
+        deadline = time.monotonic() + 60
+        while True:
+            [host] = httpx.get(f"{url}/api/hosts").json()["hosts"]
+            if host.get("witness") == want or time.monotonic() > deadline:
+                return host
+            time.sleep(0.3)
+
+    try:
+        assert witness({"ledger": "verified", "yours": "verified"})["witness"] == {
+            "ledger": "verified", "yours": "verified"}
+        # The server keeps the laptop's head; the laptop keeps the server's.
+        kept = json.loads((sides["server"] / "state" / "agentrust" / witnesses.FILE).read_text())
+        assert [d["head"]["seq"] for [d] in kept["deposits"].values()] == [0]
+        assert json.loads(witnessed.read_text())["seen"]["srv"]["head"]["seq"] == 0
+        # The server's ledger rewritten with its own key: found here.
+        (server_at / runs_ledger.FILE).unlink()
+        runs_ledger.Ledger(server_at, server_key).add("start", "sha256:" + "2" * 64, "other",
+                                                      contract="sha256:" + "a" * 64)
+        assert witness({"ledger": "rewritten", "yours": "verified"})["witness"]["ledger"] == (
+            "rewritten")
+        # And the laptop's own: the server's heads of it no longer held.
+        (laptop_at / runs_ledger.FILE).unlink()
+        runs_ledger.Ledger(laptop_at, laptop_key).add("start", "sha256:" + "3" * 64, "other",
+                                                      contract="sha256:" + "b" * 64)
+        assert witness({"ledger": "rewritten", "yours": "rewritten"})["witness"]["yours"] == (
+            "rewritten")
+    finally:
+        stop()

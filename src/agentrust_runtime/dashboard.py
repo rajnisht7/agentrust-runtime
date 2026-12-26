@@ -983,15 +983,19 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                sign_in: SignIn | None = None, hosts: pathlib.Path | None = None,
                ssh_folder: pathlib.Path | None = None,
                approvers: pathlib.Path | None = None,
-               requesters: pathlib.Path | None = None) -> Starlette:
+               requesters: pathlib.Path | None = None,
+               witnessed: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
     (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
     sockets), it also shows the runs of the servers that file names, named
     ``host~run``, and carries the page's requests for them (hosts.py)."""
     runs = Runs(runs_dir)
-    hub = servers.Hub(hosts, ssh_folder or hosts.parent / "ssh", approvers) if hosts is not None \
-        else None
+    from agentrust_runtime import witness as witnesses
+
+    kept_heads = witnesses.Witness(witnessed) if witnessed is not None else None
+    hub = servers.Hub(hosts, ssh_folder or hosts.parent / "ssh", approvers, kept_heads,
+                      runs_dir) if hosts is not None else None
     saving = threading.Lock()
     sign_in = sign_in if sign_in is not None else SignIn()
 
@@ -1199,6 +1203,37 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                 await client.aclose()
 
         return StreamingResponse(relay(), status_code=response.status_code, headers=kept)
+
+    async def witness_heads(request: Request) -> Response:
+        """Heads other machines left here of their run ledgers (witness.py).
+        GET ``?kid=`` (the ledger key's thumbprint): every head left of that
+        ledger, for its machine to check it still holds them. POST ``{"kid",
+        "head", "from"}``: leave one, signed in (a connected machine's dashboard
+        does, over its SSH connection); none is ever taken back. POST
+        ``{"forget": host}``: take that server's ledger as it is now."""
+        if kept_heads is None:
+            return JSONResponse({"error": "this dashboard keeps no heads"}, 404)
+        if request.method == "GET":
+            kid = request.query_params.get("kid", "")
+            try:
+                heads = await asyncio.to_thread(kept_heads.deposits, kid)
+            except witnesses.WitnessError as exc:
+                return JSONResponse({"error": str(exc)}, 500)
+            return JSONResponse({"deposits": heads}, headers={"cache-control": "no-store"})
+        if (no := refused(request, "leave a ledger's head")) is not None:
+            return no
+        try:
+            body = json.loads(await request.body())
+            if isinstance(body, dict) and set(body) == {"forget"} \
+                    and isinstance(body["forget"], str):
+                # A person takes a server's ledger as it is now (after a rewrite they know of).
+                await asyncio.to_thread(kept_heads.forget, body["forget"])
+                return JSONResponse({"forgotten": body["forget"]})
+            count = await asyncio.to_thread(kept_heads.deposit, body.get("kid"), body.get("head"),
+                                            body.get("from"))
+        except (ValueError, AttributeError) as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        return JSONResponse({"kept": count})
 
     async def run_ledger(_request: Request) -> Response:
         """{"entries", "keys"}: this machine's run ledger for these runs, and its
@@ -1524,6 +1559,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}/events", run_events),
         Route("/api/runs/{name}/scan", run_scan),
         Route("/api/ledger", run_ledger),
+        Route("/api/witness", witness_heads, methods=["GET", "POST"]),
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),

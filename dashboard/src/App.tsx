@@ -12,7 +12,7 @@ import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { attemptsOf, latestAttempts, type Attempt } from "./attempts";
 import { disagree } from "./scan";
-import { examineLedger, goneRuns, keepHere, keptHere, ledgerWords, type LedgerView, type ServedLedger } from "./ledger";
+import { examineLedger, goneRuns, keepHere, keptHere, ledgerWords, witnessWords, type LedgerView, type ServedLedger } from "./ledger";
 import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
@@ -31,6 +31,9 @@ interface HostState {
   state: "connecting" | "connected" | "disconnected";
   problem: string | null;
   runs: number;
+  /** Witnessing: the server's ledger against the head kept of it here, and this
+   * machine's ledger against every head the server kept of it (null: not yet). */
+  witness?: { ledger: string | null; yours: string | null };
 }
 
 const HOST_DOT: Record<HostState["state"], string> = {
@@ -42,14 +45,31 @@ function Servers({ hosts }: { hosts: readonly HostState[] }) {
   return (
     <div className="mt-2 flex flex-wrap items-center gap-1 text-[11px]" data-testid="servers" aria-label="Servers">
       <span className="text-neutral-500">Servers</span>
-      {hosts.map((h) => (
-        <span key={h.name} data-testid="server" data-state={h.state}
-              title={`${h.destination}: ${h.state}${h.problem ? ` (${h.problem})` : ""}; ${h.runs} run${h.runs === 1 ? "" : "s"}`}
-              className="flex items-center gap-1 rounded-full border border-neutral-300 px-1.5 py-0.5 dark:border-neutral-700">
-          <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${HOST_DOT[h.state]}`} />
-          <span className="font-mono">{h.name}</span>
-          {h.state !== "connected" && <span className="text-neutral-500">{h.state}</span>}
-        </span>
+      {hosts.map((h) => {
+        const alarm = witnessWords(h);
+        return (
+          <span key={h.name} data-testid="server" data-state={h.state} data-witness={alarm ? "alarm" : "ok"}
+                title={alarm ?? `${h.destination}: ${h.state}${h.problem ? ` (${h.problem})` : ""}; ${h.runs} run${h.runs === 1 ? "" : "s"}`}
+                className={`flex items-center gap-1 rounded-full border px-1.5 py-0.5 ${alarm
+                  ? "border-red-500 bg-red-50 text-red-900 dark:bg-red-950 dark:text-red-200"
+                  : "border-neutral-300 dark:border-neutral-700"}`}>
+            <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${HOST_DOT[h.state]}`} />
+            <span className="font-mono">{h.name}</span>
+            {h.state !== "connected" && <span className="text-neutral-500">{h.state}</span>}
+            {alarm && <span className="font-semibold" data-testid="server-witness-alarm">ledger!</span>}
+          </span>
+        );
+      })}
+      {hosts.filter((h) => witnessWords(h)).map((h) => (
+        <p key={`w-${h.name}`} role="alert" data-testid="server-witness" className="w-full text-red-700 dark:text-red-400">
+          {witnessWords(h)}.
+          {(h.witness?.ledger === "rewritten" || h.witness?.ledger === "key-changed") && (
+            <button type="button" data-testid="server-witness-accept" className="ml-1 underline decoration-dotted"
+                    onClick={() => void fetch("api/witness", {
+                      method: "POST", headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ forget: h.name }) })}>
+              Accept {h.name}'s ledger as it is now</button>)}
+        </p>
       ))}
     </div>
   );

@@ -109,3 +109,17 @@ export function ledgerWords(view: LedgerView): string | null {
     default: return null;
   }
 }
+
+/** What is wrong with a server's witnessing, said plainly; null when nothing is. */
+export function witnessWords(h: { name: string; witness?: { ledger: string | null; yours: string | null } }): string | null {
+  const said: string[] = [];
+  const theirs = h.witness?.ledger;
+  if (theirs === "rewritten") said.push(`${h.name}'s run ledger was rewritten since this machine last saw it`);
+  else if (theirs === "key-changed") said.push(`${h.name}'s run ledger is signed by another key than before`);
+  else if (theirs === "rejected") said.push(`${h.name}'s run ledger fails its own checks`);
+  else if (theirs === "unreadable") said.push("what this machine kept of the servers' ledgers cannot be read");
+  if (h.witness?.yours === "rewritten") {
+    said.push(`this machine's run ledger no longer holds what ${h.name} witnessed of it: it was rewritten`);
+  }
+  return said.length ? said.join("; ") : null;
+}

@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { examineLedger, goneRuns, ledgerWords } from "../src/ledger";
+import { examineLedger, goneRuns, ledgerWords, witnessWords } from "../src/ledger";
 // trace-spec's run ledger vectors (the package beside this one).
 import twoRuns from "../../../trace-spec/examples/run-ledger/02-two-runs.json";
 import editedEntry from "../../../trace-spec/examples/run-ledger/03-entry-edited.json";
@@ -39,5 +39,16 @@ group("this machine's run ledger, held to what this browser kept", () => {
     const edited = editedEntry as unknown as Vector;
     expect((await examineLedger({ entries: edited.entries, keys: edited.keys }, null)).view.state).toBe("rejected");
     expect((await examineLedger({ entries: [], keys: [] }, null)).view.state).toBe("none");
+  });
+});
+
+group("other machines witnessing, said plainly", () => {
+  it("says which ledger was rewritten, and nothing when none was", () => {
+    expect(witnessWords({ name: "srv", witness: { ledger: "verified", yours: "verified" } })).toBeNull();
+    expect(witnessWords({ name: "srv" })).toBeNull();
+    expect(witnessWords({ name: "srv", witness: { ledger: "rewritten", yours: null } }))
+      .toBe("srv's run ledger was rewritten since this machine last saw it");
+    expect(witnessWords({ name: "srv", witness: { ledger: "verified", yours: "rewritten" } }))
+      .toContain("this machine's run ledger no longer holds what srv witnessed");
   });
 });
