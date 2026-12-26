@@ -130,3 +130,32 @@ def test_a_question_grows_on_your_row_and_is_answered_from_it(page: Any,
         process.kill()
         stop()
     assert page.problems == []
+
+
+def test_ctrl_wheel_zooms_the_chart_not_the_page(page: Any, setup: dict[str, Any]) -> None:
+    """The chart takes Ctrl + wheel for itself: a listener React registers is
+    passive, where preventDefault is ignored (and the browser says so), and the
+    whole page would zoom as well."""
+    run = _go(setup, [["model", "fake-text"], ["tool", "weather.get", WEATHER]]).directory
+    said: list[str] = []
+    page.on("console", lambda m: said.append(m.text))
+    url, stop = serve(create_app(run.parent))
+    try:
+        _open_run(page, url, run.name)
+        _status(page)
+        page.get_by_test_id("view-timeline").click()
+        chart = page.get_by_test_id("timeline").locator(".overflow-auto").first
+        sync_api.expect(chart).to_be_visible()
+        before = chart.evaluate("el => el.scrollWidth")
+        box = chart.bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + 40)
+        page.keyboard.down("Control")
+        page.mouse.wheel(0, -300)
+        page.keyboard.up("Control")
+        page.wait_for_timeout(400)
+        assert chart.evaluate("el => el.scrollWidth") > before  # the chart zoomed in
+        assert not [s for s in said if "preventDefault" in s]
+    finally:
+        stop()
+    assert page.problems == []

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type WheelEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Ask, Ways } from "./asks";
 import { took } from "./list";
 import { AGENT_SEP } from "./Graph";
@@ -78,11 +78,24 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
     }
     setScale(next);
   };
-  const onWheel = (e: WheelEvent<HTMLDivElement>) => {
-    if (!(e.ctrlKey || e.metaKey)) return;
-    e.preventDefault();
-    zoom(e.deltaY < 0 ? 1.25 : 0.8, e.clientX - (box.current?.getBoundingClientRect().left ?? 0));
-  };
+  // Ctrl + wheel zooms the chart, not the page: React listens for the wheel
+  // passively, where preventDefault is ignored, so the listener is the element's own.
+  const zoomTo = useRef(zoom);
+  useLayoutEffect(() => {
+    zoomTo.current = zoom;
+  });
+  const drawn = line.spans.length > 0;
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const onWheel = (e: globalThis.WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      zoomTo.current(e.deltaY < 0 ? 1.25 : 0.8, e.clientX - el.getBoundingClientRect().left);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [drawn]);
   // A live run keeps to its latest steps, while the reader is at the end.
   const atEnd = useRef(true);
   useLayoutEffect(() => {
@@ -135,7 +148,6 @@ export function Timeline({ analysis, selected, onSelect, asks = [], ways = [], f
       ) : (
         <>
         <div ref={box} className="relative min-h-0 flex-1 cursor-grab overflow-auto bg-white active:cursor-grabbing dark:bg-neutral-950"
-             onWheel={onWheel}
              onScroll={(e) => { const el = e.currentTarget; atEnd.current = el.scrollLeft + el.clientWidth >= el.scrollWidth - 30; }}
              onPointerDown={(e) => {
                if ((e.target as HTMLElement).closest("button") || e.button !== 0) return;
