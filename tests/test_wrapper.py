@@ -412,7 +412,7 @@ def test_each_edge_announces_itself_when_it_comes_up(setup: dict[str, Any]) -> N
 def test_an_edge_that_dies_mid_run_shows_in_notes_and_signals(setup: dict[str, Any]) -> None:
     result = _go(setup, [
         ["model", "fake-text"],
-        ["shell", 'pkill -KILL -f "$AGENTRUST_RUN_DIR/edges/model-gateway.json"'],
+        ["shell", 'pkill -KILL -f "agentrust_runtime.model_gateway .*$AGENTRUST_RUN_DIR/"'],
         ["sleep", 2.5],
         ["model", "fake-text"],
     ], cmcp=False, heartbeat={"every_seconds": 1, "missed_after": 1})
@@ -829,3 +829,43 @@ def test_a_record_put_in_place_of_the_locked_one_is_locked_again(setup: dict[str
     # It let go once its bundle was written.
     assert (directory / "bundle.json").exists()
     assert recording_process(directory) == "gone"
+
+
+def test_no_edge_key_is_ever_in_a_file_the_agent_could_read(setup: dict[str, Any]) -> None:
+    """Each edge's key reaches it through a pipe it inherits: while the run goes
+    on, and after, no file of the run holds an edge's private key (which would
+    let the agent sign blocks into its own record)."""
+    import threading
+    import time
+
+    runs = setup["tmp"] / "runs"
+    seen: list[str] = []
+    done = threading.Event()
+
+    def look() -> None:
+        while not done.is_set():
+            for path in runs.rglob("*") if runs.exists() else []:
+                try:
+                    text = path.read_text(errors="replace") if path.is_file() else ""
+                except OSError:
+                    continue
+                if '"edge_key"' in text or '"holder_key"' in text:
+                    seen.append(str(path))
+            time.sleep(0.05)
+
+    watcher = threading.Thread(target=look, daemon=True)
+    watcher.start()
+    try:
+        result = _go(setup, [["model", "fake-tool"], ["tool", "weather.get", WEATHER],
+                             ["sleep", 1], ["model", "fake-text"]],
+                     scope={"tools": ["weather.get"]})
+    finally:
+        done.set()
+        watcher.join()
+    # Every edge still signed with its key: the run verifies, blocks from each.
+    assert result.exit_code == 0, result.notes
+    assert result.report["verification"] == {"classification": "verified", "codes": []}
+    bundle = _bundle(result)
+    assert {b["edge"] for b in bundle["blocks"]} >= {"wrapper", "model-gateway", "cmcp"}
+    assert seen == []
+    assert sorted(p.name for p in (result.directory / "edges").iterdir()) == []

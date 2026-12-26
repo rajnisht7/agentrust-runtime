@@ -466,16 +466,21 @@ class Runs:
         if directory is None:
             return None
         revoked = asks.revoked(directory / asks.ASKS) if (directory / asks.ASKS).exists() else {}
-        from agentrust_runtime.run import DELEGATE_FILE
+        from agentrust_runtime.run import DELEGATE_FILE, PEERS_FILE
 
         agents: list[str] = []
         try:
-            # The edge's settings hold a key and a token: only the agents' names leave.
-            peers = json.loads((directory / "edges" / DELEGATE_FILE).read_text()).get("peers")
-            agents = sorted(n for n in peers if isinstance(n, str)) if isinstance(peers, dict) \
+            # The agents' names, kept apart from the edge's settings (a key, a token).
+            peers = json.loads((directory / "edges" / PEERS_FILE).read_text())
+            agents = sorted(n for n in peers if isinstance(n, str)) if isinstance(peers, list) \
                 else []
-        except (OSError, ValueError, AttributeError):
-            pass
+        except (OSError, ValueError):
+            try:  # a run from before: the names in the settings it wrote
+                held = json.loads((directory / "edges" / DELEGATE_FILE).read_text()).get("peers")
+                agents = sorted(n for n in held if isinstance(n, str)) if isinstance(held, dict) \
+                    else []
+            except (OSError, ValueError, AttributeError):
+                pass
         return {"revoked": revoked, "agents": agents,
                 "live": not (directory / "bundle.json").exists()}
 

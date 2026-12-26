@@ -93,8 +93,28 @@ def write_delegate_file(
     restricted: Sequence[tuple[str, str | None]] = (),
     approvers: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Issue the run's credential and write the edge's settings (0600). Returns
-    the token the agent.delegate tool must present to the edge. *asks_path*:
+    """delegate_settings, written to *path* (0600). Returns the token."""
+    token, settings = delegate_settings(requester, peers, scope, asks_path, approvals,
+                                        restricted, approvers)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(settings, handle)
+    return token
+
+
+def delegate_settings(
+    requester: Ed25519PrivateKey,
+    peers: Mapping[str, str],
+    scope: Mapping[str, Any],
+    asks_path: pathlib.Path | None = None,
+    approvals: bool = False,
+    restricted: Sequence[tuple[str, str | None]] = (),
+    approvers: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Issue the run's credential and make the edge's settings. Returns the
+    token the agent.delegate tool must present to the edge, and the settings
+    (which hold a key and the token: handed to the edge, never written where
+    the agent could read them). *asks_path*:
     the run's approvals.jsonl, where a person may revoke an agent; *approvals*,
     whether the run also holds each action for a person (then each hand-off
     carries what of them the person handed over). *restricted*: agents the
@@ -130,10 +150,7 @@ def write_delegate_file(
         **({"restricted": [list(r) for r in restricted]} if restricted else {}),
         **({"approvers": [dict(a) for a in approvers]} if approvers else {}),
     }
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(settings, handle)
-    return token
+    return token, settings
 
 
 class _Sent(NamedTuple):

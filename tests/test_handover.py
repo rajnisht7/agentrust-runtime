@@ -422,8 +422,10 @@ def test_a_delegating_run_tells_its_gateway_the_hand_off_tool(tmp_path):
     try:
         rules = json.loads((recorded.directory / APPROVALS_RULES).read_text())
         assert rules["handoff"] == "agent.delegate"
-        settings = json.loads((recorded.directory / "edges" / DELEGATE_FILE).read_text())
+        # Handed to the edge, never written (they hold a key and a token).
+        settings = json.loads(recorded._delegate_settings or "{}")
         assert settings["asks"] == str(recorded.directory / asks.ASKS)
+        assert not (recorded.directory / "edges" / DELEGATE_FILE).exists()
     finally:
         recorded.finish("failed")
 

@@ -504,8 +504,8 @@ def _rerun(args: argparse.Namespace) -> int:
 
 def _watch(args: argparse.Namespace) -> Watch | None:
     """The watch for `agentrust run --watch`, refusing the agent the dashboard
-    runs use (if one was started), its sign-in codes and its SSH connections, and
-    changes to your passkeys and servers files."""
+    runs use (if one was started), its sign-in codes and its SSH connections,
+    changes to your passkeys and servers files, and the requester's key."""
     if not args.watch:
         if args.approvals:
             raise ValueError("--approvals needs --watch: without it the agent could answer its "
@@ -523,7 +523,9 @@ def _watch(args: argparse.Namespace) -> Watch | None:
     from agentrust_runtime import hosts as servers
 
     config = launch.config_dir(os.environ)
-    return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE],
+    # The requester's key too: with it, anyone could sign a run's contract as you.
+    return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
+                                            args.requester_key.resolve()],
                  closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 
 

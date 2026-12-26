@@ -150,7 +150,9 @@ class Edge:
     key: Ed25519PrivateKey
     url: str = ""
     process: subprocess.Popen[bytes] | None = None
-    run_file: pathlib.Path | None = None
+    #: The edge's settings (its key among them), handed to it through a pipe it
+    #: inherits, never written to a file the agent could read.
+    settings: str | None = None
     stopped_early: int | None = None
     #: Whether its stop was signed as an edge_stopped block.
     stop_recorded: bool = False
@@ -511,8 +513,7 @@ class RecordedRun:
         self.run_id: str = chain.run_id
         for edge in self.edges.values():
             if edge.name not in ("wrapper", "watch"):  # the watch's chain is in this process
-                edge.run_file = directory / "edges" / f"{edge.name}.json"
-                _write(edge.run_file, json.dumps({
+                edge.settings = json.dumps({
                     "run_id": self.run_id,
                     "edge_key": _b64(edge.key.private_bytes_raw()),
                     "commitment_key": _b64(commitment_key),
@@ -523,19 +524,24 @@ class RecordedRun:
                     # part of the bundle.
                     **({"content": str(directory / "content" / f"{edge.name}.jsonl")}
                        if keep_content else {}),
-                }), 0o600)
+                })
         self._delegate_token = ""
+        self._delegate_settings: str | None = None
         if self.delegate:
-            from agentrust_runtime.delegation import write_delegate_file
+            from agentrust_runtime.delegation import delegate_settings
 
-            self._delegate_token = write_delegate_file(
-                directory / "edges" / DELEGATE_FILE, requester, self.delegate,
+            self._delegate_token, held = delegate_settings(
+                requester, self.delegate,
                 self.contract.get("scope", {}), directory / asks.ASKS,
                 approvals=self._approval_rules is not None,
                 restricted=[(r.pattern, r.reason) for r in (controls.restrict if controls else ())
                             if r.kind == "agent"],
                 approvers=(self._approval_rules or {}).get("approvers", ()),
             )
+            self._delegate_settings = json.dumps(held)
+            # Only the agents' names, for the page: the settings hold a key and a token.
+            _write(directory / "edges" / PEERS_FILE, json.dumps(sorted(self.delegate)) + "\n",
+                   0o600)
 
     def start(self) -> None:
         """Start the edges. On failure the run is finished (outcome failed) and
@@ -547,7 +553,8 @@ class RecordedRun:
                                      approvals=self._gate_rules is not None, limits=limits)
             env: dict[str, str] = {}
             if "ca2a" in self.edges:
-                _start_delegation(self.edges["ca2a"], self.directory)
+                assert self._delegate_settings is not None
+                _start_delegation(self.edges["ca2a"], self.directory, self._delegate_settings)
                 # Only cMCP, which starts the agent.delegate tool, gets these; the
                 # agent does not (in the quick tier it could still read them).
                 env = {"AGENTRUST_DELEGATE_URL": self.edges["ca2a"].url,
@@ -813,9 +820,6 @@ class RecordedRun:
         stop = {"stop": self.person_stop} if self.person_stop is not None else {}
         self.end = self._wrapper.append(
             "run_end", {"outcome": outcome, **how, **stop}, parents=sorted(last.values()))
-        for edge in self.edges.values():
-            if edge.run_file is not None:
-                edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
         # Ended: re-run with `agentrust rerun`, no longer from the dashboard.
         (self.directory / asks.RESTARTABLE).unlink(missing_ok=True)
         (self.directory / "edges" / DELEGATE_FILE).unlink(missing_ok=True)
@@ -1093,31 +1097,33 @@ def _start_model_gateway(
 ) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
-    assert edge.run_file is not None
+    assert edge.settings is not None
+    handed, fd = _handed(edge.settings)
     flags = [
         part for name, url in upstreams.items()
         for part in ("--upstream", url if name == DEFAULT else f"{name}={url}")
     ]
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-m", "agentrust_runtime.model_gateway",
-        "--run-file", str(edge.run_file), *flags, "--port", str(port),
+        "--run-file", handed, *flags, "--port", str(port),
         "--asks", str(directory / asks.ASKS),
         *(("--approvals", str(directory / APPROVALS_RULES)) if approvals else ()),
         *(part for limit in ("max_input_tokens", "max_output_tokens") if limit in (limits or {})
           for part in (f"--{limit.replace('_', '-')}", str((limits or {})[limit]))),
-    ])
+    ], pass_fds=(fd,))
     _wait_until(edge, lambda: _accepts(port))
 
 
-def _start_delegation(edge: Edge, directory: pathlib.Path) -> None:
+def _start_delegation(edge: Edge, directory: pathlib.Path, delegate_settings: str) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
-    assert edge.run_file is not None
+    assert edge.settings is not None
+    handed, fd = _handed(edge.settings)
+    delegated, delegate_fd = _handed(delegate_settings)
     edge.process = _spawn(edge.name, directory, [
         sys.executable, "-m", "agentrust_runtime.delegation",
-        "--run-file", str(edge.run_file),
-        "--delegate-file", str(directory / "edges" / DELEGATE_FILE), "--port", str(port),
-    ])
+        "--run-file", handed, "--delegate-file", delegated, "--port", str(port),
+    ], pass_fds=(fd, delegate_fd))
     _wait_until(edge, lambda: _accepts(port))
 
 
@@ -1137,10 +1143,11 @@ def _start_cmcp(
         raise RunError("the cMCP config must be a mapping")
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
-    assert edge.run_file is not None
+    assert edge.settings is not None
+    handed, fd = _handed(edge.settings)
     settings["listen_addr"] = f"127.0.0.1:{port}"
     # Every run: where a person revokes and restores cMCP's tools and exceptions.
-    settings["behavior_trace"] = {"run_file": str(edge.run_file),
+    settings["behavior_trace"] = {"run_file": handed,
                                   "asks": str(directory / asks.ASKS)}
     if max_steps is not None:  # cMCP refuses the first call past the contract's limit
         settings["behavior_trace"]["max_steps"] = max_steps
@@ -1172,7 +1179,8 @@ def _start_cmcp(
         # When the run ends, a call still running gets this long to finish with
         # its real outcome; then cMCP cancels it and records it as unknown. Well
         # within _STOP_TIMEOUT, so cMCP is never killed with calls unrecorded.
-        "CMCP_SESSION_CLOSE_DRAIN_SECONDS": str(CMCP_DRAIN_SECONDS), **os.environ, **env})
+        "CMCP_SESSION_CLOSE_DRAIN_SECONDS": str(CMCP_DRAIN_SECONDS), **os.environ, **env},
+        pass_fds=(fd,))
     _wait_until(edge, lambda: _healthy(f"{edge.url}/health"))
 
 
@@ -1230,18 +1238,38 @@ def _keep_cmcp_inputs(
                 logger.warning("could not keep a copy of %s: %s", key, exc)
 
 
+def _handed(text: str) -> tuple[str, int]:
+    """*text* in a pipe the child inherits, as a path it reads once (its file
+    descriptor, /dev/fd/N): an edge's settings, key and all, never on disk."""
+    data = text.encode("utf-8")
+    if len(data) > _HANDED_MAX:  # it must fit the pipe, written before the child reads
+        raise RunError(f"an edge's settings are {len(data)} bytes, more than {_HANDED_MAX}")
+    read, write = os.pipe()
+    try:
+        os.write(write, data)
+    finally:
+        os.close(write)
+    return f"/dev/fd/{read}", read
+
+
+#: What a pipe holds before a reader takes it (Linux and macOS: 64 KiB).
+_HANDED_MAX = 60_000
+
+
 def _spawn(
     name: str, directory: pathlib.Path, argv: list[str], cwd: pathlib.Path | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None, pass_fds: Sequence[int] = (),
 ) -> subprocess.Popen[bytes]:
     log = (directory / "logs" / f"{name}.log").open("ab")
     try:
         return subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=cwd,
-                                start_new_session=True, env=env)
+                                start_new_session=True, env=env, pass_fds=tuple(pass_fds))
     except OSError as exc:
         raise RunError(f"cannot start {name}: {exc}") from exc
     finally:
         log.close()
+        for fd in pass_fds:  # the child has its copy; ours goes
+            os.close(fd)
 
 
 def _wait_until(edge: Edge, ready: Any) -> None:
@@ -1259,6 +1287,8 @@ def _wait_until(edge: Edge, ready: Any) -> None:
 #: The ca2a edge's delegation settings (hosts, credential, holder key), 0600,
 #: deleted at the end of the run with the edge keys.
 DELEGATE_FILE = "ca2a-delegate.json"
+#: The agents a run may hand tasks to, by name only (the dashboard shows them).
+PEERS_FILE = "ca2a-peers.json"
 MANIFEST = "agent-manifest"
 MANIFEST_TRUST_ANCHOR = "agent-manifest-trust-anchor.json"
 CMCP_AUDIT = "cmcp-audit.db"
