@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { approverWords, askActions, askHeading, askKind, checkedGuidance, inputText, secondsLeft, shellWord, type Ask } from "../src/asks";
+import { approverWords, askActions, askHeading, askKind, checkedGuidance, inputText, rulesCommitment, secondsLeft, shellWord, type Ask } from "../src/asks";
 import { lines, NOTHING_KEPT, type Context } from "../src/content";
 import { describe, type Block, type Verified } from "../src/model";
 import { stepRows, waitingAside } from "../src/RunView";
@@ -245,5 +245,15 @@ group("a re-run's command", () => {
     expect(shellWord("/runs/2026-x")).toBe("/runs/2026-x");
     expect(shellWord("prefer: say the date")).toBe("'prefer: say the date'");
     expect(shellWord("prefer: don't guess")).toBe("'prefer: don'\\''t guess'");
+  });
+});
+
+group("a re-run's rules, as its signature binds them", () => {
+  it("are committed as the runtime commits them (the same bytes, RFC 8785)", async () => {
+    const salt = new Uint8Array(32).fill(1);  // as agentrust_runtime.signed_changes.rules_commitment
+    expect(await rulesCommitment(["prefer: café \u201cquoted\u201d \\ \"x\"\n", "restrict tool rm", "\u2028\u007f\u0001"], salt))
+      .toBe("sha256:7f46509ba3edb069e25771c5642ec24e7c811d2464bc17b87dcd68151ff8232e");
+    expect(await rulesCommitment([], salt))
+      .toBe("sha256:945db529bd0b0ebdae7c6fbe96d40521bc17834eee7d7f7741a922121ab1d80d");
   });
 });

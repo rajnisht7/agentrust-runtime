@@ -436,7 +436,7 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
         if result.restart is None or result.run_id is None:
             break
         added = list(result.restart)
-        continues = {"run": result.run_id, "by": "local-user"}
+        continues = {"run": result.run_id, "by": "local-user", **(result.rerun_link or {})}
         print("agentrust: re-running the agent" + (f" with your new rules: {'; '.join(added)}"
                                                     if added else ""), file=sys.stderr)
     if result.report is not None:

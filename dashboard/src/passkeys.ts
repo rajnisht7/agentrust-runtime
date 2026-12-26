@@ -127,7 +127,8 @@ export type AnswerMembers = Record<string, unknown>;
 /** Sign an answer of *kind* (approval, path_choice) with one of *approvers*:
  * the statement of the block the gateway will make, over *run_id* and *members*.
  * Returns the signature, or throws (cancelled, no such passkey here). */
-export async function signAnswer(kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input", runId: string,
+export async function signAnswer(kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input" | "stop" | "rerun",
+                                 runId: string,
                                  members: AnswerMembers,
                                  approvers: readonly Approver[]): Promise<PasskeySignature> {
   const why = passkeysUnavailable();

@@ -73,7 +73,7 @@ from agentrust_trace.sign import key_to_jwk, load_key
 from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from agentrust_runtime import asks
+from agentrust_runtime import asks, signed_changes
 from agentrust_runtime.controls import Controls
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
 from agentrust_runtime.watch import MECHANISM, Watch, unavailable
@@ -103,6 +103,8 @@ LAUNCH = "launch.json"
 RERUN_ENV = "AGENTRUST_RERUN"
 #: Who a person is, as the run's blocks name the one running it.
 PERSON = "local-user"
+#: Who re-ran a run with `agentrust rerun`, in a terminal (not asked to sign).
+COMMAND_LINE = "command-line"
 #: The rules of the run's controls as written (patterns, reasons, the text added
 #: to each model call) and the salt of their commitments: for the run's owner only.
 CONTROLS_FILE = "controls.json"
@@ -165,6 +167,9 @@ class RunResult:
     run_id: str | None = None
     #: A person stopped the run to restart it with these rules (its own, added).
     restart: list[str] | None = None
+    #: For a re-run: what the next attempt's continues records of the person's
+    #: signature (``rules``, ``nonce``, ``signed``), beside ``run`` and ``by``.
+    rerun_link: dict[str, Any] | None = None
 
 
 def prepare_contract(
@@ -335,7 +340,7 @@ class RecordedRun:
         name: str | None = None,
         command: list[str] | None = None,
         parent: Mapping[str, str] | None = None,
-        continues: Mapping[str, str] | None = None,
+        continues: Mapping[str, Any] | None = None,
         delegate: Mapping[str, str] | None = None,
         restartable: bool = False,
         relaunch: Sequence[str] | None = None,
@@ -428,6 +433,8 @@ class RecordedRun:
         self.restart: list[str] | None = None
         #: A person stopped it from the dashboard (a stop, not a block).
         self.person_stopped = False
+        #: What run_end records of a person's stop or re-run (who, its signature).
+        self.person_stop: dict[str, Any] | None = None
         # A person may restart it from the dashboard: the launcher starts the
         # agent again (asks.RESTARTABLE marks the run so).
         self.restartable = restartable
@@ -618,6 +625,21 @@ class RecordedRun:
         entries, self._asks_read = asks.read(self.directory / asks.ASKS, self._asks_read)
         for entry in entries:
             restart = entry.get("restart")
+            person = (isinstance(restart, list) and all(isinstance(r, str) for r in restart)) or (
+                entry.get("stop") == "person" and entry.get("by") == PERSON)
+            if person:
+                # Taken only signed, when the contract pins approvers; what run_end
+                # (and the next attempt's continues) records of the signature.
+                recorded, refused = signed_changes.request(
+                    getattr(self, "run_id", None),
+                    (self.contract.get("approvals") or {}).get("approvers") or [], entry)
+                if refused is not None or recorded is None:
+                    nonce = entry.get("nonce")
+                    asks.append(self.directory / asks.ASKS,
+                                {"unsigned_change": nonce if isinstance(nonce, str) else None,
+                                 "edge": "wrapper", "why": refused or "invalid"})
+                    continue
+                self.person_stop = {"by": PERSON, **recorded}
             if isinstance(restart, list) and all(isinstance(r, str) for r in restart):
                 # A person re-runs it: this run stops, and its caller starts the
                 # agent again (run_start continues), with exactly these rules as
@@ -788,8 +810,9 @@ class RecordedRun:
         self._wrapper.close()
         last = {name: tip for name, tip in self._tips.read().items() if name != "wrapper"}
         how = _how(agent_exit) if agent_exit is not None else {}
+        stop = {"stop": self.person_stop} if self.person_stop is not None else {}
         self.end = self._wrapper.append(
-            "run_end", {"outcome": outcome, **how}, parents=sorted(last.values()))
+            "run_end", {"outcome": outcome, **how, **stop}, parents=sorted(last.values()))
         for edge in self.edges.values():
             if edge.run_file is not None:
                 edge.run_file.unlink(missing_ok=True)  # no one adds blocks to this run now
@@ -819,7 +842,8 @@ def rerun_request(environ: MutableMapping[str, str] | None = None
     if not isinstance(run, str) or not isinstance(rules, list) \
             or not all(isinstance(r, str) for r in rules):
         raise RunError(f"{RERUN_ENV} is not what `agentrust rerun` sets")
-    return list(rules), {"run": run, "by": PERSON}
+    # From a terminal: no passkey signs there, and it could start any run anyway.
+    return list(rules), {"run": run, "by": COMMAND_LINE}
 
 
 def run_agent(
@@ -839,7 +863,7 @@ def run_agent(
     arguments: Callable[[Mapping[str, str]], Sequence[str]] | None = None,
     watch: Watch | None = None,
     controls: Controls | None = None,
-    continues: Mapping[str, str] | None = None,
+    continues: Mapping[str, Any] | None = None,
     restartable: bool = False,
     relaunch: Sequence[str] | None = None,
     own_rules: Sequence[str] = (),
@@ -903,9 +927,14 @@ def run_agent(
                 outcome = "blocked"
         finally:
             recorded.finish(outcome, returned)
+    stop = recorded.person_stop or {}
+    link: dict[str, Any] = {k: stop[k] for k in ("nonce", "signed") if k in stop}
+    if "rerun" in stop:
+        link["rules"] = stop["rerun"]
     return RunResult(exit_code=exit_code, directory=recorded.directory, bundle=recorded.bundle,
                      report=recorded.report, notes=recorded.notes,
-                     run_id=getattr(recorded, "run_id", None), restart=recorded.restart)
+                     run_id=getattr(recorded, "run_id", None), restart=recorded.restart,
+                     rerun_link=link if recorded.restart is not None else None)
 
 
 @contextlib.contextmanager

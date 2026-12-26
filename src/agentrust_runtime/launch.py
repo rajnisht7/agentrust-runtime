@@ -667,7 +667,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         if result.restart is None or result.run_id is None:
             break
         added = list(result.restart)  # exactly the new attempt's own (none: the first's)
-        continues = {"run": result.run_id, "by": "local-user"}
+        continues = {"run": result.run_id, "by": "local-user", **(result.rerun_link or {})}
         restarts += 1
         say(f"re-running {profile.title}" + (f" with your new rules: {'; '.join(added)}"
                                               if added else ", with the first attempt's rules"))

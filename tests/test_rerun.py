@@ -60,8 +60,9 @@ def test_an_ended_run_is_re_run_as_its_next_attempt(tmp_path: pathlib.Path, upst
     assert done.returncode == 0, done.stderr[-800:]
     assert "re-running" in done.stderr and "be brief" in done.stderr
     [second] = [r for r in (tmp_path / "runs").iterdir() if r != first]
+    # From a terminal: by command-line, not asked for a passkey's signature.
     assert _start(second)["body"]["continues"] == {"run": block_digest(_start(first)),
-                                                   "by": "local-user"}
+                                                   "by": "command-line"}
     assert json.loads((second / "controls.json").read_text())["run_prefer"] == ["be brief"]
     # Again from the second, with no rules: the first attempt's (none of the second's).
     done = _agentrust("rerun", str(second), cwd=elsewhere)

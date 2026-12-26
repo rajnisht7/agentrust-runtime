@@ -388,6 +388,23 @@ def _regular(fd: int) -> bool:
     return stat.S_ISREG(os.fstat(fd).st_mode)
 
 
+def _unsigned_request(path: pathlib.Path, body: dict[str, Any]
+                      ) -> tuple[int, dict[str, Any]] | None:
+    """A refusal for a stop or re-run that the run's approvers did not sign (the
+    wrapper checks again before it acts), or None."""
+    from agentrust_runtime import signed_changes
+
+    run_id, approvers = signed_changes.run_signing(path.parent)
+    entry = dict(body)
+    if isinstance(entry.get("restart"), list):
+        entry["restart"] = [r.strip() for r in entry["restart"] if isinstance(r, str)]
+    _, why = signed_changes.request(run_id, approvers, entry)
+    if why is None:
+        return None
+    return 403, {"error": "not taken: this run takes a stop or re-run only signed with your "
+                          f"passkey ({why})", "unsigned": why}
+
+
 def takes_rules(directory: pathlib.Path) -> bool:
     """Whether the run in *directory* had a model gateway, which enforces a run's
     own rules: only then may it be re-run with new ones."""
@@ -410,16 +427,20 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     ``{"authority": "revoke" | "restore", "kind", "name" | "approval"}``
     revokes or restores what the agent may do."""
     if isinstance(body, dict) and body.get("stop") == "person":
-        if set(body) != {"stop"}:
-            return 400, {"error": 'send {"stop": "person"}'}
+        if not set(body) <= {"stop", "nonce", "passkey"}:
+            return 400, {"error": 'send {"stop": "person"}, and optionally "nonce", "passkey"'}
+        if (no := _unsigned_request(path, body)) is not None:
+            return no
         try:
-            append(path, {"stop": "person", "by": "local-user"})
+            append(path, {"stop": "person", "by": "local-user",
+                          **{k: body[k] for k in ("nonce", "passkey") if k in body}})
         except OSError:
             return 500, {"error": "the stop could not be written"}
         return 200, {"stop": "person"}
     if isinstance(body, dict) and "restart" in body:
         rules = body["restart"]
-        if (set(body) != {"restart"} or not isinstance(rules, list) or len(rules) > 32
+        if (not set(body) <= {"restart", "salt", "nonce", "passkey"} or not isinstance(rules, list)
+                or len(rules) > 32
                 or not all(isinstance(r, str) and len(r) <= 1024 for r in rules)):
             return 400, {"error": 'send {"restart": [up to 32 rule lines]} (none: the first '
                                   "attempt's rules)"}
@@ -435,8 +456,11 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
             controls.with_run(controls.Controls(), rules)  # each must be a rule the run takes
         except ValueError as exc:
             return 400, {"error": str(exc)}
+        if (no := _unsigned_request(path, body)) is not None:
+            return no
         try:
-            append(path, {"restart": [r.strip() for r in rules]})
+            append(path, {"restart": [r.strip() for r in rules],
+                          **{k: body[k] for k in ("salt", "nonce", "passkey") if k in body}})
         except OSError:
             return 500, {"error": "the restart could not be written"}
         return 200, {"restart": len(rules)}

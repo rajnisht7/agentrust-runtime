@@ -164,12 +164,33 @@ export async function addRule(run: string, line: string): Promise<string | null>
 /** Restart *run*'s agent with *rules* (controls.md lines) added as the new
  * run's own: the run stops, the launcher starts the next. Null, or what went wrong. */
 export async function restartWith(run: string, rules: string[]): Promise<string | null> {
-  return post(run, { restart: rules });
+  // Signed (when the run pins passkeys) over the next attempt's rules, committed with a salt.
+  const salt = freshSalt();
+  const nonce = freshNonce();
+  const committed = await rulesCommitment(rules.map((r) => r.trim()), salt.bytes);
+  const passkey = await signed(run, () => ["rerun", { rules: committed, nonce }]);
+  if (typeof passkey === "string") return passkey;
+  return post(run, { restart: rules, salt: salt.text, ...(passkey ? { nonce, passkey } : {}) });
 }
 
 /** Stop *run* now: the wrapper ends the agent, and cMCP refuses every call after. */
 export async function stopRun(run: string): Promise<string | null> {
-  return post(run, { stop: "person" });
+  const nonce = freshNonce();
+  const passkey = await signed(run, () => ["stop", { nonce }]);
+  if (typeof passkey === "string") return passkey;
+  return post(run, { stop: "person", ...(passkey ? { nonce, passkey } : {}) });
+}
+
+/** What a re-run's signature binds of the next attempt's *rules*: "sha256:" and
+ * the hex SHA-256 of *salt*, then the RFC 8785 bytes of the list of rule lines
+ * (for a list of strings, its JSON as JavaScript writes it). */
+export async function rulesCommitment(rules: readonly string[], salt: Uint8Array): Promise<string> {
+  const text = new TextEncoder().encode(JSON.stringify(rules));
+  const joined = new Uint8Array(salt.length + text.length);
+  joined.set(salt);
+  joined.set(text, salt.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", joined));
+  return `sha256:${[...digest].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 /** How a run is re-run (the service's answer), or null when it cannot be. */
@@ -357,7 +378,7 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
-type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input",
+type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input" | "stop" | "rerun",
                members: Record<string, unknown>] | null;
 
 /** What the watch records of a person's answer to a call it held, as they sign it. */

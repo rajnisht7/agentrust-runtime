@@ -332,8 +332,14 @@ needs it (Allow once, Restore, Keep revoked), is signed the same way, with a
 fresh nonce: the edge that enforces it (the model gateway for models and
 allowances, cMCP for tools and exceptions, the cA2A edge for agents) takes the
 change only if your passkey signed exactly it, and never the same signed change
-twice. A change the agent writes itself is not taken. A stop is not signed: it
-only takes everything away, and the edges and the wrapper make it. A call the
+twice. A change the agent writes itself is not taken. **Stop run** and
+**Re-run** are signed too: the page asks the passkey to sign the stop, or the
+re-run with a commitment to the next attempt's rules, and the dashboard and then
+the wrapper take it only signed. The run's `run_end` records the signature, and
+for a re-run so does the next attempt's `run_start`. A stop an edge or the
+wrapper makes (a limit, a refusal) is not signed: it only takes everything away.
+A re-run started in a terminal (`agentrust rerun`) is not signed either: no
+passkey signs there, and the record says so (`by` `command-line`). A call the
 watch held (one that breaks a restriction in your controls) is signed too:
 the watch edge checks your answer before the call may go on, as the record
 will commit to its target, so an answer you did not sign never lets it through.

@@ -27,6 +27,8 @@ dependencies = [
     # Some agents compress their requests with zstd (Codex); the standard library
     # reads it from Python 3.14.
     "zstandard>=0.23; python_version < '3.14'",
+    # A re-run's signature binds the next attempt's rules in their RFC 8785 form.
+    "rfc8785>=0.1.4",
 ]
 
 [project.optional-dependencies]

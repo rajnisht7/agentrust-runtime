@@ -422,3 +422,66 @@ def test_a_tools_question_is_answered_signed_with_the_passkey(page: Any, setup: 
             process.kill()
         stop()
     assert page.problems == []
+
+
+def test_a_stop_and_a_re_run_from_the_page_are_signed(page: Any, setup: dict[str, Any],
+                                                      tmp_path: pathlib.Path) -> None:
+    """Re-run, then stop, from the run's header: each signed by the passkey; one
+    sent unsigned (as any program could) is refused at once and said."""
+    config = tmp_path / "config"
+    keys = config / "agentrust" / passkeys.FILE
+    runs = tmp_path / "runs"
+    runs.mkdir(mode=0o700)
+    app = create_app(runs, approvers=keys, poll=0.1)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")
+    process = None
+    try:
+        mine = _set_up_passkey(page, here, app, keys)
+        process, first = _held(setup, runs, config)
+        cookie = page.context.cookies()[0]
+        sent = httpx.post(f"{url}/api/runs/{first.name}/asks",
+                          content=json.dumps({"stop": "person"}),
+                          headers={"content-type": "application/json", "origin": url},
+                          cookies={COOKIE: cookie["value"]})
+        assert sent.status_code == 403 and sent.json()["unsigned"] == "missing"
+        page.goto(f"{here}/#run={first.name}")
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=20000)
+        page.get_by_test_id("rerun-open").click()
+        page.get_by_test_id("rerun-same").click()
+        page.get_by_test_id("rerun-same").click()  # confirmed: signed, then sent
+        sync_api.expect(page.get_by_test_id("rerun-result")).to_contain_text("Re-running",
+                                                                            timeout=15000)
+        deadline = time.monotonic() + 60
+        second = None
+        while time.monotonic() < deadline and second is None:
+            later = [d for d in sorted(runs.iterdir()) if d != first]
+            if later and (later[0] / asks.ASKS).exists() and asks.waiting(later[0] / asks.ASKS):
+                second = later[0]
+            time.sleep(0.1)
+        assert second is not None
+        page.goto(f"{here}/#run={second.name}")
+        sync_api.expect(page.get_by_test_id("ask")).to_be_visible(timeout=20000)
+        button = page.get_by_test_id("run-stop").first
+        button.click()
+        button.click()  # signed, then sent
+        assert process.wait(60) is not None
+        old = json.loads((first / "bundle.json").read_text())
+        new = json.loads((second / "bundle.json").read_text())
+        rerun = old["blocks"][-1]["body"]["stop"]
+        assert answers.check_signed(answers.stop_answer(old["blocks"][-1]["run_id"], rerun),
+                                    [mine]) is None
+        start = next(b for b in new["blocks"] if b["kind"] == "run_start")
+        assert answers.check_signed(answers.rerun_answer(start["body"]["continues"]),
+                                    [mine]) is None
+        ended = new["blocks"][-1]
+        assert answers.check_signed(answers.stop_answer(ended["run_id"], ended["body"]["stop"]),
+                                    [mine]) is None
+        for bundle in (old, new):
+            report = run_report(bundle["blocks"], bundle["contract"])
+            assert [f for f in report["signals"] or [] if f["signal"] == "answer_unsigned"] == []
+    finally:
+        if process is not None:
+            process.kill()
+        stop()
+    assert page.problems == []
