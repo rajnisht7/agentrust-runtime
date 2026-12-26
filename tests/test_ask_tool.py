@@ -111,10 +111,16 @@ def test_outside_a_run_no_one_is_asked(monkeypatch):
 
 
 def _signed(answer: dict[str, Any], ask_id: str, nonce: str | None = None) -> dict[str, Any]:
+    """Signed as the page signs it: over a commitment to the answer, with the
+    salt the page chose sent beside it."""
+    from agentrust_trace.answers import input_commitment
+
     nonce = nonce or b64(secrets.token_bytes(18))
-    return {"allow": True, "input": answer, "nonce": nonce,
+    salt = secrets.token_bytes(18)
+    committed = input_commitment(answer, salt)
+    return {"allow": True, "input": answer, "nonce": nonce, "salt": b64(salt),
             "passkey": MINE.sign_body("input", block_digest(START),
-                                      {"ask": ask_id, "input": answer, "nonce": nonce})}
+                                      {"ask": ask_id, "input": committed, "nonce": nonce})}
 
 
 def test_with_passkeys_only_a_signed_answer_counts(tmp_path, monkeypatch):
@@ -132,6 +138,12 @@ def test_with_passkeys_only_a_signed_answer_counts(tmp_path, monkeypatch):
                 time.sleep(0.3)
                 asks.append(path, {"answer": ask_id, **_signed({"answer": "Rome"}, "other")})
                 time.sleep(0.3)
+                asks.append(path, {"answer": ask_id, **{**_signed({"answer": "Paris"}, ask_id),
+                                                        "salt": "short"}})
+                time.sleep(0.3)
+                stray = _signed({"answer": "Paris"}, ask_id)  # base64 would skip the "!"
+                asks.append(path, {"answer": ask_id, **stray, "salt": "!" + stray["salt"]})
+                time.sleep(0.3)
                 asks.append(path, {"answer": ask_id, **_signed({"answer": "Paris"}, ask_id)})
                 return
             time.sleep(0.05)
@@ -140,7 +152,7 @@ def test_with_passkeys_only_a_signed_answer_counts(tmp_path, monkeypatch):
     ok, text = tool.ask({"question": "Where?"}, wait=20, poll=0.05)
     assert ok and json.loads(text)["answer"] == {"answer": "Paris"}
     refused = [e["why"] for e in asks.read(path)[0] if "unsigned" in e]
-    assert refused == ["missing", "invalid"]
+    assert refused == ["missing", "invalid", "invalid", "invalid"]
 
 
 def test_the_tool_answers_mcp(monkeypatch):
@@ -162,7 +174,7 @@ def test_an_input_goes_only_to_a_question_the_agent_asked(tmp_path, value):
     asks.create(path)
     asks.append(path, {"ask": "a1", "edge": "model-gateway", "call": None, "index": 0,
                        "tool": "t", "until": time.time() + 60})
-    with pytest.raises(ValueError, match="question the agent asked"):
+    with pytest.raises(ValueError, match="question the agent or a tool asked"):
         asks.answer(path, "a1", True, input=value)
     asks.append(path, {"ask": "p1", "edge": "person", "tool": "person.ask", "question": "q",
                        "fields": [], "until": time.time() + 60})

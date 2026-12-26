@@ -6,10 +6,10 @@ It signs nothing itself: cMCP records the call (the question) and its result
 (the answer, or that none came), as for any tool. The question goes into the
 run's answers file (``AGENTRUST_RUN_DIR``, which the wrapper gives cMCP); the
 dashboard writes the answer there. In a run that pins the person's passkeys, an
-answer counts only signed by one of them, over exactly what it answers (trace-
-spec docs/rfcs/signed-answers.md, ``input``); one that is not is said in the
-file and the question stays open. Outside a run it still lists the tool and
-answers every call that no one can be asked.
+answer counts only signed by one of them, over the question and a commitment
+to exactly what it answers (trace-spec docs/rfcs/signed-answers.md, ``input``);
+one that is not is said in the file and the question stays open. Outside a run
+it still lists the tool and answers every call that no one can be asked.
 
     servers:
       - name: Person
@@ -112,6 +112,22 @@ def checked_input(fields: list[dict[str, Any]], given: Any) -> dict[str, Any] | 
     return dict(given)
 
 
+def _committed(given: dict[str, Any], salt: Any) -> str | None:
+    """The commitment a signed answer covers: over the salt the person's page
+    sent with it (base64url, 16 to 64 bytes) then the answer; None without one."""
+    import base64
+    import binascii
+
+    from agentrust_trace.answers import input_commitment
+
+    if not isinstance(salt, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22,86}", salt):
+        return None
+    try:
+        return input_commitment(given, base64.urlsafe_b64decode(salt + "=" * (-len(salt) % 4)))
+    except (binascii.Error, ValueError):
+        return None
+
+
 def _run(directory: pathlib.Path) -> tuple[str, list[dict[str, Any]]]:
     """The run's id (its run_start's digest) and the passkeys it pins (none: answers
     need no signature)."""
@@ -165,11 +181,12 @@ def ask(arguments: Any, *, wait: float | None = None, poll: float = 0.2) -> tupl
                 from agentrust_trace.answers import check_signed
 
                 nonce = entry.get("nonce")
-                body = {"ask": ask_id, "input": given, "nonce": nonce,
+                committed = _committed(given, entry.get("salt"))
+                body = {"ask": ask_id, "input": committed, "nonce": nonce,
                         **({"signed": entry["passkey"]}
                            if isinstance(entry.get("passkey"), dict) else {})}
                 why = ("missing" if "signed" not in body
-                       else "invalid" if not isinstance(nonce, str)
+                       else "invalid" if not isinstance(nonce, str) or committed is None
                        else check_signed({"run_id": run_id, "kind": "input", "body": body},
                                          approvers))
                 if why is not None:

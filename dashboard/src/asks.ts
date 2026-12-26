@@ -6,7 +6,7 @@
 // that call: where the action's own block appears once it is approved.
 
 import { checkedTask } from "./naming";
-import { encodeBase64url } from "@agentrust-io/trust-record-verify";
+import { encodeBase64url, inputCommitment } from "@agentrust-io/trust-record-verify";
 import { signAnswer, type Approver, type PasskeySignature } from "./passkeys";
 import { freshSalt, ruleMembers } from "./added";
 
@@ -16,6 +16,41 @@ export interface QuestionField {
   type: "text" | "number" | "yes_no" | "choice";
   label?: string;
   options?: string[];
+  /** May be left empty (a tool's form names the fields it requires). */
+  optional?: boolean;
+  /** A whole number only. */
+  integer?: boolean;
+  /** What the field is for, as the tool describes it. */
+  hint?: string;
+}
+
+/** The form a question asks you to fill: the agent's fields (person.ask), or a
+ * tool's MCP form schema (a flat object of strings, numbers, integers,
+ * booleans, a string one of an enum). Null for a form this page cannot show. */
+export function questionFields(ask: Ask): QuestionField[] | null {
+  if (ask.fields) return ask.fields;
+  const schema = ask.schema;
+  const properties = schema?.properties;
+  if (!properties || typeof properties !== "object") return null;
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  const out: QuestionField[] = [];
+  for (const [name, raw] of Object.entries(properties as Record<string, Record<string, unknown>>)) {
+    const enumerated = Array.isArray(raw.enum) && raw.enum.every((e) => typeof e === "string")
+      ? (raw.enum as string[]) : null;
+    const type = raw.type === "boolean" ? "yes_no" as const
+      : raw.type === "number" || raw.type === "integer" ? "number" as const
+      : raw.type === "string" ? (enumerated ? "choice" as const : "text" as const) : null;
+    if (!type) return null;
+    out.push({
+      name, type,
+      ...(typeof raw.title === "string" ? { label: raw.title } : {}),
+      ...(typeof raw.description === "string" ? { hint: raw.description } : {}),
+      ...(enumerated ? { options: enumerated } : {}),
+      ...(raw.type === "integer" ? { integer: true } : {}),
+      ...(required.includes(name) ? {} : { optional: true }),
+    });
+  }
+  return out.length ? out : null;
 }
 
 export interface Ask {
@@ -53,6 +88,8 @@ export interface Ask {
    * the answer it needs. */
   question?: string;
   fields?: QuestionField[];
+  /** A tool's question through cMCP: its MCP form schema. */
+  schema?: { properties?: unknown; required?: unknown };
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */
@@ -278,12 +315,14 @@ export async function answerAsk(run: string, id: string, allow: boolean, remembe
  * decline it (null). In a run that pins passkeys, signed over exactly that. */
 export async function answerQuestion(run: string, id: string, input: Record<string, unknown> | null,
 ): Promise<string | null> {
+  if (input === null) return post(run, { id, allow: false });
+  // Signed and recorded as a commitment to the answer, made with a salt chosen here.
   const nonce = freshNonce();
-  const passkey = input === null ? null
-    : await signed(run, () => ["input", { ask: id, input, nonce }]);
+  const salt = freshSalt();
+  const passkey = await signed(run, async () => ["input", {
+    ask: id, input: await inputCommitment(input, salt.bytes), nonce }]);
   if (typeof passkey === "string") return passkey;
-  return post(run, { id, allow: input !== null, ...(input !== null ? { input } : {}),
-                     ...(passkey ? { passkey, nonce } : {}) });
+  return post(run, { id, allow: true, input, salt: salt.text, ...(passkey ? { passkey, nonce } : {}) });
 }
 
 /** *values* (as typed in the form) as the answer *fields* need: numbers as
@@ -294,10 +333,13 @@ export function questionInput(fields: readonly QuestionField[], values: Record<s
   for (const field of fields) {
     const value = values[field.name];
     const name = field.label ?? field.name;
+    const empty = value === undefined || (typeof value === "string" && value.trim() === "");
+    if (field.optional && field.type !== "yes_no" && empty) continue;  // left out
     if (field.type === "yes_no") out[field.name] = value === true;
     else if (field.type === "number") {
       const n = typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
       if (!Number.isFinite(n)) return `${name}: give a number`;
+      if (field.integer && !Number.isInteger(n)) return `${name}: give a whole number`;
       out[field.name] = n;
     } else if (field.type === "choice") {
       if (typeof value !== "string" || !field.options?.includes(value)) return `${name}: choose one`;

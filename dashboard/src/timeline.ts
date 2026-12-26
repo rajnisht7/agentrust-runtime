@@ -5,7 +5,7 @@
 // that asked to your answer, a hand-off from the delegation to its result.
 
 import type { Ask, Ways } from "./asks";
-import type { Node } from "./model";
+import { inputLabel, type Node } from "./model";
 
 export type SpanKind = "model" | "tool" | "wait" | "choose" | "handoff" | "machine" | "point";
 
@@ -126,6 +126,10 @@ export function timelineOf(nodes: readonly Node[], asks: readonly Ask[] = [], wa
       }
       case "activity":
         spans.push({ ...base, start: t, end: t, kind: "machine", label: "on the machine", short: "machine" });
+        break;
+      case "input":  // your answer to a tool's question: on your row
+        spans.push({ ...base, lane: YOU, start: t, end: t, kind: "point", short: "answer",
+                     label: inputLabel(body) });
         break;
       case "rule":  // a rule you added: on your row, where you added it
         spans.push({ ...base, lane: YOU, start: t, end: t, kind: "point", short: "rule",

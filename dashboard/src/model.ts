@@ -879,6 +879,8 @@ export function describe(block: Block, run?: readonly Block[]): string {
       return authorityLabel(body);
     case "rule":
       return ruleLabel(body);
+    case "input":
+      return inputLabel(body);
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":
@@ -968,6 +970,14 @@ export function span(seconds: number): string {
 
 /** A change to what the agent may do, as its step reads. */
 /** A rule a person added during the run, in a few words. */
+/** A person's answer to what a tool asked for during a call (an input block). */
+export function inputLabel(body: Record<string, unknown>): string {
+  if (body.action === "accept") return "you answered the tool's question";
+  if (body.action === "decline") return "you declined the tool's question";
+  return body.by === "timeout" ? "no one answered the tool's question in time"
+    : "the tool's question was not put to you";
+}
+
 export function ruleLabel(body: Record<string, unknown>, text?: string): string {
   const restrict = body.restrict as { kind?: unknown; pattern?: unknown } | undefined;
   if (restrict) {

@@ -451,7 +451,7 @@ class Runs:
                  "seconds_left": max(0, round(float(e["until"]) - now)),
                  **{k: e[k] for k in ("handover", "agent", "child_run", "authority", "edge", "held",
                                       "maybe_done", "unsigned", "record_tool", "commitment",
-                                      "question", "fields")
+                                      "question", "fields", "schema")
                     if k in e}}
                 for e in asks.waiting(directory / asks.ASKS, now)]
 

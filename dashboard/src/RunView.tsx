@@ -24,7 +24,7 @@ import { RulePicker } from "./RulePicker";
 import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
-import { addRule, answerAsk, answerQuestion, checkedGuidance, questionInput, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
+import { addRule, answerAsk, answerQuestion, checkedGuidance, questionFields, questionInput, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -1775,7 +1775,7 @@ function WaysDetail({ ways, left, busy, onChoose }: {
 function QuestionDetail({ ask, left, busy, onAnswer }: {
   ask: Ask; left: number; busy: boolean; onAnswer: (input: Record<string, unknown> | null) => void;
 }) {
-  const fields = ask.fields ?? [];
+  const fields = questionFields(ask);
   const [values, setValues] = useState<Record<string, string | boolean>>({});
   const [problem, setProblem] = useState<string | null>(null);
   const set = (name: string, value: string | boolean) => setValues((v) => ({ ...v, [name]: value }));
@@ -1783,14 +1783,18 @@ function QuestionDetail({ ask, left, busy, onAnswer }: {
   return (
     <form data-testid="question-detail" onSubmit={(e) => {
       e.preventDefault();
+      if (!fields) return;
       const input = questionInput(fields, values);
       if (typeof input === "string") return setProblem(input);
       setProblem(null);
       onAnswer(input);
     }}>
-      <h3 className="mb-1 text-sm font-semibold">The agent asks you</h3>
+      <h3 className="mb-1 text-sm font-semibold">{ask.schema ? `The tool ${ask.tool} asks you` : "The agent asks you"}</h3>
       <p className="mb-3 whitespace-pre-wrap" data-testid="question-text">{ask.question}</p>
-      {fields.map((field) => {
+      {!fields && (
+        <p className="mb-2 text-amber-800 dark:text-amber-300" data-testid="question-unshown">
+          This form has fields this page cannot show; you can only decline it.</p>)}
+      {(fields ?? []).map((field) => {
         const label = field.label ?? field.name.replaceAll("_", " ");
         const id = `q-${ask.id}-${field.name}`;
         return (
@@ -1803,7 +1807,9 @@ function QuestionDetail({ ask, left, busy, onAnswer }: {
               </label>
             ) : (
               <>
-                <label htmlFor={id} className="mb-0.5 block font-medium">{label}</label>
+                <label htmlFor={id} className="mb-0.5 block font-medium">
+                  {label}{field.optional && <span className="font-normal text-neutral-500"> (optional)</span>}</label>
+                {field.hint && <p className="mb-0.5 text-neutral-500">{field.hint}</p>}
                 {field.type === "choice" ? (
                   <select id={id} value={String(values[field.name] ?? "")} className={box}
                           data-testid={`question-${field.name}`} onChange={(e) => set(field.name, e.target.value)}>
@@ -1811,7 +1817,8 @@ function QuestionDetail({ ask, left, busy, onAnswer }: {
                     {(field.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
                   </select>
                 ) : (
-                  <input id={id} type={field.type === "number" ? "number" : "text"} step="any" className={box}
+                  <input id={id} type={field.type === "number" ? "number" : "text"}
+                         step={field.integer ? 1 : "any"} className={box}
                          value={String(values[field.name] ?? "")} data-testid={`question-${field.name}`}
                          onChange={(e) => set(field.name, e.target.value)} />
                 )}
@@ -1822,14 +1829,17 @@ function QuestionDetail({ ask, left, busy, onAnswer }: {
       })}
       {problem && <p className="mb-2 text-red-700 dark:text-red-400" data-testid="question-problem">{problem}</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="submit" disabled={busy} data-testid="question-send"
+        <button type="submit" disabled={busy || !fields} data-testid="question-send"
                 className="rounded bg-sky-700 px-2 py-1 text-white hover:bg-sky-800 disabled:opacity-50">Send answer</button>
         <button type="button" disabled={busy} onClick={() => onAnswer(null)} data-testid="question-decline"
                 className="rounded bg-neutral-500 px-2 py-1 text-white hover:bg-neutral-600 disabled:opacity-50">Decline</button>
       </div>
       <p className="mt-3 text-neutral-500">
-        Not answered in {left} s, the agent is told no one answered. cMCP records the question and your answer as the
-        tool's call and result.
+        {ask.schema
+          ? <>Not answered in {left} s, the tool is told you did not answer. Your answer goes to the tool, which then
+              finishes the call.</>
+          : <>Not answered in {left} s, the agent is told no one answered. cMCP records the question and your answer
+              as the tool's call and result.</>}
       </p>
     </form>
   );

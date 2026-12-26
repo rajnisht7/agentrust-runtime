@@ -618,7 +618,18 @@ with its options). The question shows in the dashboard as **The agent asks**;
 you declined, or, after 5 minutes (`AGENTRUST_ASK_SECONDS`), that no one
 answered. cMCP records the question and the answer as the tool's call and
 result, as for any tool. In a run that pins your passkeys, an answer counts only
-signed by one, over exactly what it answers and the question it answers.
+signed by one, over the question it answers and a commitment to exactly what it
+says.
+
+A tool can ask too. When cMCP has the run's answers file, it tells tool
+servers it can put a form to a person (MCP 2026-07-28 elicitation): a tool that
+needs something during a call (a city, a number of nights) gets its form shown
+here as **The tool … asks you**, with the fields its schema names (optional ones
+marked, whole numbers checked). cMCP checks your answer against the form, signs
+an `input` block into the record (what was asked, what the tool was told:
+accept with your answer, decline, or cancel when no one answered), and calls the
+tool again with it. With Details on, the step shows the question and your
+answer. A form with fields the page cannot show can only be declined.
 
 ## Dashboard
 

@@ -173,7 +173,7 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
            explore: bool = False, handover: str | None = None,
            keep: list[str] | None = None, restore: bool = False, again: bool = False,
            passkey: dict[str, str] | None = None, nonce: str | None = None,
-           input: dict[str, Any] | None = None) -> bool:
+           input: dict[str, Any] | None = None, salt: str | None = None) -> bool:
     """Answer *ask* if it is still open. False when nothing waits for that answer.
     Allowing an action that may have happened already (``maybe_done``), it is
     retried as the same operation, which a service with a Commit Guard does at
@@ -214,12 +214,14 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         entry["restore"] = True
     if again:
         entry["again"] = True
-    if input is not None and (not allow or open_[ask].get("edge") != "person"):
-        raise ValueError("an input answers a question the agent asked, allowing it")
+    # A question: the agent's (person.ask) or a tool's through cMCP (elicitation).
+    question = "question" in open_[ask]
+    if input is not None and (not allow or not question):
+        raise ValueError("an input answers a question the agent or a tool asked, allowing it")
     if nonce is not None and (passkey is None or not (
-            "authority" in open_[ask] or open_[ask].get("edge") in ("watch", "person"))):
+            "authority" in open_[ask] or open_[ask].get("edge") == "watch" or question)):
         raise ValueError("a nonce goes with a signed answer to a held use of what was revoked, "
-                         "or to a call the watch held")
+                         "to a call the watch held, or to a question")
     if passkey is not None:
         entry["passkey"] = _passkey(passkey)
     if nonce is not None:
@@ -228,6 +230,12 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
         if not isinstance(input, dict) or len(json.dumps(input)) > 16384:
             raise ValueError("an input is an object of the fields asked for")
         entry["input"] = input
+        if salt is not None:
+            if not isinstance(salt, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22,86}", salt):
+                raise ValueError("a salt is 16 to 64 bytes, base64url")
+            entry["salt"] = salt
+    elif salt is not None:
+        raise ValueError("a salt goes with an input")
     append(path, entry)
     return True
 
@@ -447,7 +455,7 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
     if (not isinstance(body, dict)
             or not {"id", "allow"} <= set(body) <= {"id", "allow", "remember", "explore",
                                                     "handover", "keep", "restore", "again",
-                                                    "passkey", "nonce", "input"}
+                                                    "passkey", "nonce", "input", "salt"}
             or body.get("restore") not in (None, True)
             or body.get("again") not in (None, True)
             or not isinstance(body["id"], str) or not isinstance(body["allow"], bool)
@@ -462,7 +470,8 @@ def reply(path: pathlib.Path, body: Any) -> tuple[int, dict[str, Any]]:
                       explore=body.get("explore") is True, handover=body.get("handover"),
                       keep=body.get("keep"), restore=body.get("restore") is True,
                       again=body.get("again") is True, passkey=body.get("passkey"),
-                      nonce=body.get("nonce"), input=body.get("input"))
+                      nonce=body.get("nonce"), input=body.get("input"),
+                      salt=body.get("salt"))
     except ValueError as exc:
         return 400, {"error": str(exc)}
     except OSError:

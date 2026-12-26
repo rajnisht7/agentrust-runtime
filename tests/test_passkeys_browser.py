@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -293,5 +294,131 @@ def test_an_answer_to_a_call_the_watch_held_is_signed_over_its_target(
                           "nonce": given["nonce"], "signed": given["passkey"]}}
         assert answers.check_signed(block, [mine]) is None  # as the watch edge checks it
     finally:
+        stop()
+    assert page.problems == []
+
+
+FORECAST = """
+from typing import Annotated
+
+from pydantic import BaseModel
+
+from mcp.server.mcpserver import Elicit, MCPServer, Resolve
+
+app = MCPServer("forecast")
+
+
+class Units(BaseModel):
+    units: str
+
+
+def ask_units() -> Elicit[Units]:
+    return Elicit("Which units should the forecast use?", Units)
+
+
+@app.tool(name="weather.forecast")
+def forecast(city: str, days: int, picked: Annotated[Units, Resolve(ask_units)]) -> str:
+    return f"{days} days in {city}, in {picked.units}"
+
+
+app.run()
+"""
+
+
+def test_a_tools_question_is_answered_signed_with_the_passkey(page: Any, setup: dict[str, Any],
+                                                             tmp_path: pathlib.Path) -> None:
+    """A run with approvals pins the passkey: the action is approved signed, then
+    the tool (built on the MCP SDK) asks for the units, and the answer is signed
+    too: cMCP takes it and signs its input block, which both verifiers check."""
+    pytest.importorskip("mcp.server.mcpserver")
+    from tests.test_ask_browser import DEMO
+
+    config = tmp_path / "config"
+    keys = config / "agentrust" / passkeys.FILE
+    runs = tmp_path / "runs"
+    runs.mkdir(mode=0o700)
+    # cMCP serving the forecast tool, which asks for input during a call.
+    cmcp = tmp_path / "forecast-cmcp"
+    (cmcp / "policies").mkdir(parents=True)
+    script = cmcp / "forecast.py"
+    script.write_text(f"#!{sys.executable}\n" + FORECAST)
+    script.chmod(0o755)
+    (cmcp / "policies" / "allow.cedar").write_text(
+        '@id("forecast-permitted")\n'
+        'permit (principal, action == Action::"Weather.forecast", resource);\n')
+    for name in ("manifest.json", "schema.cedarschema"):
+        (cmcp / "policies" / name).write_text((DEMO / "policies" / name).read_text())
+    (cmcp / "servers.yaml").write_text(
+        f"servers:\n  - name: Forecast\n    command: {script}\n    measure_target: {script}\n"
+        "    compliance_domain: internal\n    sensitivity_level: public\n"
+        "    requires_baa: false\n")
+    subprocess.run([sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
+                    "catalog", "generate", "--servers", "servers.yaml",
+                    "--approved-by", "test-setup"], cwd=cmcp, check=True, capture_output=True)
+    (cmcp / "cmcp-config.yaml").write_text(
+        "attestation:\n  provider: auto\n  enforcement_mode: enforcing\n"
+        "  validity_seconds: 3600\n  allow_unmeasured_spawn: false\n"
+        "policy_bundle_path: ./policies/\ncatalog_path: ./catalog.json\n")
+    app = create_app(runs, approvers=keys, poll=0.1)
+    url, stop = serve(app)
+    here = url.replace("127.0.0.1", "localhost")  # passkeys refuse an IP address
+    process = None
+    try:
+        page.goto(f"{here}/login?code={app.state.sign_in.code()}")
+        page.get_by_test_id("passkeys-open").click()
+        panel = page.get_by_test_id("passkeys")
+        panel.get_by_test_id("passkey-name").fill("this laptop")
+        panel.get_by_test_id("passkey-add").click()
+        sync_api.expect(panel.get_by_test_id("passkey")).to_have_count(1, timeout=15000)
+        [mine] = passkeys.load(keys)
+        panel.get_by_test_id("passkeys-close").click()
+
+        key = tmp_path / "requester.pem"
+        key.write_bytes(setup["requester"].private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        task = tmp_path / "task.json"
+        task.write_text(json.dumps(_template(scope={"tools": ["weather.forecast"]})))
+        process = subprocess.Popen(
+            [str(CLI), "run", "--contract", str(task), "--requester-key", str(key),
+             "--runs-dir", str(runs), "--model-upstream", setup["upstream"],
+             "--cmcp-config", str(cmcp / "cmcp-config.yaml"), "--approvals", "--watch",
+             "--approval-timeout", "120", "--", *AGENT],
+            env={**os.environ, "AGENT_PLAN": json.dumps([["loop", "fake-agent"]]),
+                 "XDG_CONFIG_HOME": str(config), "CMCP_DEV_MODE": "1"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not (runs.exists() and any(runs.iterdir())):
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        page.goto(f"{here}/#run={directory.name}")
+        sync_api.expect(page.get_by_test_id("ask-allow")).to_be_visible(timeout=30000)
+        page.get_by_test_id("ask-allow").click()  # the action, signed
+        sync_api.expect(page.get_by_test_id("ask-question")).to_have_text(
+            "Which units should the forecast use?", timeout=30000)
+        page.get_by_test_id("ask-answer").click()
+        page.get_by_test_id("question-units").fill("celsius")
+        page.get_by_test_id("question-send").click()  # the answer, signed
+        assert process.wait(90) == 0, process.communicate()[1][-800:]
+        bundle = json.loads((directory / "bundle.json").read_text())
+        [given] = [b for b in bundle["blocks"] if b["kind"] == "input"]
+        assert given["body"]["action"] == "accept" and "signed" in given["body"]
+        assert answers.check_signed(given, [mine]) is None
+        [result] = [b for b in bundle["blocks"] if b["kind"] == "tool_result"]
+        assert result["body"]["status"] == "ok" and given["parents"] == result["parents"]
+        report = run_report(bundle["blocks"], bundle["contract"])
+        assert report["verification"]["classification"] == "verified"
+        assert not [f for f in report["signals"] or [] if f["severity"] == "hard"]
+        assert _status(page, directory.name)[0] in ("info", "none")
+        # With Details on, the step says what was asked and what you answered
+        # (kept with the run, matching the signed commitments).
+        page.get_by_test_id("details").click()
+        page.get_by_test_id("steps").get_by_text("you answered the tool's question").click()
+        detail = page.get_by_test_id("detail")
+        sync_api.expect(detail).to_contain_text("Which units should the forecast use?")
+        sync_api.expect(detail).to_contain_text('"units":"celsius"')
+    finally:
+        if process is not None:
+            process.kill()
         stop()
     assert page.problems == []

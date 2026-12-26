@@ -119,3 +119,117 @@ def test_the_agent_asks_and_the_person_answers_in_the_form(page: Any, tmp_path: 
     finally:
         process.kill()
     assert page.problems == []
+
+
+HOTELS = """
+from typing import Annotated
+
+from pydantic import BaseModel, Field
+
+from mcp.server.mcpserver import Elicit, MCPServer, Resolve
+
+app = MCPServer("hotels")
+
+
+class Stay(BaseModel):
+    city: str = Field(title="City")
+    nights: int
+    breakfast: bool = False
+
+
+def ask_stay() -> Elicit[Stay]:
+    return Elicit("Where and for how many nights?", Stay)
+
+
+@app.tool(name="hotels.book")
+def book(stay: Annotated[Stay, Resolve(ask_stay)]) -> str:
+    extra = " with breakfast" if stay.breakfast else ""
+    return f"booked {stay.nights} nights in {stay.city}{extra}"
+
+
+app.run()
+"""
+
+
+def hotels_cmcp_setup(directory: pathlib.Path) -> pathlib.Path:
+    """A cMCP setup whose one server is a tool built on the MCP SDK that asks
+    for the stay it books (2026-07-28 input_required)."""
+    pytest.importorskip("mcp.server.mcpserver")
+    directory.mkdir(parents=True)
+    script = directory / "hotels.py"
+    script.write_text(f"#!{sys.executable}\n" + HOTELS)
+    script.chmod(0o755)
+    policies = directory / "policies"
+    policies.mkdir()
+    (policies / "allow.cedar").write_text(
+        '@id("booking-permitted")\n'
+        'permit (principal, action == Action::"Hotels.book", resource);\n')
+    for name in ("manifest.json", "schema.cedarschema"):
+        (policies / name).write_text((DEMO / "policies" / name).read_text())
+    (directory / "servers.yaml").write_text(
+        f"servers:\n  - name: Hotels\n    command: {script}\n    measure_target: {script}\n"
+        "    compliance_domain: internal\n    sensitivity_level: public\n"
+        "    requires_baa: false\n")
+    subprocess.run([sys.executable, "-c", "from cmcp_runtime.cli import main; main()",
+                    "catalog", "generate", "--servers", "servers.yaml",
+                    "--approved-by", "test-setup"], cwd=directory, check=True,
+                   capture_output=True)
+    config = directory / "cmcp-config.yaml"
+    config.write_text("attestation:\n  provider: auto\n  enforcement_mode: enforcing\n"
+                      "  validity_seconds: 3600\n  allow_unmeasured_spawn: false\n"
+                      "policy_bundle_path: ./policies/\ncatalog_path: ./catalog.json\n")
+    return config
+
+
+def test_a_tool_asks_through_cmcp_and_the_person_answers_its_form(page: Any,
+                                                                  tmp_path: pathlib.Path) -> None:
+    from tests.test_wrapper import AGENT, _template
+
+    cli = pathlib.Path(sys.executable).parent / "agentrust"
+    log = tmp_path / "agent.log"
+    key = tmp_path / "requester.pem"
+    key.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp_path / "task.json"
+    task.write_text(json.dumps(_template(scope={"tools": ["hotels.book"]})))
+    runs = tmp_path / "runs"
+    process = subprocess.Popen(
+        [str(cli), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--cmcp-config", str(hotels_cmcp_setup(tmp_path / "cmcp")),
+         "--", *AGENT],
+        env={**os.environ, "CMCP_DEV_MODE": "1", "AGENT_LOG": str(log),
+             "AGENT_PLAN": json.dumps([["tool", "hotels.book", {}]])},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and not (runs.exists() and any(runs.iterdir())):
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        url, stop = serve(create_app(runs, poll=0.1))
+        try:
+            _open_run(page, url, directory.name)
+            sync_api.expect(page.get_by_test_id("ask-question")).to_have_text(
+                "Where and for how many nights?", timeout=60000)
+            page.get_by_test_id("ask-answer").click()
+            detail = page.get_by_test_id("question-detail")
+            sync_api.expect(detail).to_contain_text("The tool hotels.book asks you")
+            page.get_by_test_id("question-city").fill("Lisbon")
+            page.get_by_test_id("question-nights").fill("2.5")
+            page.get_by_test_id("question-send").click()
+            sync_api.expect(page.get_by_test_id("question-problem")).to_contain_text(
+                "give a whole number")
+            page.get_by_test_id("question-nights").fill("3")
+            page.get_by_test_id("question-breakfast").check()
+            page.get_by_test_id("question-send").click()
+            assert process.wait(90) == 0, process.communicate()[1][-800:]
+            steps = [json.loads(line) for line in log.read_text().splitlines()]
+            assert steps[-1] == {"step": "tool", "is_error": False,
+                                 "text": ["booked 3 nights in Lisbon with breakfast"]}, steps[-1]
+            bundle = json.loads((directory / "bundle.json").read_text())
+            assert bundle["report"]["verification"]["classification"] == "verified"
+        finally:
+            stop()
+    finally:
+        process.kill()
+    assert page.problems == []

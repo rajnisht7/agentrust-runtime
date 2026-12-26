@@ -11,7 +11,7 @@
 
 import { approverWords } from "./asks";
 import { ruleWords, type RuleView } from "./rules";
-import { howEnded, ruleLabel, type Block } from "./model";
+import { howEnded, inputLabel, ruleLabel, type Block } from "./model";
 import { clock } from "./time";
 
 export type Source = "signed" | "kept" | "derived" | "claim" | "local";
@@ -540,6 +540,17 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
           derived("asked for by", "no recorded model call asked for these exact arguments");
         }
       }
+      break;
+    }
+    case "input": {
+      signed("what", inputLabel(body));
+      kept("question", body.question, (b) => {
+        const q = parse(b) as { message?: unknown } | null;
+        return typeof q?.message === "string" ? q.message : null;
+      });
+      if (body.action === "accept") kept("your answer", body.answer, (b) => text(b));
+      signed("the tool was told", String(body.action));
+      if (typeof body.signed === "object") signed("signed", "with your passkey (checked with the run's signals)");
       break;
     }
     case "tool_result": {
