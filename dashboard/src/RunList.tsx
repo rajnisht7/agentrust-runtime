@@ -22,7 +22,7 @@ const FOLD_ABOVE = 12;
  * and everything that can be done there (choosing a step, answering what waits
  * for a person, following what links to what), read in order instead of lanes. */
 export function RunList({ analysis, selected, highlight, onSelect, onHover, asks = NO_ASKS, busy, onAnswer,
-                          ways = NO_WAYS, textOf, follow = false, corner, faded = NO_FADE }: {
+                          ways = NO_WAYS, textOf, follow = false, corner, faded = NO_FADE, runActions }: {
   analysis: Analysis;
   /** Replaying: the steps that have not happened yet, drawn faint. */
   faded?: ReadonlySet<string>;
@@ -34,6 +34,8 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
   asks?: readonly Ask[];
   busy?: ReadonlySet<string>;
   onAnswer?: (ask: Ask, allow: boolean, explore?: boolean, restore?: boolean) => void;
+  /** Shown under each waiting card: what ends or re-runs the whole run. */
+  runActions?: ReactNode;
   ways?: readonly Ways[];
   /** A step's words, when the view says it better than its kind. */
   textOf?: (node: Node) => string;
@@ -430,6 +432,8 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                           data-testid="list-ask-more" onClick={(e) => { e.stopPropagation(); onSelect(item.key); }}>More options…</button>
                 )}
               </div>
+              {runActions && <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-black/10 pt-2 dark:border-white/10"
+                                  data-testid="list-ask-run">{runActions}</div>}
             </div>
           </Rail>
         );

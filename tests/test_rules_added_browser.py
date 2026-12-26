@@ -59,8 +59,7 @@ def test_a_rule_added_from_the_page_is_applied_and_shown(page: Any, setup: dict[
         page.get_by_test_id("rule-open").click()
         menu = page.get_by_test_id("rule-menu")
         sync_api.expect(menu).to_be_visible()
-        page.wait_for_timeout(500)  # the menu asked whether the run restarts
-        assert page.get_by_test_id("restart-open").count() == 1  # `agentrust run` re-runs too
+        assert page.get_by_test_id("rerun-open").count() == 1  # re-run is the header's, not here
         menu.get_by_test_id("rule-mode").select_option("tool")
         menu.get_by_test_id("rule-text").fill("weather.get")
         menu.get_by_test_id("rule-reason").fill("not after all")
@@ -131,15 +130,30 @@ def test_a_restart_from_the_page_links_the_two_runs(page: Any, upstream: str,
         url, stop = serve(create_app(runs, poll=0.1))
         try:
             _open_run(page, url, first.name)
-            page.get_by_test_id("rule-open").click()
-            page.get_by_test_id("restart-open").click()
-            page.get_by_test_id("restart-rules").fill("prefer: say the date too")
-            page.get_by_test_id("restart-send").click()
-            sync_api.expect(page.get_by_test_id("restart-send")).to_contain_text("Stop this run")
-            page.get_by_test_id("restart-send").click()  # confirmed
-            sync_api.expect(page.get_by_test_id("restart-result")).to_contain_text("Restarting")
+            page.get_by_test_id("rerun-open").click()
+            menu = page.get_by_test_id("rerun-live")
+            sync_api.expect(page.get_by_test_id("rerun-rules")).to_have_value("")  # none yet
+            page.get_by_test_id("rerun-rules").fill("prefer: say the date too")
+            page.get_by_test_id("rerun-new").click()
+            sync_api.expect(page.get_by_test_id("rerun-new")).to_contain_text("Stop this run")
+            page.get_by_test_id("rerun-new").click()  # confirmed
+            sync_api.expect(menu.get_by_test_id("rerun-result")).to_contain_text("Re-running")
             assert process.wait(90) == 0, process.communicate()[1][-800:]
             second = next(d for d in runs.iterdir() if d != first)
+            # Ended: re-run in a terminal, its rules prefilled for the next attempt.
+            page.goto(url + f"/#run={second.name}")
+            page.reload()
+            sync_api.expect(page.get_by_test_id("status")).to_be_visible(timeout=20000)
+            page.get_by_test_id("rerun-open").click()
+            sync_api.expect(page.get_by_test_id("rerun-ended")).to_be_visible(timeout=10000)
+            sync_api.expect(page.get_by_test_id("rerun-command")).to_have_text(
+                f"agentrust rerun {second}")
+            sync_api.expect(page.get_by_test_id("rerun-rules")).to_have_value(
+                "prefer: say the date too")
+            sync_api.expect(page.get_by_test_id("rerun-command-rules")).to_have_text(
+                f"agentrust rerun {second} --rule 'prefer: say the date too'")
+            page.keyboard.press("Escape")
+            assert page.get_by_test_id("run-stop").count() == 0  # nothing to stop
             # The old run links to the new, and the new to the old.
             page.goto(url + f"/#run={first.name}")
             page.reload()
@@ -157,4 +171,28 @@ def test_a_restart_from_the_page_links_the_two_runs(page: Any, upstream: str,
                 os.kill(json.loads(state.read_text())["pid"], signal.SIGTERM)
             except ProcessLookupError:
                 pass
+    assert page.problems == []
+
+
+def test_a_person_stops_the_run_from_the_page(page: Any, setup: dict[str, Any]) -> None:
+    """Stop, then again to be sure: the run ends, not blocked, and cMCP signs
+    that you stopped it."""
+    runs = setup["tmp"] / "runs"
+    process, directory = _live(setup, runs)
+    url, stop = serve(create_app(runs, poll=0.1))
+    try:
+        _open_run(page, url, directory.name)
+        button = page.get_by_test_id("run-stop")
+        button.click()
+        sync_api.expect(button).to_have_text("Stop now?")
+        button.click()
+        assert process.wait(60) is not None
+        bundle = json.loads((directory / "bundle.json").read_text())
+        assert bundle["blocks"][-1]["body"]["outcome"] != "blocked"
+        stops = [b["body"] for b in bundle["blocks"]
+                 if b["kind"] == "authority" and b["body"].get("change") == "stop"]
+        assert [(s["kind"], s["by"]) for s in stops] == [("run", "local-user")]
+    finally:
+        process.kill()
+        stop()
     assert page.problems == []

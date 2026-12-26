@@ -167,6 +167,37 @@ export async function restartWith(run: string, rules: string[]): Promise<string 
   return post(run, { restart: rules });
 }
 
+/** Stop *run* now: the wrapper ends the agent, and cMCP refuses every call after. */
+export async function stopRun(run: string): Promise<string | null> {
+  return post(run, { stop: "person" });
+}
+
+/** How a run is re-run (the service's answer), or null when it cannot be. */
+export interface Rerun {
+  /** The rules the run's attempt was started with: prefilled for the next. */
+  rules: string[];
+  /** It had the model gateway that enforces a run's rules. */
+  takes_rules: boolean;
+  /** Ended: the command that re-runs it, to run in a terminal. */
+  command?: string;
+}
+
+/** What a run offers: re-run from here (live), and how it is re-run. */
+export async function rerunOf(run: string): Promise<{ live: boolean; rerun: Rerun | null }> {
+  try {
+    const r = await fetch(`api/runs/${encodeURIComponent(run)}/asks`, { cache: "no-store" });
+    const got = r.ok ? (await r.json()) as { restartable?: boolean; rerun?: Rerun } : null;
+    return { live: got?.restartable === true, rerun: got?.rerun ?? null };
+  } catch {
+    return { live: false, rerun: null };
+  }
+}
+
+/** *text* as one word for a POSIX shell. */
+export function shellWord(text: string): string {
+  return /^[A-Za-z0-9_./:=@%+-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`;
+}
+
 /** A value fresh for each change a person signs (docs/rfcs/signed-answers.md). */
 export function freshNonce(): string {
   return encodeBase64url(crypto.getRandomValues(new Uint8Array(18)));

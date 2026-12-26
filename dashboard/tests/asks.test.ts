@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { approverWords, askActions, askHeading, askKind, checkedGuidance, inputText, secondsLeft, type Ask } from "../src/asks";
+import { approverWords, askActions, askHeading, askKind, checkedGuidance, inputText, secondsLeft, shellWord, type Ask } from "../src/asks";
 import { lines, NOTHING_KEPT, type Context } from "../src/content";
 import { describe, type Block, type Verified } from "../src/model";
 import { stepRows, waitingAside } from "../src/RunView";
@@ -237,5 +237,13 @@ group("each kind of ask, answered the same way wherever it is shown", () => {
     expect([askKind(handover), ids(handover)]).toEqual(["handover", ["allow", "handover-choose", "deny"]]);
     expect([askKind(base), askHeading(base).word, ids(base)]).toEqual(["approval", "Approve?", ["allow", "deny", "explore"]]);
     expect(askActions(base).find((x) => x.id === "explore")?.send).toEqual({ allow: false, explore: true });
+  });
+});
+
+group("a re-run's command", () => {
+  it("quotes each rule as one shell word", () => {
+    expect(shellWord("/runs/2026-x")).toBe("/runs/2026-x");
+    expect(shellWord("prefer: say the date")).toBe("'prefer: say the date'");
+    expect(shellWord("prefer: don't guess")).toBe("'prefer: don'\\''t guess'");
   });
 });

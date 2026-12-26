@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { answerAsk, askHeading, askKind, type Ask, type Ways } from "./asks";
+import { StopButton } from "./RunControls";
 import { ago, pillOf, standingOf, startedMs, type RunFacts } from "./home";
 import type { Answer } from "./answers";
 import { UsageSection } from "./Usage";
@@ -201,8 +202,9 @@ function WaitingRun({ run, onOpen, signedIn }: { run: HomeRun; onOpen: (name: st
     <div className="mb-2 rounded-xl border-2 border-amber-300 bg-white p-3 dark:border-amber-700 dark:bg-neutral-900" data-testid="home-waiting-run">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">{run.title}</span>
+        {signedIn !== false && <StopButton run={run.name} onSaid={(text, good) => setProblem(good ? null : text)} />}
         <button type="button" onClick={() => onOpen(run.name)} className="text-xs text-violet-700 underline decoration-dotted dark:text-violet-300"
-                data-testid="home-open-waiting">Open the run</button>
+                data-testid="home-open-waiting" title="Open the run: re-run it from there">Open the run</button>
       </div>
       {signedIn === false && (
         <p className="mt-1 text-xs text-amber-800 dark:text-amber-300">Read only: run <code>agentrust open</code> in a terminal to answer.</p>

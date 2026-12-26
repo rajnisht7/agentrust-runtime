@@ -308,6 +308,12 @@ def test_a_question_is_answered_the_same_way_in_every_view(page: Any,
             sync_api.expect(card.get_by_test_id("list-ask-question")).to_have_text("Which place?")
             for action in no_approval:
                 assert card.get_by_test_id(f"list-ask-{action}").count() == 0, action
+            # The whole run can be stopped or re-run from the card too.
+            run_row = card.get_by_test_id("list-ask-run")
+            sync_api.expect(run_row.get_by_test_id("run-stop")).to_have_text("Stop run")
+            run_row.get_by_test_id("list-ask-rerun").click()
+            sync_api.expect(page.get_by_test_id("rerun-live")).to_be_visible()
+            page.keyboard.press("Escape")
             card.get_by_test_id("list-ask-answer").click()
             sync_api.expect(page.get_by_test_id("question-text")).to_have_text("Which place?")
             page.get_by_test_id("question-place").fill("123")
