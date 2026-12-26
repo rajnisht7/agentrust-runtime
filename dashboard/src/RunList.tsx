@@ -329,7 +329,7 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                 <div className="mt-1 flex flex-wrap gap-1" data-testid="list-signals">
                   {plainGroups(n.reasons).map((g) => (
                     <span key={g.title} title={`${g.means} (${g.weight}) · ${g.codes.join(", ")}`}
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${g.severity !== "info"
+                          className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${g.severity !== "info"
                       ? "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-200"
                       : "bg-amber-50 text-amber-800 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900"}`}>
                       {g.title}</span>

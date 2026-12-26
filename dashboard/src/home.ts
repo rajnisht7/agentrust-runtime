@@ -20,11 +20,11 @@ export function ago(at: number, now: number): string {
   const s = Math.max(0, Math.round((now - at) / 1000));
   if (s < 45) return "just now";
   const min = Math.round(s / 60);
-  if (min < 60) return `${min} min ago`;
+  if (min < 60) return `${min}\u00a0min ago`;
   const h = Math.round(min / 60);
-  if (h < 24) return `${h} h ago`;
+  if (h < 24) return `${h}\u00a0h ago`;
   const d = Math.round(h / 24);
-  return d === 1 ? "yesterday" : `${d} days ago`;
+  return d === 1 ? "yesterday" : `${d}\u00a0days ago`;
 }
 
 /** The day a run started, for the list's headings: "Today", "Yesterday", or

@@ -36,8 +36,8 @@ function Frame({ title, note, series, testId, table, children }: {
   return (
     <figure className="viz min-w-0 rounded-lg border border-neutral-200 p-3 dark:border-neutral-800" data-testid={testId}>
       <figcaption className="mb-1 flex items-baseline gap-2">
-        <span className="text-sm font-semibold">{title}</span>
-        {note && <span className="truncate text-xs text-neutral-500">{note}</span>}
+        <span className="shrink-0 whitespace-nowrap text-sm font-semibold">{title}</span>
+        {note && <span className="min-w-0 truncate text-xs text-neutral-500">{note}</span>}
         <button type="button" onClick={() => setTabled((v) => !v)} aria-pressed={tabled}
                 data-testid={`${testId}-table-switch`}
                 className="ml-auto shrink-0 rounded px-1.5 text-xs text-neutral-600 underline decoration-dotted hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-900">
@@ -154,9 +154,9 @@ function DayTable({ days, series, format = String }: {
 
 function Tile({ label, value, title, testId }: { label: string; value: string; title: string; testId: string }) {
   return (
-    <div className="rounded-lg border border-neutral-200 px-3 py-2 dark:border-neutral-800" title={title} data-testid={testId}>
+    <div className="flex flex-col rounded-lg border border-neutral-200 px-3 py-2 dark:border-neutral-800" title={title} data-testid={testId}>
       <div className="text-xs text-neutral-500">{label}</div>
-      <div className="text-xl font-semibold">{value}</div>
+      <div className="mt-auto whitespace-nowrap text-xl font-semibold">{value}</div>
     </div>
   );
 }

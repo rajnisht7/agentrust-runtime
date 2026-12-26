@@ -92,7 +92,7 @@ export function Answers({ answers, titleOf, left, onOpen, onBack, now }: {
                   <td className="whitespace-nowrap px-3 py-2 text-neutral-600 dark:text-neutral-400"
                       title={new Date(a.at).toLocaleString()}>{ago(a.at, now)}</td>
                   <td className="px-3 py-2">
-                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${TONE[a.kind]}`}>{WORD[a.kind]}</span>
+                    <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${TONE[a.kind]}`}>{WORD[a.kind]}</span>
                     {a.remember && <span className="ml-1 text-xs text-neutral-500">and for the rest of the run ({a.remember})</span>}
                     {a.explore && <span className="ml-1 text-xs text-neutral-500">asked for other ways</span>}
                   </td>

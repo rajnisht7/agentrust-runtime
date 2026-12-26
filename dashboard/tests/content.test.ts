@@ -85,7 +85,7 @@ group("what each block did, Anthropic", () => {
     expect(line(all, "result")?.source).toBe("kept");
     expect(line(all, "result")?.value).toMatch(/Paris/);
     const gap = result.t.observed_at - call.t.observed_at;
-    expect(line(all, "came")).toEqual({ label: "came", value: `${gap} ms after its call (cmcp's clock)`, source: "derived" });
+    expect(line(all, "came")).toEqual({ label: "came", value: `${gap}\u00a0ms after its call (cmcp's clock)`, source: "derived" });
   });
 
   it("model calls: what was sent, what it asked for, what it answered, signed duration", async () => {

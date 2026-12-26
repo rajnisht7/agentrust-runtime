@@ -43,14 +43,14 @@ group("a run in brief", () => {
 
   it("counts what the record signed", () => {
     expect(texts(run)).toEqual({
-      time: "2 min 10 s",
+      time: "2\u00a0min\u00a010\u00a0s",
       model: "2 model calls (41.2k tokens)",
       tools: "3 tool calls",
       refused: "1 refused by policy",
       unknown: "1 may have happened (reply lost)",
       errors: "1 tool error",
       // A person's answers only (not remembered, timeout); waits from the asking call: 12 s + 2 s.
-      answers: "You allowed 1, denied 1 (waited 14.0 s)",
+      answers: "You allowed 1, denied 1 (waited 14.0\u00a0s)",
       timeout: "1 not answered in time",
       handoffs: "1 hand-off",
     });
@@ -66,14 +66,14 @@ group("a run in brief", () => {
 
   it("says a live run's time is so far, and leaves out blocks that are not there", () => {
     const gone = node("model-gateway", "model_call", 900_000, {}, { missing: "prev" });
-    expect(texts([start, asked, gone]).time).toBe("1.0 s so far");
+    expect(texts([start, asked, gone]).time).toBe("1.0\u00a0s so far");
     expect(texts([start, asked, gone]).model).toBe("1 model call (31.2k tokens)");
   });
 
   it("names no tokens when none were signed, and no waits when there are none", () => {
     const plain = node("model-gateway", "model_call", 2000, {}, { digest: "plain" });
     const quick = node("model-gateway", "approval", 1500, { approver: "person", approves: "plain", decision: "approved" });
-    expect(texts([plain, quick])).toEqual({ time: "500 ms so far", model: "1 model call", answers: "You allowed 1" });
+    expect(texts([plain, quick])).toEqual({ time: "500\u00a0ms so far", model: "1 model call", answers: "You allowed 1" });
   });
 
   it("points to the incidents when a step needs a look, not for info signals", () => {

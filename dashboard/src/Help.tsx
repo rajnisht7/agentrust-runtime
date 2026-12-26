@@ -19,7 +19,7 @@ export function Help({ onClose }: { onClose: () => void }) {
         </div>
 
         <h3 className="mb-1 mt-2 font-semibold">Keys</h3>
-        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1" data-testid="help-keys">
+        <dl className="grid grid-cols-[10rem_minmax(0,1fr)] gap-x-3 gap-y-1" data-testid="help-keys">
           <Key k="?">this help</Key>
           <Key k="Esc">close a window or this help</Key>
           <Key k="↑ ↓  or  j k">in the list view: the step before or after</Key>
@@ -32,7 +32,7 @@ export function Help({ onClose }: { onClose: () => void }) {
         </dl>
 
         <h3 className="mb-1 mt-4 font-semibold">What you can do</h3>
-        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1.5" data-testid="help-actions">
+        <dl className="grid grid-cols-[10rem_minmax(0,1fr)] gap-x-3 gap-y-1.5" data-testid="help-actions">
           <Word w="Graph · List · Timeline">Three ways to read a run: the steps and their signed links, turn by turn
             top to bottom, or on a time axis with where the time went.</Word>
           <Word w="Replay">Play a run back step by step, by its own timing or at a steady pace.</Word>
@@ -50,7 +50,7 @@ export function Help({ onClose }: { onClose: () => void }) {
         </dl>
 
         <h3 className="mb-1 mt-4 font-semibold">Words</h3>
-        <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1.5" data-testid="help-words">
+        <dl className="grid grid-cols-[10rem_minmax(0,1fr)] gap-x-3 gap-y-1.5" data-testid="help-words">
           <Word w="Run">One recorded session of an agent, from its start to its end.</Word>
           <Word w="Edge">A recorder that signs what it sees: the wrapper (starts and ends the agent), the model gateway
             (model calls and your approvals), cMCP (tool calls and their policy), the watch (what the agent did on this

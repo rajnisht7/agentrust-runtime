@@ -242,24 +242,25 @@ export function shows(item: Item, filter: Filter, query: string, text: string,
   return !q || text.toLowerCase().includes(q);
 }
 
-/** *ms* after the run started, as a reader says it: "+0.4 s", "+12 s",
+/** *ms* after the run started, as a reader says it (a number never parted from
+ * its unit: the spaces are no-break): "+0.4 s", "+12 s",
  * "+3 min 12 s", "+1 h 4 min". */
 export function sinceStart(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 10_000) return `+${(ms / 1000).toFixed(1)} s`;
+  if (ms < 10_000) return `+${(ms / 1000).toFixed(1)}\u00a0s`;
   const s = Math.round(ms / 1000);
-  if (s < 60) return `+${s} s`;
-  if (s < 3600) return `+${Math.floor(s / 60)} min ${s % 60} s`;
-  return `+${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+  if (s < 60) return `+${s}\u00a0s`;
+  if (s < 3600) return `+${Math.floor(s / 60)}\u00a0min\u00a0${s % 60}\u00a0s`;
+  return `+${Math.floor(s / 3600)}\u00a0h\u00a0${Math.floor((s % 3600) / 60)}\u00a0min`;
 }
 
 /** How long something took: "120 ms", "2.3 s", "4 min 3 s". */
 export function took(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  if (ms < 1000) return `${Math.round(ms)}\u00a0ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}\u00a0s`;
   const s = Math.round(ms / 1000);
-  return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 60)}\u00a0min\u00a0${s % 60}\u00a0s`;
 }
 
 /** A signed value as a chip says it: "advisory_deny" as "Advisory deny". */

@@ -273,7 +273,7 @@ export interface Context {
 }
 
 function seconds(ms: number): string {
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(3)} s`;
+  return ms < 1000 ? `${ms}\u00a0ms` : `${(ms / 1000).toFixed(3)}\u00a0s`;
 }
 
 /** An argument as a shell would need it written, so a command reads as typed. */

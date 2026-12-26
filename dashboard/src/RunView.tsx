@@ -601,7 +601,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           </div>
           </div>
           {(tab === "steps" || tab === "incidents") && (
-            <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
+            <div className="flex flex-wrap items-center gap-2 border-b border-neutral-100 px-3 py-0.5 text-xs text-neutral-500 dark:border-neutral-900">
               {tab === "steps" ? (
                 <>
                   <span className="hidden shrink-0 xl:inline" title="Steps are listed in the order their signed links fix">in signed-link order</span>
@@ -765,7 +765,7 @@ function LineRow({ line }: { line: Line }) {
       <span className={`min-w-0 ${line.source ? "" : "italic text-neutral-500"}`}>
         <span className="whitespace-pre-wrap [overflow-wrap:anywhere]"><Hashes text={line.value} /></span>
         {line.source && (
-          <span title={why} className={`ml-1 rounded px-1 text-[10px] ${line.source === "kept"
+          <span title={why} className={`ml-1 whitespace-nowrap rounded px-1 text-[10px] ${line.source === "kept"
             ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"
             : line.source === "derived" ? "bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200"
             : "bg-neutral-200 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"}`}>{tag}</span>
@@ -1977,7 +1977,7 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, revi
       <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
       <ReasonBadges reasons={node.reasons} />
       {review && <ReviewMark review={review} />}
-      <span className="w-16 shrink-0 text-right tabular-nums text-neutral-500" data-testid="step-time"
+      <span className="min-w-16 shrink-0 text-right tabular-nums text-neutral-500" data-testid="step-time"
             title={typeof at === "number" ? new Date(at).toLocaleString() : undefined}>
         {typeof at === "number" && start !== null && !node.missing ? sinceStart(at - start) : ""}</span>
     </button>
@@ -2023,11 +2023,11 @@ function ReviewFilters({ counts, filter, setFilter }: {
 }) {
   const options: [ReviewFilter, string][] = [["all", "All"], ["new", "New"], ["follow_up", "Follow up"], ["fine", "Reviewed: fine"]];
   return (
-    <div className="flex items-center gap-1" role="group" aria-label="Show incidents by your review" data-testid="review-filters">
+    <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Show incidents by your review" data-testid="review-filters">
       {options.map(([id, word]) => (
         <button key={id} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}
                 data-testid={`review-filter-${id}`}
-                className={`rounded-full border px-2 py-0.5 ${filter === id
+                className={`whitespace-nowrap rounded-full border px-2 py-0.5 ${filter === id
                   ? "border-violet-600 bg-violet-600 text-white"
                   : "border-neutral-300 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-900"}`}>
           {word} {counts[id]}
@@ -2318,7 +2318,7 @@ function ExportButton({ run, verified }: { run: RunData; verified: Verified }) {
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 10_000); // some browsers read it after click()
       }}
-      className="ml-auto my-0.5 rounded border border-neutral-300 px-2 py-0.5 disabled:opacity-40 dark:border-neutral-700">
+      className="ml-auto my-0.5 whitespace-nowrap rounded border border-neutral-300 px-2 py-0.5 disabled:opacity-40 dark:border-neutral-700">
       Export incidents
     </button>
   );

@@ -575,7 +575,7 @@ it("counts from the server's clock, then the page's own, and says nothing before
   expect(quietFor({ ...run, silent_after: null }, clock, 999_999)).toBeNull();
 });
 it("words lengths of time rounded down", () => {
-  expect([span(31), span(119.9), span(120), span(7199), span(7200)]).toEqual(["31 s", "119 s", "2 min", "119 min", "2 h"]);
+  expect([span(31), span(119.9), span(120), span(7199), span(7200)]).toEqual(["31\u00a0s", "119\u00a0s", "2\u00a0min", "119\u00a0min", "2\u00a0h"]);
 });
 it("says a quiet run's process exited only when its lock proved it", () => {
   const q = { seconds: 660, after: 30 };
@@ -583,8 +583,8 @@ it("says a quiet run's process exited only when its lock proved it", () => {
     short: "no end, process exited", title: "Truncated: no end, and its process has exited" });
   for (const process of ["held", "unknown", null] as const) {
     const words = quietWords({ ...q, process });
-    expect(words.short).toBe("no end, quiet 11 min");
-    expect(words.title).toBe("No end yet: nothing recorded for 11 min");
+    expect(words.short).toBe("no end, quiet 11\u00a0min");
+    expect(words.title).toBe("No end yet: nothing recorded for 11\u00a0min");
     expect(words.detail).not.toContain("exited");
   }
   expect(quietWords({ ...q, process: "held" }).detail).toContain("still locked");

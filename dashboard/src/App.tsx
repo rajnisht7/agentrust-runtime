@@ -435,7 +435,7 @@ export function App() {
                   return (
                     <button key={f} type="button" onClick={() => setRunFilter(f)} aria-pressed={runFilter === f}
                             data-testid={`runs-filter-${f}`} disabled={f !== "all" && n === 0}
-                            className={`rounded-full border px-2 py-0.5 text-[11px] disabled:opacity-40 ${runFilter === f
+                            className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] disabled:opacity-40 ${runFilter === f
                               ? "border-violet-600 bg-violet-600 text-white"
                               : "border-neutral-300 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"}`}>
                       {label} <span className="tabular-nums opacity-80">{n}</span>

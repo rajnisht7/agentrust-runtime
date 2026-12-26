@@ -109,7 +109,7 @@ export function Find({ runs, initial, onOpen, onBack, left, onQuery }: {
               <ul className="mt-1.5 space-y-1">
                 {alike(f.hits).slice(0, 12).map(({ hit: h, times }, i) => (
                   <li key={i} className="flex items-baseline gap-2 text-sm" data-testid="find-hit" data-kind={h.kind}>
-                    <span className="w-28 shrink-0 text-xs text-neutral-500">{h.where ?? WORD[h.kind]}</span>
+                    <span className="w-32 shrink-0 whitespace-nowrap text-xs text-neutral-500">{h.where ?? WORD[h.kind]}</span>
                     <span className="min-w-0 flex-1 truncate font-mono text-xs" title={h.text}>
                       <Marked text={h.text} wanted={wanted} /></span>
                     {times > 1 && <span className="shrink-0 rounded bg-violet-100 px-1.5 text-xs font-semibold text-violet-800 dark:bg-violet-950 dark:text-violet-300"

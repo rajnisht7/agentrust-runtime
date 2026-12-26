@@ -34,7 +34,7 @@ function Held({ held }: { held: Entry["held"] }) {
   const said = heldWords(held);
   if (!said) return null;
   return <span data-testid="machine-held"
-               className={`ml-1 rounded px-1 text-[10px] ${held?.decision === "allowed"
+               className={`ml-1 whitespace-nowrap rounded px-1 text-[10px] ${held?.decision === "allowed"
                  ? "bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100"
                  : "bg-rose-100 text-rose-900 dark:bg-rose-900 dark:text-rose-100"}`}>{said}</span>;
 }

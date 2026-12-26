@@ -170,10 +170,15 @@ def test_a_link_opens_the_step_tab_and_view_and_follows_them(page: Any, two: pat
         _status(page)
         name = page.evaluate("location.hash").split("=", 1)[1]
         assert page.evaluate("location.hash") == f"#run={name}"  # the run shown is in the link
-        # Each step says when it came, from the run's start.
+        # Each step says when it came, from the run's start, its number never
+        # parted from its unit (no-break spaces), on one line.
         times = page.get_by_test_id("step-time").all_inner_texts()
-        assert times[0] == "+0.0 s", times
-        assert all(x.startswith("+") and x.endswith(" s") for x in times), times
+        assert times[0] == "+0.0\u00a0s", times
+        assert all(x.startswith("+") and x.endswith("\u00a0s") and " " not in x
+                   for x in times), times
+        heights = page.get_by_test_id("step-time").evaluate_all(
+            "cells => cells.map(c => c.getBoundingClientRect().height)")
+        assert len(set(heights)) == 1, heights
         # Choose a step, the incidents and the list: the link says so.
         page.get_by_test_id("steps").locator("li").nth(1).click()
         page.get_by_test_id("tab-incidents").click()

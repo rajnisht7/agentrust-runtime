@@ -16,7 +16,7 @@ group("the home page and the run list", () => {
   it("says how long ago, as a reader does", () => {
     const now = Date.UTC(2026, 11, 25, 12, 0, 0);
     expect([10, 300, 3 * 3600, 26 * 3600, 3 * 86400].map((s) => ago(now - s * 1000, now)))
-      .toEqual(["just now", "5 min ago", "3 h ago", "yesterday", "3 days ago"]);
+      .toEqual(["just now", "5\u00a0min ago", "3\u00a0h ago", "yesterday", "3\u00a0days ago"]);
     expect(ago(now + 5000, now)).toBe("just now"); // a clock a little ahead
   });
 

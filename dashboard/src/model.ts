@@ -969,9 +969,9 @@ export function quietWords(q: Quiet): { short: string; title: string; detail: st
 
 /** A length of time in whole seconds, minutes or hours, rounded down. */
 export function span(seconds: number): string {
-  if (seconds < 120) return `${Math.floor(seconds)} s`;
-  if (seconds < 7200) return `${Math.floor(seconds / 60)} min`;
-  return `${Math.floor(seconds / 3600)} h`;
+  if (seconds < 120) return `${Math.floor(seconds)}\u00a0s`;
+  if (seconds < 7200) return `${Math.floor(seconds / 60)}\u00a0min`;
+  return `${Math.floor(seconds / 3600)}\u00a0h`;
 }
 
 

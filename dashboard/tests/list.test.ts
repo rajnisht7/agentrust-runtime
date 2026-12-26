@@ -140,8 +140,8 @@ group("turns, filters and what each step says first", () => {
 
   it("says time as a reader does", () => {
     expect([0, 420, 9_960, 12_400, 192_000, 3_840_000].map(sinceStart))
-      .toEqual(["+0.0 s", "+0.4 s", "+10.0 s", "+12 s", "+3 min 12 s", "+1 h 4 min"]);
-    expect([120, 2_300, 243_000].map(took)).toEqual(["120 ms", "2.3 s", "4 min 3 s"]);
+      .toEqual(["+0.0\u00a0s", "+0.4\u00a0s", "+10.0\u00a0s", "+12\u00a0s", "+3\u00a0min\u00a012\u00a0s", "+1\u00a0h\u00a04\u00a0min"]);
+    expect([120, 2_300, 243_000].map(took)).toEqual(["120\u00a0ms", "2.3\u00a0s", "4\u00a0min\u00a03\u00a0s"]);
     expect(sinceStart(-1)).toBe("");
   });
 
