@@ -7,7 +7,9 @@ import {
   blockDigest,
   canonicalJson,
   runReport,
+  scanContractedRun,
   SIGNAL_RULESET,
+  type ContractedScanFinding,
   type RunReport,
 } from "@agentrust-io/trust-record-verify";
 import { contractFacts, type ContractFacts } from "./contract";
@@ -117,6 +119,15 @@ export interface Verified {
   contractFacts: ContractFacts;
   /** The run has no run_end block. */
   open: boolean;
+  /** The run scanned here (TypeScript): where each failure is; null if it could not be. */
+  scan: Scan | null;
+}
+
+/** A run's scan: the verdict, and each failure where it is (trace-spec scanContractedRun). */
+export interface Scan {
+  classification: "verified" | "truncated" | "rejected";
+  codes: readonly string[];
+  findings: readonly ContractedScanFinding[];
 }
 
 export interface Analysis extends Verified {
@@ -716,6 +727,8 @@ export async function verify(run: RunData): Promise<Verified> {
     trust: trustOf(run.contract, blocks),
     contractFacts: await contractFacts(run.contract),
     open: !blocks.some((b) => b.kind === "run_end"),
+    scan: await scanContractedRun(run.blocks, run.contract).then(
+      (s) => s as Scan, () => null),
   };
 }
 

@@ -73,6 +73,9 @@ def test_a_finished_run_is_its_bundle(setup: dict[str, Any], tmp_path: pathlib.P
         stop()
     bundle = json.loads(result.bundle.read_text())
     [start] = [b for b in bundle["blocks"] if b["kind"] == "run_start"]
+    # The service's own scan, once it has scanned the run (in the background).
+    assert listed.pop("scan", {"classification": "verified", "codes": []}) == {
+        "classification": "verified", "codes": []}
     assert listed == {"name": result.directory.name, "finished": True, "outcome": "completed",
                       "edges": ["cmcp", "model-gateway", "wrapper"], "label": None,
                       "run_id": block_digest(start), "parent": None}

@@ -313,6 +313,10 @@ def _review_ok(value: Any) -> bool:
             and value["at"] >= 0)
 
 
+#: How often the service looks for runs that changed, to scan them again (s).
+SCAN_EVERY = 2.0
+
+
 class Runs:
     """The runs in one runs directory, read from disk on every request."""
 
@@ -324,6 +328,9 @@ class Runs:
         self._gone: set[str] = set()
         # Reviews are read, changed and written whole: one change at a time.
         self._reviewing = threading.Lock()
+        # Each run's scan by the Python verifier, with what it was of (its files'
+        # sizes and times): scanned again only when the run changes.
+        self._scans: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
     def directory(self, name: str) -> pathlib.Path | None:
         if not _RUN_NAME.match(name):
@@ -365,6 +372,9 @@ class Runs:
                  "edges": [p.stem for p in files],
                  "label": self.label(directory), "run_id": run_id, "parent": parent,
                  **({"continues": continues} if continues else {})}
+        scanned = self.scanned(name, directory)
+        if scanned is not None:
+            found["scan"] = scanned
         if not finished:
             found.update(self.quiet(directory, files))
             if (directory / asks.ASKS).exists():
@@ -589,6 +599,62 @@ class Runs:
                 reviews[key] = review
             _replace(directory, REVIEWS_FILE, {"reviews": reviews} if reviews else None)
         return True
+
+    def fingerprint(self, directory: pathlib.Path) -> tuple[Any, ...]:
+        """What a run's scan is of: its bundle once it has one, else its block
+        files and contract, each as (name, size, time changed)."""
+        def stamp(path: pathlib.Path) -> tuple[str, int, int] | None:
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+            return path.name, st.st_size, st.st_mtime_ns
+        bundle = stamp(directory / "bundle.json")
+        if bundle is not None:
+            return ("bundle", bundle)
+        return ("live", stamp(directory / "contract.json"),
+                tuple(stamp(p) for p in self.block_files(directory)))
+
+    def scan(self, name: str, fresh: bool = False) -> dict[str, Any] | None:
+        """The run scanned by the Python verifier (trace-spec scan_contracted_run):
+        ``{"verifier": "python", "result": {classification, codes, findings}}``,
+        or ``"error"`` for a run it cannot read; None for no such run. Read again
+        from disk when the run changed since, or *fresh*."""
+        directory = self.directory(name)
+        if directory is None:
+            return None
+        key = self.fingerprint(directory)
+        cached = self._scans.get(name)
+        if cached is not None and cached[0] == key and not fresh:
+            return cached[1]
+        from agentrust_trace.contract import scan_contracted_run
+
+        run = self.snapshot(directory)[0]
+        try:
+            out: dict[str, Any] = {"verifier": "python",
+                                   "result": scan_contracted_run(run["blocks"], run["contract"])}
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
+            out = {"verifier": "python", "error": str(exc)[:500]}
+        self._scans[name] = (key, out)
+        return out
+
+    def scan_all(self) -> None:
+        """Scan every run not yet scanned as it now is (a run that changed, again)."""
+        for name in self.names():
+            try:
+                self.scan(name)
+            except OSError:
+                continue
+
+    def scanned(self, name: str, directory: pathlib.Path) -> dict[str, Any] | None:
+        """The verdict of the run's scan, if it is of the run as it now is."""
+        cached = self._scans.get(name)
+        if cached is None or cached[0] != self.fingerprint(directory):
+            return None
+        result = cached[1].get("result")
+        if result is None:
+            return {"error": True}
+        return {"classification": result["classification"], "codes": result["codes"]}
 
     def summaries(self) -> list[dict[str, Any]]:
         return [s for n in self.names() if (s := self.summary(n))]
@@ -1096,6 +1162,14 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
         return StreamingResponse(relay(), status_code=response.status_code, headers=kept)
 
+    async def run_scan(request: Request) -> Response:
+        """The run scanned by the Python verifier, here: the page scans it too,
+        with the TypeScript one, and says whether the two agree. ``?fresh=1``
+        reads it from disk again."""
+        fresh = request.query_params.get("fresh") == "1"
+        found = await asyncio.to_thread(runs.scan, request.path_params["name"], fresh)
+        return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
+
     async def one_run(request: Request) -> Response:
         found = await asyncio.to_thread(runs.run, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
@@ -1401,6 +1475,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs", list_runs),
         Route("/api/runs/{name}", one_run),
         Route("/api/runs/{name}/events", run_events),
+        Route("/api/runs/{name}/scan", run_scan),
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),
@@ -1434,9 +1509,20 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         if hub:
             hub.start()
+        # Every run scanned when the dashboard starts, and each again as it changes.
+        stopping = threading.Event()
+
+        def keep_scanning() -> None:
+            while not stopping.is_set():
+                runs.scan_all()
+                stopping.wait(SCAN_EVERY)
+
+        scanner = threading.Thread(target=keep_scanning, name="scan", daemon=True)
+        scanner.start()
         try:
             yield
         finally:
+            stopping.set()
             if hub:
                 await hub.stop()
 

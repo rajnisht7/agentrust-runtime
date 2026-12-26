@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ScanReport } from "./ScanReport";
 import { RerunMenu, StopButton } from "./RunControls";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
@@ -174,6 +175,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
   const [rerunOpen, setRerunOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const answering = async (id: string, sent: Promise<string | null>, done?: string) => {
     setBusy((b) => new Set(b).add(id));
     const problem = await sent;
@@ -345,7 +347,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // grows, only what was kept since (the service says how far it has read).
   const contentRead = useRef<Record<string, number>>({});
   useEffect(() => {
-    if (!(details || machineOpen) || !available) return;
+    if (!(details || machineOpen || scanOpen) || !available) return;
     let current = true;
     const after = Object.entries(contentRead.current).map(([edge, n]) => `${edge}:${n}`).join(",");
     void fetch(`api/runs/${encodeURIComponent(run.name)}/content${after ? `?after=${encodeURIComponent(after)}` : ""}`)
@@ -361,7 +363,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     return () => {
       current = false;
     };
-  }, [details, machineOpen, available, run]);
+  }, [details, machineOpen, scanOpen, available, run]);
   // What the agent did on the machine, when the run was watched.
   const machine = useMemo(() => (verified
     ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
@@ -517,6 +519,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             {served && !run.finished && (
               <StopButton run={run.name} onSaid={(text, good) => (good ? setToast(text) : setAnswerProblem(text))} />)}
             {served && <RerunMenu run={run.name} finished={run.finished} open={rerunOpen} setOpen={setRerunOpen} />}
+            <HeaderButton onClick={() => setScanOpen(true)} testId="scan-open" label="Scan the run"
+              title="Scan the run: whether anything in it changed since it was recorded, and where, by two separate verifiers">
+              Scan
+            </HeaderButton>
             {served && <ExportMenu run={run} verified={analysis} />}
             {onCompare && (
               <HeaderButton onClick={onCompare} testId="compare-open"
@@ -743,6 +749,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                                onRule={served ? setRulesOpen : undefined} />}
       {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
                                 onClose={() => setRulesOpen(null)} />}
+      {scanOpen && (
+        <ScanReport run={run.name} scan={analysis.scan} served={served}
+                    kept={available && kept.any ? { matched: kept.values.size, rejected: kept.rejected } : null}
+                    digests={analysis.digests} onOpenStep={setSelected} onClose={() => setScanOpen(false)} />)}
       {agentsOpen && verified && (
         <AgentsPanel onClose={() => setAgentsOpen(false)} related={related} served={served}
           current={{ run: run.name, role: "this run", label, verified, contract: run.contract, catalog, policies,

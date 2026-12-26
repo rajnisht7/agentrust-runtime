@@ -11,6 +11,7 @@ import { clock } from "./time";
 import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { attemptsOf, latestAttempts, type Attempt } from "./attempts";
+import { disagree } from "./scan";
 import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
@@ -56,6 +57,8 @@ function Servers({ hosts }: { hosts: readonly HostState[] }) {
 interface Summary {
   name: string;
   finished: boolean;
+  /** The service's scan of the run (the Python verifier), as it now is: its verdict. */
+  scan?: { classification: string; codes: string[] } | { error: true };
   outcome: string | null;
   edges: string[];
   /** The owner's label, from the run directory; not part of the record. */
@@ -845,6 +848,8 @@ interface Checked {
   /** Whether the run had ended when it was checked: a live run is checked
    * once for its name, then again when it ends. */
   finished: boolean;
+  /** The verdict of this browser's scan (TypeScript), to compare with the service's. */
+  verdict: { classification: string; codes: readonly string[] } | null;
 }
 
 function RunSummary({ summary, checked, quiet, children, expanded, now, attempts = 1 }: {
@@ -870,6 +875,11 @@ function RunSummary({ summary, checked, quiet, children, expanded, now, attempts
           <span className="shrink-0 rounded border border-sky-300 px-1 font-mono text-[10px] text-sky-800 dark:border-sky-800 dark:text-sky-300"
                 data-testid="run-host" title={`On the server ${summary.host}, reached over SSH`}>{summary.host}</span>
         )}
+        {disagree(summary, checked) && (
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-semibold text-white"
+                data-testid="run-disagree"
+                title="This browser's verifier (TypeScript) and the dashboard service's (Python) did not find the same: open the run and scan it">
+            Verifiers disagree</span>)}
         <Pill tone={pill.tone} testId="run-status" title={quiet ? quietWords(quiet).detail : undefined}>{pill.text}</Pill>
       </div>
       <div className="mt-0.5 flex items-center gap-1.5 text-neutral-500">
@@ -920,6 +930,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
     const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
         status: v.status, outcome: outcomeOf(v.blocks), names: n, finished,
+        verdict: v.scan ? { classification: v.scan.classification, codes: v.scan.codes } : null,
         answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests),
         usage: v.status.state === "failed" ? null : usageOf(v.blocks),
         ...(v.status.state === "failed" ? { facts: [], committed: new Map() }
@@ -941,7 +952,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
         status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
-        finished: nextFinished, answers: [], usage: null, facts: [], committed: new Map() })));
+        finished: nextFinished, answers: [], usage: null, facts: [], committed: new Map(), verdict: null })));
     return () => {
       current = false;
       worker?.terminate();
