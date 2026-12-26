@@ -123,6 +123,9 @@ def test_an_action_is_approved_where_its_block_will_come(page, setup):
         at = next(i for i, s in enumerate(steps) if s.startswith("Approve?"))
         assert "asks for weather_get" in steps[at - 1]  # right after the call that asked
         sync_api.expect(page.get_by_test_id("graph-ask")).to_be_visible()
+        from tests.test_dashboard_graph_browser import OVERLAPS
+
+        assert page.evaluate(OVERLAPS) == []  # under its call, below its real height
         # Waiting is not missing: no approval_missing while the person decides.
         assert "approval_missing" not in page.get_by_test_id("run-view").inner_text()
         assert int(page.get_by_test_id("ask-left").inner_text().split()[0]) > 100
@@ -671,3 +674,30 @@ def test_an_action_with_no_warning_has_no_do_it_again(page, tmp_path):
         sync_api.expect(page.get_by_test_id("detail-again")).to_have_count(0)
     finally:
         stop()
+
+
+def test_two_actions_held_from_one_call_stack_without_covering(page, setup):
+    """Two actions the model asked for in one call wait under it, one below the
+    other, below the call's real height: no box covers another."""
+    from tests.test_dashboard_graph_browser import OVERLAPS
+
+    plan = json.dumps([["model", "fake-two-tools"]])
+    process, directory = _held_run(setup, env={"AGENT_PLAN": plan})
+    url, stop = serve(create_app(directory.parent, poll=0.1))
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(asks.waiting(directory / asks.ASKS)) < 2:
+            time.sleep(0.1)
+        _open_run(page, url, directory.name)
+        sync_api.expect(page.get_by_test_id("graph-ask")).to_have_count(2, timeout=15000)
+        page.wait_for_timeout(800)  # measured and placed
+        assert page.evaluate(OVERLAPS) == []
+        upper, lower = sorted(page.get_by_test_id("graph-ask").evaluate_all(
+            "els => els.map(e => {"
+            " const r = e.closest('.react-flow__node').getBoundingClientRect();"
+            " return [r.top, r.bottom]; })"))
+        assert lower[0] > upper[1]  # one under the other
+    finally:
+        process.kill()
+        stop()
+    assert page.problems == []

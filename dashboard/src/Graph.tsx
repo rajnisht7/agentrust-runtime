@@ -129,7 +129,7 @@ function Follow({ selected, focus }: { selected: string | null; focus: { id: str
 
 /** The lanes' names, in a column that stays on screen and follows the graph's
  * vertical pan and zoom. */
-function LaneLabels({ lanes }: { lanes: string[] }) {
+function LaneLabels({ lanes, tops }: { lanes: string[]; tops: readonly number[] }) {
   const { y, zoom } = useViewport();
   // In a group, a lane is "<agent> · <edge>": the agent above, in its colour.
   const grouped = lanes.some((lane) => lane.includes(AGENT_SEP));
@@ -143,7 +143,7 @@ function LaneLabels({ lanes }: { lanes: string[] }) {
         const [agent, edge] = lane.includes(AGENT_SEP) ? lane.split(AGENT_SEP) : [null, lane];
         return (
           <div key={lane} className="absolute right-2 text-right text-xs font-semibold" data-testid="lane-label"
-               style={{ top: (i * Y + 26) * zoom + y - (agent ? 16 : 8) }}>
+               style={{ top: ((tops[i] ?? i * Y) + 26) * zoom + y - (agent ? 16 : 8) }}>
             {agent && (
               <div className="truncate text-[10px] font-normal" style={{ color: agentColour(agents.indexOf(agent)) }}>
                 {agent}
@@ -267,7 +267,14 @@ const FOCUS = 3;
 const FIT_COLUMNS = 8;
 // Columns wide enough that a line's words fit between two boxes.
 const X = 250;
+/** A lane's least height; it grows to hold its tallest box and what sits under it. */
 const Y = 110;
+/** More boxes than this, and only those in view are drawn. */
+const BIG = 300;
+/** Between a box and one held under it. */
+const STACK_GAP = 8;
+/** Below a lane's lowest box, before the next lane. */
+const LANE_ROOM = 28;
 export const KIND_COLOUR: Record<string, string> = {
   run_start: "#737373",
   run_end: "#737373",
@@ -304,18 +311,35 @@ function KeepLinksDrawn() {
 
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured
  * and the first fit done, so nothing moves after it is shown. */
-function Ready({ onReady }: { onReady?: () => void }) {
+function Ready({ onReady, settled, fit }: {
+  onReady?: () => void;
+  /** Every box's height is in the layout (its boxes placed where they stay). */
+  settled: boolean;
+  fit: { nodes: { id: string }[]; padding: number; maxZoom: number };
+}) {
   // Every box measured in the page (React Flow sets its handle positions then,
   // and does the first fit in the same update). useNodesInitialized cannot
   // tell: it reads a flag that is updated only when React Flow owns the nodes.
   const measured = useStore((s) => s.nodeLookup.size > 0 &&
     [...s.nodeLookup.values()].every((n) => n.internals.handleBounds !== undefined));
   const fitting = useStore((s) => s.fitViewQueued);
+  const flow = useReactFlow();
+  // The first fit came as the boxes were first measured; the layout then placed
+  // them by their heights, so it is fitted again once, there (never again: new
+  // steps of a live run must not move the view).
+  const refitted = useRef(false);
+  const latest = useRef(fit);
+  latest.current = fit;
   useEffect(() => {
-    if (!onReady || !measured || fitting) return;
+    if (!measured || fitting || !settled) return;
+    if (!refitted.current) {
+      refitted.current = true;
+      void flow.fitView(latest.current);
+    }
+    if (!onReady) return;
     const frame = requestAnimationFrame(() => onReady());
     return () => cancelAnimationFrame(frame);
-  }, [onReady, measured, fitting]);
+  }, [onReady, measured, fitting, settled, flow]);
   return null;
 }
 
@@ -363,10 +387,24 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   // size loses its handle positions until it is measured again, and its links
   // vanish for that frame. Handing the size back keeps them drawn.
   const measured = useRef(new Map<string, { width: number; height: number }>());
+  // Each box's height as drawn, for the layout: what sits under a box goes
+  // below its real height, and a lane is as tall as what it holds.
+  const [heights, setHeights] = useState<ReadonlyMap<string, number>>(new Map());
   const onNodesChange = useCallback((changes: NodeChange[]) => {
     for (const c of changes) {
       if (c.type === "dimensions" && c.dimensions) measured.current.set(c.id, c.dimensions);
     }
+    setHeights((old) => {
+      let next: Map<string, number> | null = null;
+      for (const c of changes) {
+        if (c.type !== "dimensions" || !c.dimensions) continue;
+        if (Math.abs((old.get(c.id) ?? -1) - c.dimensions.height) > 0.5) {
+          next ??= new Map(old);
+          next.set(c.id, c.dimensions.height);
+        }
+      }
+      return next ?? old;
+    });
   }, []);
   // What the boxes' buttons call, as the page last gave it: read when clicked,
   // so a new function from each render of the page does not rebuild every box
@@ -375,7 +413,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   useLayoutEffect(() => {
     act.current = { onAnswer, onSelect };
   });
-  const { nodes, edges, shown, focus } = useMemo(() => {
+  const { nodes, edges, shown, focus, tops } = useMemo(() => {
     let within = analysis.nodes;
     const all = analysis.nodes.map((n) => n.block);
     let shown: [number, number, number] | null = null;
@@ -411,7 +449,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         }]
       : [];
     const blocks: FlowNode[] = within.map((n) => {
-      if (n.missing) return placeholder(n.digest, xOf(n.rank), n.lane * Y + (n.missing === "parent" ? Y / 2 : 0), n.missing);
+      if (n.missing) return placeholder(n.digest, xOf(n.rank), n.missing === "parent" ? Y / 2 : 0, n.missing);
       const signalled = n.reasons.length > 0;
       const failed = failedBlock(n.block);
       const hard = n.reasons.some((r) => r.severity !== "info");
@@ -432,7 +470,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         type: "block",
         // Keeps React Flow's default box style for this node type.
         className: `react-flow__node-default${faded.has(n.digest) ? " replay-later" : ""}`,
-        position: { x: xOf(n.rank), y: n.lane * Y },
+        position: { x: xOf(n.rank), y: 0 },  // the lane's top: set below
         ...(size ?? {}),
         // The chosen box above the others, so an enlarged one is not covered.
         zIndex: n.digest === selected ? 1000 : 0,
@@ -496,7 +534,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       if (!call) return [];
       return [{
         id: `ask:${a.id}`,
-        position: { x: xOf(call.rank), y: call.lane * Y + Y / 2 + (a.index ?? 0) * 8 },
+        position: { x: xOf(call.rank), y: 0 },  // stacked under the call: set below
         draggable: false,
         selectable: true,
         data: {
@@ -550,10 +588,12 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     // from the model call that asked for it; the ways not chosen, from the ways
     // the model proposed. The chosen way goes on as the run's main line.
     const never: FlowNode[] = [];
+    const neverAt = new Map<string, string>();  // each, under the box it branches from
     const ghost = (id: string, from: string, at: Node, label: ReactNode, title: string) => {
+      neverAt.set(id, at.digest);
       never.push({
-        id, position: { x: xOf(at.rank), y: at.lane * Y + Y / 2 }, draggable: false, selectable: true,
-        // One line, so it stays clear of the lane below; the rest on hover.
+        id, position: { x: xOf(at.rank), y: 0 }, draggable: false, selectable: true,
+        // One line; the rest on hover. Stacked under *at*: set below.
         data: { label: <div className="truncate text-left text-[11px] leading-tight text-neutral-500" title={title}
                             data-testid="graph-never">{label}</div> },
         style: { width: BOX_WIDTH, border: "2px dashed #a3a3a3", background: "transparent", zIndex: 1001 },
@@ -586,7 +626,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     const proposed = [...within].reverse().find((n) => !n.missing && n.block.kind === "alternatives");
     const listed: FlowNode[] = proposed ? ways.map((w, k) => ({
       id: `ways:${w.id}`,
-      position: { x: xOf(proposed.rank), y: proposed.lane * Y + Y / 2 + k * 8 },
+      position: { x: xOf(proposed.rank), y: 0 },  // stacked under the ways: set below
       draggable: false, selectable: true,
       data: { label: (
         <div className="text-left text-[11px] leading-tight" data-testid="graph-ways">
@@ -602,12 +642,59 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
                      style: { stroke: "#6366f1", strokeWidth: 1.75, strokeDasharray: "4 3" } });
       }
     }
+    // Laid out from the boxes' drawn heights: a box held under another (an
+    // action waiting, what never ran, the ways to choose from) goes below it and
+    // below those before it there, and each lane is as tall as what it holds,
+    // so no box covers another. Until a box is drawn, its usual height.
+    const laneOfBox = new Map(within.map((n) => [n.digest, n.lane]));
+    const under = new Map<string, FlowNode[]>();
+    const stack = (anchor: string, node: FlowNode) => under.set(anchor, [...(under.get(anchor) ?? []), node]);
+    const heldById = new Map(held.map((h) => [h.id, h]));
+    for (const a of asks) if (a.call && placed.has(a.call)) {
+      const node = heldById.get(`ask:${a.id}`);
+      if (node) stack(a.call, node);
+    }
+    for (const node of never) stack(neverAt.get(node.id) as string, node);
+    if (proposed) for (const node of listed) stack(proposed.digest, node);
+    const heightOf = (node: FlowNode) => heights.get(node.id)
+      ?? (typeof node.height === "number" ? node.height : undefined)
+      ?? (node.id.startsWith("ask:") ? 78 : node.id.startsWith("never:") ? 26 : node.id.startsWith("ways:") ? 40
+        : BOX_MIN_HEIGHT);
+    const within_ = new Map<string, number>();  // a box's offset from its lane's top
+    const need = analysis.lanes.map(() => BOX_MIN_HEIGHT);
+    for (const node of blocks) {
+      const lane = laneOfBox.get(node.id) as number;
+      within_.set(node.id, node.position.y);
+      need[lane] = Math.max(need[lane] as number, node.position.y + heightOf(node));
+    }
+    const blockById = new Map(blocks.map((b) => [b.id, b]));
+    for (const [anchor, items] of under) {
+      const host = blockById.get(anchor);
+      const lane = laneOfBox.get(anchor);
+      if (!host || lane === undefined) continue;
+      let y = (within_.get(anchor) as number) + heightOf(host) + STACK_GAP;
+      for (const item of items) {
+        within_.set(item.id, y);
+        y += heightOf(item) + STACK_GAP;
+      }
+      need[lane] = Math.max(need[lane] as number, y - STACK_GAP);
+    }
+    const tops: number[] = [];
+    let top = 0;
+    for (const height of need) {
+      tops.push(top);
+      top += Math.max(Y, height + LANE_ROOM);
+    }
+    const laneOfNode = new Map<string, number>(laneOfBox);
+    for (const [anchor, items] of under) for (const item of items) laneOfNode.set(item.id, laneOfBox.get(anchor) as number);
     const nodes = [...blocks, ...never, ...held, ...listed, ...(shown && shown[1] < shown[2] ? [] : end)].map((node) => {
+      const lane = laneOfNode.get(node.id);
+      const y = lane === undefined ? node.position.y : (tops[lane] as number) + (within_.get(node.id) ?? 0);
       const size = measured.current.get(node.id);
-      return size ? { ...node, measured: size } : node;
+      return { ...node, position: { x: node.position.x, y }, ...(size ? { measured: size } : {}) };
     });
-    return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, ways, faded]);
+    return { nodes, edges, shown, focus, tops };
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, ways, faded, heights]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);
@@ -638,7 +725,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   return (
     <ReactFlowProvider>
     <div className="flex h-full">
-    <LaneLabels lanes={analysis.lanes} />
+    <LaneLabels lanes={analysis.lanes} tops={tops} />
     <div className="relative h-full min-w-0 flex-1" data-testid="graph">
       {/* The legend in the corner, and under it what the page adds (the switch to the list). */}
       <div className="absolute right-2 top-2 z-10 flex flex-col items-end gap-1">
@@ -655,7 +742,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       {/* Fitted when the run opens, heartbeats are shown or hidden, or the window moves. */}
       <ReactFlow key={`${fitKey}:${shown?.[0] ?? 0}`} nodes={nodes} edges={shownEdges} nodeTypes={NODE_TYPES}
         colorMode="system" fitViewOptions={{ nodes: focus, padding: 0.2, maxZoom: 1 }}
-        fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > 300}
+        fitView minZoom={0.05} nodesConnectable={false} onlyRenderVisibleElements={nodes.length > BIG}
         onNodesChange={onNodesChange}
         onNodeClick={(_e, n) => (n.id.startsWith("ask:") || n.id.startsWith("ways:") ? onSelect(n.id)
           : n.id.startsWith("never:") ? onSelect(n.id.slice("never:".length))
@@ -674,7 +761,9 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         <Controls showInteractive={false} />
         <Follow selected={selected} focus={focus} />
         <KeepLinksDrawn />
-        <Ready onReady={onReady} />
+        {/* Past BIG boxes only those in view are drawn (and measured): settled as they come. */}
+        <Ready onReady={onReady} settled={nodes.length > BIG || nodes.every((n) => heights.has(n.id))}
+               fit={{ nodes: focus, padding: 0.2, maxZoom: 1 }} />
       </ReactFlow>
     </div>
     </div>
