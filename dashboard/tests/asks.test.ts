@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { approverWords, checkedGuidance, inputText, secondsLeft } from "../src/asks";
+import { approverWords, askActions, askHeading, askKind, checkedGuidance, inputText, secondsLeft, type Ask } from "../src/asks";
 import { lines, NOTHING_KEPT, type Context } from "../src/content";
 import { describe, type Block, type Verified } from "../src/model";
 import { stepRows, waitingAside } from "../src/RunView";
@@ -213,5 +213,29 @@ group("a call whose reply was lost", () => {
     const { failedBlock } = await import("../src/model");
     expect(failedBlock(result("unknown"))).toBe(true);
     expect(failedBlock(result("ok"))).toBe(false);
+  });
+});
+
+group("each kind of ask, answered the same way wherever it is shown", () => {
+  const base: Ask = { id: "a1", call: null, index: null, tool: "weather_get", input: { city: "Paris" }, seconds_left: 60 };
+  const ids = (a: Ask) => askActions(a).map((x) => x.id);
+  it("a question opens its form, and is never allowed, denied or explored", () => {
+    const q = { ...base, tool: "person.ask", question: "Which place?", fields: [{ name: "place", type: "text" as const }] };
+    expect(askKind(q)).toBe("question");
+    expect(askHeading(q)).toEqual({ word: "The agent asks:", text: "Which place?" });
+    expect(askActions(q)).toEqual([expect.objectContaining({ id: "answer", send: "open" })]);
+    const tool = { ...q, tool: "hotels.book", fields: undefined, schema: { properties: {} } };
+    expect(askHeading(tool).word).toBe("hotels.book asks:");
+  });
+  it("a held call, a revoked use, a hand-off and an approval each have their own answers", () => {
+    const held = { ...base, held: { rule: 1, words: "", op: "open", target: "~/.ssh/id" } };
+    expect([askKind(held), askHeading(held).text, ids(held)]).toEqual(["held", "open ~/.ssh/id", ["allow", "deny"]]);
+    const used = { ...base, authority: { kind: "tool", name: "weather.get" } };
+    expect([askKind(used), ids(used)]).toEqual(["authority", ["allow-once", "restore", "keep"]]);
+    expect(askActions(used).find((x) => x.id === "restore")?.send).toEqual({ allow: true, restore: true });
+    const handover = { ...base, handover: { all: {} as never } };
+    expect([askKind(handover), ids(handover)]).toEqual(["handover", ["allow", "handover-choose", "deny"]]);
+    expect([askKind(base), askHeading(base).word, ids(base)]).toEqual(["approval", "Approve?", ["allow", "deny", "explore"]]);
+    expect(askActions(base).find((x) => x.id === "explore")?.send).toEqual({ allow: false, explore: true });
   });
 });

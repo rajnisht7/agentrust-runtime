@@ -190,6 +190,79 @@ export async function recordedName(name: string): Promise<string> {
   return `sha256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+/** What an ask is, decided once here for every place that shows it (the steps,
+ * the graph, the list view, the home page): each kind is answered differently. */
+export type AskKind = "question" | "held" | "authority" | "handover" | "approval";
+
+export function askKind(a: Ask): AskKind {
+  if (a.question !== undefined) return "question";  // answered with a form, not allowed
+  if (a.held) return "held";                         // a call the watch holds
+  if (a.authority) return "authority";               // a use of what was revoked
+  if (a.handover) return "handover";                 // a hand-off to another agent
+  return "approval";                                 // an action the model asked for
+}
+
+/** How an ask is headed, and what it is about, in words. */
+export function askHeading(a: Ask): { word: string; text: string } {
+  switch (askKind(a)) {
+    case "question": return { word: a.schema ? `${a.tool} asks:` : "The agent asks:", text: a.question ?? "" };
+    case "held": return { word: "Held:", text: `${a.held?.op ?? ""} ${a.held?.target ?? ""}`.trim() };
+    case "authority": return { word: "Revoked:", text: `needs ${revokedWords(a.authority as { kind: string; name: string })}` };
+    case "handover": return { word: "Hand off?", text: a.tool };
+    case "approval": return { word: "Approve?", text: a.tool };
+  }
+}
+
+/** One way to answer an ask: the answer it sends, or "open" (its form or full
+ * choice is in the side panel). Its id names its test id (`<place>-<id>`). */
+export interface AskAction {
+  id: "answer" | "allow" | "allow-once" | "restore" | "keep" | "handover-choose" | "deny" | "explore";
+  label: string;
+  title: string;
+  tone: "answer" | "allow" | "strong" | "deny" | "explore";
+  send: { allow: boolean; explore?: boolean; restore?: boolean } | "open";
+}
+
+/** The ways to answer *a*, in the order they are shown, the same everywhere. */
+export function askActions(a: Ask): AskAction[] {
+  switch (askKind(a)) {
+    case "question":
+      return [{ id: "answer", label: "Answer", title: "Open its form to answer, or decline it", tone: "answer", send: "open" }];
+    case "held":
+      return [
+        { id: "allow", label: "Allow", title: "Let this call go on, this once", tone: "allow", send: { allow: true } },
+        { id: "deny", label: "Deny", title: "Refuse it: the agent gets permission denied", tone: "deny", send: { allow: false } },
+      ];
+    case "authority":
+      return [
+        { id: "allow-once", label: "Allow once", title: "Let this one use through; it stays revoked", tone: "allow", send: { allow: true } },
+        { id: "restore", label: "Restore", title: "Give it back for the rest of the run", tone: "strong", send: { allow: true, restore: true } },
+        { id: "keep", label: "Keep revoked", title: "Refuse this use; it stays revoked", tone: "deny", send: { allow: false } },
+      ];
+    case "handover":
+      return [
+        { id: "allow", label: "Hand over all", tone: "allow", send: { allow: true },
+          title: "Allow the hand-off, handing over all of this run's approvals: the other agent's actions are asked too" },
+        { id: "handover-choose", label: "Choose…", title: "Choose what the other agent gets", tone: "explore", send: "open" },
+        { id: "deny", label: "Deny", title: "Do not hand the task over", tone: "deny", send: { allow: false } },
+      ];
+    case "approval":
+      return [
+        { id: "allow", label: "Allow", title: "Let this action run", tone: "allow", send: { allow: true } },
+        { id: "deny", label: "Deny", title: "Do not let it run; the agent is told", tone: "deny", send: { allow: false } },
+        { id: "explore", label: "Explore", title: "Deny it, and have the model propose other ways for you to choose from",
+          tone: "explore", send: { allow: false, explore: true } },
+      ];
+  }
+}
+
+/** A button's colours for an action's tone. */
+export const ACTION_TONE: Record<AskAction["tone"], string> = {
+  answer: "bg-sky-700 hover:bg-sky-800", allow: "bg-emerald-600 hover:bg-emerald-700",
+  strong: "bg-emerald-800 hover:bg-emerald-900", deny: "bg-red-600 hover:bg-red-700",
+  explore: "bg-indigo-600 hover:bg-indigo-700",
+};
+
 /** The words for a held use of what was revoked. */
 export function revokedWords(authority: { kind: string; name: string }): string {
   const what: Record<string, string> = {

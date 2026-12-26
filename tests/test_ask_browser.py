@@ -215,6 +215,11 @@ def test_a_tool_asks_through_cmcp_and_the_person_answers_its_form(page: Any,
             assert page.get_by_test_id("ask").inner_text().startswith("hotels.book asks:")
             sync_api.expect(page.get_by_test_id("waiting-all")).to_have_text(
                 "1 question waits for your answer", timeout=15000)
+            # In the graph too: a question, under cMCP's call to the tool.
+            box = page.get_by_test_id("graph-ask")
+            sync_api.expect(box).to_have_attribute("data-kind", "question")
+            sync_api.expect(box).to_contain_text("hotels.book asks:")
+            assert box.get_by_test_id("graph-ask-allow").count() == 0
             page.get_by_test_id("ask-answer").click()
             detail = page.get_by_test_id("question-detail")
             sync_api.expect(detail).to_contain_text("The tool hotels.book asks you")
@@ -232,6 +237,86 @@ def test_a_tool_asks_through_cmcp_and_the_person_answers_its_form(page: Any,
                                  "text": ["booked 3 nights in Lisbon with breakfast"]}, steps[-1]
             bundle = json.loads((directory / "bundle.json").read_text())
             assert bundle["report"]["verification"]["classification"] == "verified"
+        finally:
+            stop()
+    finally:
+        process.kill()
+    assert page.problems == []
+
+
+def test_a_question_is_answered_the_same_way_in_every_view(page: Any,
+                                                            tmp_path: pathlib.Path) -> None:
+    """A question waits as a question everywhere it is shown: in the steps, the
+    list view and the home page it offers its form, never Allow, Deny or
+    Explore (which, sent for a question, would decline it)."""
+    from tests.test_wrapper import AGENT, _template
+
+    cli = pathlib.Path(sys.executable).parent / "agentrust"
+    log = tmp_path / "agent.log"
+    key = tmp_path / "requester.pem"
+    key.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    task = tmp_path / "task.json"
+    task.write_text(json.dumps(_template(scope={"tools": ["person.ask"]})))
+    runs = tmp_path / "runs"
+    process = subprocess.Popen(
+        [str(cli), "run", "--contract", str(task), "--requester-key", str(key),
+         "--runs-dir", str(runs), "--cmcp-config", str(ask_cmcp_setup(tmp_path / "cmcp")),
+         "--", *AGENT],
+        env={**os.environ, "CMCP_DEV_MODE": "1", "AGENT_LOG": str(log),
+             "AGENT_PLAN": json.dumps([["tool", "person.ask", {
+                 "question": "Which place?", "fields": [{"name": "place", "type": "text"}]}]])},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    no_approval = ("allow", "deny", "explore", "allow-once", "restore", "keep")
+    try:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and not (runs.exists() and any(runs.iterdir())):
+            time.sleep(0.1)
+        [directory] = list(runs.iterdir())
+        url, stop = serve(create_app(runs, poll=0.1))
+        try:
+            # The graph: drawn under cMCP's call to the tool, with its form.
+            _open_run(page, url, directory.name)
+            sync_api.expect(page.get_by_test_id("ask-question")).to_have_text(
+                "Which place?", timeout=60000)
+            box = page.get_by_test_id("graph-ask")
+            sync_api.expect(box).to_have_attribute("data-kind", "question", timeout=15000)
+            sync_api.expect(box).to_contain_text("The agent asks:")
+            for action in no_approval:
+                assert box.get_by_test_id(f"graph-ask-{action}").count() == 0, action
+            box.get_by_test_id("graph-ask-answer").click()
+            sync_api.expect(page.get_by_test_id("question-text")).to_have_text("Which place?")
+            # The home page: said as a question, answered in the run.
+            page.goto(url + "/")
+            sync_api.expect(page.get_by_test_id("home-ask-word")).to_have_text(
+                "The agent asks:", timeout=15000)
+            sync_api.expect(page.get_by_test_id("home-ask-text")).to_have_text("Which place?")
+            assert page.get_by_test_id("home-ask-allow").count() == 0
+            assert page.get_by_test_id("home-ask-deny").count() == 0
+            page.get_by_test_id("home-ask-open").click()
+            # The steps: its form, no approval buttons.
+            ask = page.get_by_test_id("ask")
+            sync_api.expect(ask).to_have_attribute("data-kind", "question", timeout=15000)
+            for action in no_approval:
+                assert page.get_by_test_id(f"ask-{action}").count() == 0, action
+            # The list view: the same.
+            page.get_by_test_id("view-list").click()
+            card = page.get_by_test_id("list-ask")
+            sync_api.expect(card).to_have_attribute("data-kind", "question", timeout=15000)
+            sync_api.expect(card.get_by_test_id("list-ask-word")).to_have_text("The agent asks:")
+            sync_api.expect(card.get_by_test_id("list-ask-question")).to_have_text("Which place?")
+            for action in no_approval:
+                assert card.get_by_test_id(f"list-ask-{action}").count() == 0, action
+            card.get_by_test_id("list-ask-answer").click()
+            sync_api.expect(page.get_by_test_id("question-text")).to_have_text("Which place?")
+            page.get_by_test_id("question-place").fill("123")
+            page.get_by_test_id("question-send").click()
+            assert process.wait(90) == 0, process.communicate()[1][-800:]
+            steps = [json.loads(line) for line in log.read_text().splitlines()]
+            assert json.loads(steps[-1]["text"][0]) == {
+                "answer": {"place": "123"}, "from": "the person running you"}
+            sync_api.expect(page.get_by_test_id("list-ask")).to_have_count(0, timeout=15000)
         finally:
             stop()
     finally:

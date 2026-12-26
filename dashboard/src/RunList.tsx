@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import type { Ask, Ways } from "./asks";
+import { ACTION_TONE, askActions, askHeading, askKind, type Ask, type AskKind, type Ways } from "./asks";
 import { AGENT_SEP, agentColour } from "./Graph";
 import {
   categoryOf, isProblem, listItems, outcomeOf, shows, sinceStart, took, turnsOf, unitsOf,
@@ -33,7 +33,7 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
   onHover?: (digest: string | null, x: number, y: number) => void;
   asks?: readonly Ask[];
   busy?: ReadonlySet<string>;
-  onAnswer?: (ask: Ask, allow: boolean, explore?: boolean) => void;
+  onAnswer?: (ask: Ask, allow: boolean, explore?: boolean, restore?: boolean) => void;
   ways?: readonly Ways[];
   /** A step's words, when the view says it better than its kind. */
   textOf?: (node: Node) => string;
@@ -388,43 +388,46 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
       case "ask": {
         const a = item.ask;
         const off = busy?.has(a.id);
+        const kind = askKind(a);
+        const head = askHeading(a);
+        const look = ASK_CARD[kind];
         const button = "rounded-md px-3 py-1 text-sm font-medium text-white shadow-sm disabled:opacity-50";
         return (
           <Rail category="approval" tone="warn">
-            <div role="button" tabIndex={-1} onClick={() => onSelect(item.key)} data-testid="list-ask"
-                 className={`rounded-lg border-2 border-amber-400 bg-amber-50 px-3 py-2 dark:border-amber-600 dark:bg-amber-950/40 ${selected === item.key ? "ring-2 ring-amber-400" : ""} ${flash === item.key ? "ring-2 ring-violet-400" : ""}`}>
+            <div role="button" tabIndex={-1} onClick={() => onSelect(item.key)} data-testid="list-ask" data-kind={kind}
+                 className={`rounded-lg border-2 px-3 py-2 ${look.box} ${selected === item.key ? `ring-2 ${look.ring}` : ""} ${flash === item.key ? "ring-2 ring-violet-400" : ""}`}>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-                  {a.handover ? "Hand off?" : "Approve?"}</span>
-                <code className="rounded bg-white px-1.5 py-0.5 text-xs dark:bg-neutral-900">{a.tool}</code>
+                <span className={`text-sm font-semibold ${look.word}`} data-testid="list-ask-word">{head.word}</span>
+                {kind === "question" ? (
+                  <span className="min-w-0 text-sm" data-testid="list-ask-question">{head.text}</span>
+                ) : kind === "held" || kind === "authority" ? (
+                  <span className="min-w-0 text-sm">{head.text}</span>
+                ) : (
+                  <code className="rounded bg-white px-1.5 py-0.5 text-xs dark:bg-neutral-900">{a.tool}</code>
+                )}
                 {a.agent && <span className="text-xs text-amber-800 dark:text-amber-300">asked by {a.agent}'s run</span>}
                 {a.maybe_done && <span className="rounded-full bg-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-900"
                                        data-testid="list-ask-maybe-done">may have happened already</span>}
-                <span className="ml-auto text-xs tabular-nums text-amber-800 dark:text-amber-300">{a.seconds_left} s to answer</span>
+                <span className={`ml-auto whitespace-nowrap text-xs tabular-nums ${look.word}`}>{a.seconds_left}{"\u00a0"}s to answer</span>
               </div>
-              <pre className="mt-1 max-h-16 overflow-hidden whitespace-pre-wrap break-words font-mono text-xs text-neutral-700 dark:text-neutral-300">
-                {typeof a.input === "string" ? a.input : JSON.stringify(a.input)}</pre>
+              {(kind === "approval" || kind === "handover") && (
+                <pre className="mt-1 max-h-16 overflow-hidden whitespace-pre-wrap break-words font-mono text-xs text-neutral-700 dark:text-neutral-300">
+                  {typeof a.input === "string" ? a.input : JSON.stringify(a.input)}</pre>
+              )}
               <div className="mt-2 flex flex-wrap gap-2">
-                {a.handover ? (
-                  <>
-                    <button type="button" className={`${button} bg-emerald-600 hover:bg-emerald-700`} disabled={off} data-testid="list-ask-allow"
-                            onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Hand over all</button>
-                    <button type="button" className={`${button} bg-indigo-600 hover:bg-indigo-700`} disabled={off} data-testid="list-ask-handover-choose"
-                            onClick={(e) => { e.stopPropagation(); onSelect(item.key); }}>Choose…</button>
-                    <button type="button" className={`${button} bg-red-600 hover:bg-red-700`} disabled={off} data-testid="list-ask-deny"
-                            onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
-                  </>
-                ) : (
-                  <>
-                    <button type="button" className={`${button} bg-emerald-600 hover:bg-emerald-700`} disabled={off} data-testid="list-ask-allow"
-                            onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Allow</button>
-                    <button type="button" className={`${button} bg-red-600 hover:bg-red-700`} disabled={off} data-testid="list-ask-deny"
-                            onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
-                    <button type="button" className={`${button} bg-indigo-600 hover:bg-indigo-700`} disabled={off} data-testid="list-ask-explore"
-                            onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false, true); }}>Explore other ways</button>
-                    <button type="button" className="rounded-md px-2 py-1 text-sm text-amber-900 underline decoration-dotted dark:text-amber-200"
-                            data-testid="list-ask-more" onClick={(e) => { e.stopPropagation(); onSelect(item.key); }}>More options…</button>
-                  </>
+                {askActions(a).map((action) => (
+                  <button key={action.id} type="button" title={action.title} disabled={off}
+                          className={`${button} ${ACTION_TONE[action.tone]}`} data-testid={`list-ask-${action.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (action.send === "open") onSelect(item.key);
+                            else onAnswer?.(a, action.send.allow, action.send.explore, action.send.restore);
+                          }}>
+                    {action.id === "explore" ? "Explore other ways" : action.label}</button>
+                ))}
+                {kind === "approval" && (
+                  <button type="button" className="rounded-md px-2 py-1 text-sm text-amber-900 underline decoration-dotted dark:text-amber-200"
+                          data-testid="list-ask-more" onClick={(e) => { e.stopPropagation(); onSelect(item.key); }}>More options…</button>
                 )}
               </div>
             </div>
@@ -769,3 +772,18 @@ function ListLegend() {
     </div>
   );
 }
+
+/** How each kind of ask looks in the list: a question is the agent's (sky),
+ * a held call or revoked use a refusal to weigh (rose), the rest approvals. */
+const ASK_CARD: Record<AskKind, { box: string; ring: string; word: string }> = {
+  question: { box: "border-sky-400 bg-sky-50 dark:border-sky-700 dark:bg-sky-950/40", ring: "ring-sky-400",
+              word: "text-sky-900 dark:text-sky-200" },
+  held: { box: "border-rose-400 bg-rose-50 dark:border-rose-700 dark:bg-rose-950/40", ring: "ring-rose-400",
+          word: "text-rose-900 dark:text-rose-200" },
+  authority: { box: "border-rose-400 bg-rose-50 dark:border-rose-700 dark:bg-rose-950/40", ring: "ring-rose-400",
+               word: "text-rose-900 dark:text-rose-200" },
+  handover: { box: "border-amber-400 bg-amber-50 dark:border-amber-600 dark:bg-amber-950/40", ring: "ring-amber-400",
+              word: "text-amber-900 dark:text-amber-200" },
+  approval: { box: "border-amber-400 bg-amber-50 dark:border-amber-600 dark:bg-amber-950/40", ring: "ring-amber-400",
+              word: "text-amber-900 dark:text-amber-200" },
+};

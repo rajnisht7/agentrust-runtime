@@ -1,4 +1,4 @@
-import type { Ask, Ways } from "./asks";
+import { ACTION_TONE, askActions, askHeading, askKind, type Ask, type AskKind, type Ways } from "./asks";
 import {
   Background,
   Controls,
@@ -356,7 +356,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
   /** Actions held for a person: each drawn under the model call that asked for it. */
   asks?: readonly Ask[];
   busy?: ReadonlySet<string>;
-  onAnswer?: (ask: Ask, allow: boolean, explore?: boolean) => void;
+  onAnswer?: (ask: Ask, allow: boolean, explore?: boolean, restore?: boolean) => void;
   /** Other ways waiting for a person's choice: drawn under the ways the model proposed. */
   ways?: readonly Ways[];
   selected: string | null;
@@ -529,8 +529,21 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     // A held action sits under the model call that asked for it, in that call's
     // column: where the action's own block comes once it is approved.
     const placed = new Map(within.map((n) => [n.digest, n]));
+    // One with no model call (a question, a tool's form, a held call, a revoked
+    // use) sits under the latest step of the edge that holds it: its own call to
+    // the tool when that is drawn, else that edge's last step, else the run's.
+    const anchorOf = (a: Ask): Node | undefined => {
+      if (a.call) return placed.get(a.call);
+      const edge = a.edge === "person" ? "cmcp" : a.edge;
+      const shown = within.filter((n) => !n.missing);
+      const latest = (pick: (n: Node) => boolean) => [...shown].reverse().find(pick);
+      return latest((n) => n.block.edge === edge && n.block.kind === "tool_call"
+                           && n.block.body?.tool === (a.record_tool ?? a.tool))
+        ?? latest((n) => n.block.edge === edge) ?? shown[shown.length - 1];
+    };
+    const anchors = new Map(asks.map((a) => [a.id, anchorOf(a)]));
     const held: FlowNode[] = asks.flatMap((a) => {
-      const call = a.call ? placed.get(a.call) : undefined;
+      const call = anchors.get(a.id);
       if (!call) return [];
       return [{
         id: `ask:${a.id}`,
@@ -539,48 +552,35 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         selectable: true,
         data: {
           label: (
-            <div className="text-left text-[11px] leading-tight" data-testid="graph-ask">
-              <div className="font-semibold text-amber-700 dark:text-amber-400">{a.handover ? "Hand off?" : "Approve?"}</div>
-              <div className="truncate">{a.tool}</div>
+            <div className="text-left text-[11px] leading-tight" data-testid="graph-ask" data-kind={askKind(a)}>
+              <div className={`font-semibold ${ASK_WORD[askKind(a)]}`}>{askHeading(a).word}</div>
+              <div className="truncate">{askHeading(a).text}</div>
               {a.maybe_done && <div className="text-amber-700 dark:text-amber-400" data-testid="graph-ask-maybe-done">may have happened already</div>}
               {a.unsigned && <div className="font-semibold text-red-700 dark:text-red-400" data-testid="graph-ask-unsigned"
                                   title={a.unsigned === "missing" ? "Your last answer was not taken: not signed with your passkey"
                                                                   : "Your last answer was not taken: its passkey signature did not hold"}>
                 last answer not signed</div>}
-              {a.handover ? (
-              <div className="mt-1 flex gap-1">
-                <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
-                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, true); }}>Hand over all</button>
-                <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-handover-choose"
-                        onClick={(e) => { e.stopPropagation(); act.current.onSelect(`ask:${a.id}`); }}>Choose…</button>
-                <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
-                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false); }}>Deny</button>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {askActions(a).map((action) => (
+                  <button key={action.id} title={action.title} disabled={busy?.has(a.id)} data-testid={`graph-ask-${action.id}`}
+                          className={`nodrag nopan rounded px-1 text-white disabled:opacity-50 ${ACTION_TONE[action.tone]}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (action.send === "open") act.current.onSelect(`ask:${a.id}`);
+                            else act.current.onAnswer?.(a, action.send.allow, action.send.explore, action.send.restore);
+                          }}>{action.label}</button>
+                ))}
               </div>
-              ) : (
-              <div className="mt-1 flex gap-1">
-                <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
-                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, true); }}>Allow</button>
-                <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
-                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false); }}>Deny</button>
-                <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
-                        disabled={busy?.has(a.id)} data-testid="graph-ask-explore"
-                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false, true); }}>Explore</button>
-              </div>
-              )}
             </div>
           ),
         },
-        style: { width: BOX_WIDTH, border: "2px dashed #f59e0b", zIndex: 1002 },
+        style: { width: BOX_WIDTH, border: `2px dashed ${ASK_BORDER[askKind(a)]}`, zIndex: 1002 },
       }];
     });
     for (const a of asks) {
-      if (a.call && placed.has(a.call)) {
-        edges.push({ id: `ask:${a.id}`, source: a.call, target: `ask:${a.id}`,
+      const anchor = anchors.get(a.id);
+      if (anchor) {
+        edges.push({ id: `ask:${a.id}`, source: anchor.digest, target: `ask:${a.id}`,
                      style: { stroke: "#f59e0b", strokeWidth: 1.75, strokeDasharray: "4 3" } });
       }
     }
@@ -650,9 +650,10 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     const under = new Map<string, FlowNode[]>();
     const stack = (anchor: string, node: FlowNode) => under.set(anchor, [...(under.get(anchor) ?? []), node]);
     const heldById = new Map(held.map((h) => [h.id, h]));
-    for (const a of asks) if (a.call && placed.has(a.call)) {
+    for (const a of asks) {
+      const anchor = anchors.get(a.id);
       const node = heldById.get(`ask:${a.id}`);
-      if (node) stack(a.call, node);
+      if (anchor && node) stack(anchor.digest, node);
     }
     for (const node of never) stack(neverAt.get(node.id) as string, node);
     if (proposed) for (const node of listed) stack(proposed.digest, node);
@@ -770,3 +771,13 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
     </ReactFlowProvider>
   );
 }
+
+/** An ask's colour in the graph, by its kind (as in the list view). */
+const ASK_WORD: Record<AskKind, string> = {
+  question: "text-sky-700 dark:text-sky-400", held: "text-rose-700 dark:text-rose-400",
+  authority: "text-rose-700 dark:text-rose-400", handover: "text-amber-700 dark:text-amber-400",
+  approval: "text-amber-700 dark:text-amber-400",
+};
+const ASK_BORDER: Record<AskKind, string> = {
+  question: "#0ea5e9", held: "#f43f5e", authority: "#f43f5e", handover: "#f59e0b", approval: "#f59e0b",
+};

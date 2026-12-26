@@ -24,7 +24,7 @@ import { RulePicker } from "./RulePicker";
 import { agentSection, blockItems, controlsView, runItem, runItems, type ControlsView, type Item } from "./rules";
 import { MachinePanel } from "./MachinePanel";
 import { machineView } from "./machine";
-import { addRule, answerAsk, answerQuestion, checkedGuidance, questionFields, questionInput, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, type Ask,
+import { addRule, answerAsk, answerQuestion, checkedGuidance, questionFields, questionInput, restartWith, ruleResults, chooseWay, handoverItems, inputText, revokedWords, secondsLeft, askKind, askHeading, askActions, ACTION_TONE, type Ask, type AskKind,
          type Handover, type Remember, type Ways } from "./asks";
 import VerifyWorker from "./verify.worker?worker&inline";
 import {
@@ -557,14 +557,14 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       <div className="min-h-0 flex-1 overflow-hidden">
         {display === "graph" ? (
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
-               asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
+               asks={asks} busy={busy} onAnswer={(a, allow, explore, restore) => void answer(a, allow, undefined, explore, undefined, undefined, restore)}
                ways={ways}
                fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady} faded={faded}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
         ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
-                 asks={asks} busy={busy} onAnswer={(a, allow, explore) => void answer(a, allow, undefined, explore)}
+                 asks={asks} busy={busy} onAnswer={(a, allow, explore, restore) => void answer(a, allow, undefined, explore, undefined, undefined, restore)}
                  ways={ways} follow={!run.finished && !replaying} faded={faded}
                  textOf={details && context ? (n) => summary(n.block, context) ?? describe(n.block, blocks) : undefined}
                  onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
@@ -695,17 +695,17 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           )}
           {selectedWays ? <WaysDetail ways={selectedWays} left={left(selectedWays)} busy={busy.has(selectedWays.id)}
                                       onChoose={(path) => void choose(selectedWays, path)} />
-            : selectedAsk?.question !== undefined ? <QuestionDetail key={selectedAsk.id} ask={selectedAsk}
+            : selectedAsk && askKind(selectedAsk) === "question" ? <QuestionDetail key={selectedAsk.id} ask={selectedAsk}
                                     left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(input) => void answering(selectedAsk.id,
                                       answerQuestion(run.name, selectedAsk.id, input),
                                       input === null ? "Declined the question"
                                         : selectedAsk.schema ? `Answered ${selectedAsk.tool}` : "Answered the agent")} />
-            : selectedAsk?.held ? <HeldDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+            : selectedAsk && askKind(selectedAsk) === "held" ? <HeldDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow) => void answer(selectedAsk, allow)} />
-            : selectedAsk?.authority ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+            : selectedAsk && askKind(selectedAsk) === "authority" ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, restore) => void answer(selectedAsk, allow, undefined, false, undefined, undefined, restore)} />
-            : selectedAsk?.handover ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+            : selectedAsk && askKind(selectedAsk) === "handover" ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, remember, explore, again) =>
@@ -1556,100 +1556,50 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
   ask: Ask; left: number; busy: boolean; selected: boolean; onSelect: (id: string) => void;
   onAnswer: (allow: boolean, explore?: boolean, restore?: boolean) => void;
 }) {
-  if (ask.held) {
-    const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
-    return (
-      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
-           className={`flex h-full w-full items-center gap-2 border-l-4 border-rose-500 bg-rose-50 px-2 text-xs dark:bg-rose-950 ${
-             selected ? "ring-1 ring-inset ring-rose-500" : ""}`}>
-        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                title="A call that breaks one of your rules, held: choose for more">
-          <span className="shrink-0 font-semibold text-rose-800 dark:text-rose-300">Held:</span>
-          <span className="min-w-0 truncate" data-testid="ask-held">{ask.held.op} {ask.held.target}</span>
-        </button>
-        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
-        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
-                title="Let this call go on, this once" className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow</button>
-        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
-                title="Refuse it: the agent gets permission denied" className={`${button} bg-red-600 hover:bg-red-700`}>Deny</button>
-      </div>
-    );
-  }
-  if (ask.question !== undefined) {
-    return (
-      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
-           className={`flex h-full w-full items-center gap-2 border-l-4 border-sky-500 bg-sky-50 px-2 text-xs dark:bg-sky-950 ${
-             selected ? "ring-1 ring-inset ring-sky-500" : ""}`}>
-        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                title="The agent asks you: choose to answer">
-          <span className="shrink-0 font-semibold text-sky-800 dark:text-sky-300">
-            {ask.schema ? `${ask.tool} asks:` : "The agent asks:"}</span>
-          <span className="min-w-0 truncate" data-testid="ask-question">{ask.question}</span>
-        </button>
-        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
-        <button disabled={busy} onClick={() => onSelect(`ask:${ask.id}`)} data-testid="ask-answer"
-                className="shrink-0 rounded bg-sky-700 px-2 text-white hover:bg-sky-800 disabled:opacity-50">Answer</button>
-      </div>
-    );
-  }
-  if (ask.authority) {
-    const button = "shrink-0 rounded px-2 text-white disabled:opacity-50";
-    return (
-      <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
-           className={`flex h-full w-full items-center gap-2 border-l-4 border-rose-500 bg-rose-50 px-2 text-xs dark:bg-rose-950 ${
-             selected ? "ring-1 ring-inset ring-rose-500" : ""}`}>
-        <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                title="The agent needs what you revoked: choose for more">
-          <span className="shrink-0 font-semibold text-rose-800 dark:text-rose-300">Revoked:</span>
-          <span className="min-w-0 truncate" data-testid="ask-revoked">needs {revokedWords(ask.authority)}</span>
-        </button>
-        <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
-        <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow-once"
-                title="Let this one use through; it stays revoked" className={`${button} bg-emerald-600 hover:bg-emerald-700`}>Allow once</button>
-        <button disabled={busy} onClick={() => onAnswer(true, false, true)} data-testid="ask-restore"
-                title="Give it back for the rest of the run" className={`${button} bg-emerald-800 hover:bg-emerald-900`}>Restore</button>
-        <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-keep"
-                title="Refuse this use; it stays revoked" className={`${button} bg-red-600 hover:bg-red-700`}>Keep revoked</button>
-      </div>
-    );
-  }
+  const kind = askKind(ask);
+  const head = askHeading(ask);
+  const look = ASK_ROW[kind];
   return (
-    <div data-testid="ask" data-ask={ask.id} aria-current={selected || undefined}
-         className={`flex h-full w-full items-center gap-2 border-l-4 border-amber-500 bg-amber-50 px-2 text-xs dark:bg-amber-950 ${
-           selected ? "ring-1 ring-inset ring-amber-500" : ""}`}>
-      <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
-              title="Waiting for your approval: choose to see all of its input">
-        <span className="shrink-0 font-semibold text-amber-800 dark:text-amber-300">{ask.handover ? "Hand off?" : "Approve?"}</span>
-        {ask.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ask-agent"
-                            title={`Asked in the run of ${ask.agent}, which this run handed a task to`}>{ask.agent}</span>}
-        <span className="shrink-0 font-semibold">{ask.tool}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-neutral-600 dark:text-neutral-400">{inputText(ask.input)}</span>
-        {ask.unsigned && <span className="shrink-0 rounded bg-red-600 px-1 text-[10px] font-semibold text-white"
-                               data-testid="ask-unsigned-mark" title={unsignedWords(ask.unsigned)}>not signed</span>}
+    <div data-testid="ask" data-ask={ask.id} data-kind={kind} aria-current={selected || undefined}
+         className={`flex h-full w-full items-center gap-2 border-l-4 px-2 text-xs ${look.row} ${selected ? `ring-1 ring-inset ${look.ring}` : ""}`}>
+      <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left" title={look.title}>
+        <span className={`shrink-0 font-semibold ${look.word}`}>{head.word}</span>
+        {kind === "question" ? <span className="min-w-0 truncate" data-testid="ask-question">{head.text}</span>
+          : kind === "held" ? <span className="min-w-0 truncate" data-testid="ask-held">{head.text}</span>
+          : kind === "authority" ? <span className="min-w-0 truncate" data-testid="ask-revoked">{head.text}</span>
+          : <>
+              {ask.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ask-agent"
+                                  title={`Asked in the run of ${ask.agent}, which this run handed a task to`}>{ask.agent}</span>}
+              <span className="shrink-0 font-semibold">{ask.tool}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-neutral-600 dark:text-neutral-400">{inputText(ask.input)}</span>
+              {ask.unsigned && <span className="shrink-0 rounded bg-red-600 px-1 text-[10px] font-semibold text-white"
+                                     data-testid="ask-unsigned-mark" title={unsignedWords(ask.unsigned)}>not signed</span>}
+            </>}
       </button>
-      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>
-      {ask.handover ? (
-        <>
-          <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
-                  title="Allow the hand-off, handing over all of this run's approvals: the other agent's actions are asked too"
-                  className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Hand over all</button>
-          <button disabled={busy} onClick={() => onSelect(`ask:${ask.id}`)} data-testid="ask-handover-choose"
-                  className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Choose…</button>
-        </>
-      ) : (
-      <button disabled={busy} onClick={() => onAnswer(true)} data-testid="ask-allow"
-              className="shrink-0 rounded bg-emerald-600 px-2 text-white hover:bg-emerald-700 disabled:opacity-50">Allow</button>
-      )}
-      <button disabled={busy} onClick={() => onAnswer(false)} data-testid="ask-deny"
-              className="shrink-0 rounded bg-red-600 px-2 text-white hover:bg-red-700 disabled:opacity-50">Deny</button>
-      {!ask.handover && (
-      <button disabled={busy} onClick={() => onAnswer(false, true)} data-testid="ask-explore"
-              title="Deny it, and have the model propose other ways for you to choose from"
-              className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Explore</button>
-      )}
+      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left}{"\u00a0"}s</span>
+      {askActions(ask).map((action) => (
+        <button key={action.id} disabled={busy} title={action.title} data-testid={`ask-${action.id}`}
+                className={`shrink-0 rounded px-2 text-white disabled:opacity-50 ${ACTION_TONE[action.tone]}`}
+                onClick={() => action.send === "open" ? onSelect(`ask:${ask.id}`)
+                  : onAnswer(action.send.allow, action.send.explore, action.send.restore)}>{action.label}</button>
+      ))}
     </div>
   );
 }
+
+/** How each kind of ask looks as a step row. */
+const ASK_ROW: Record<AskKind, { row: string; ring: string; word: string; title: string }> = {
+  question: { row: "border-sky-500 bg-sky-50 dark:bg-sky-950", ring: "ring-sky-500", word: "text-sky-800 dark:text-sky-300",
+              title: "The agent asks you: choose to answer" },
+  held: { row: "border-rose-500 bg-rose-50 dark:bg-rose-950", ring: "ring-rose-500", word: "text-rose-800 dark:text-rose-300",
+          title: "A call that breaks one of your rules, held: choose for more" },
+  authority: { row: "border-rose-500 bg-rose-50 dark:bg-rose-950", ring: "ring-rose-500", word: "text-rose-800 dark:text-rose-300",
+               title: "The agent needs what you revoked: choose for more" },
+  handover: { row: "border-amber-500 bg-amber-50 dark:bg-amber-950", ring: "ring-amber-500", word: "text-amber-800 dark:text-amber-300",
+              title: "Waiting for your approval: choose to see all of its input" },
+  approval: { row: "border-amber-500 bg-amber-50 dark:bg-amber-950", ring: "ring-amber-500", word: "text-amber-800 dark:text-amber-300",
+              title: "Waiting for your approval: choose to see all of its input" },
+};
 
 /** A hand-off to another agent, held: what of this run's approvals the other
  * agent's run gets, all ticked to start with. */
@@ -1725,7 +1675,7 @@ function WaysRow({ ways, left, busy, selected, onSelect, onDecline }: {
         {ways.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ways-agent">{ways.agent}</span>}
         <span className="min-w-0 flex-1 truncate">{ways.paths.map((w) => w.title).join(" · ")}</span>
       </button>
-      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ways-left">{left} s</span>
+      <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ways-left">{left}{"\u00a0"}s</span>
       <button disabled={busy} onClick={() => onSelect(`ways:${ways.id}`)} data-testid="ways-open"
               className="shrink-0 rounded bg-indigo-600 px-2 text-white hover:bg-indigo-700 disabled:opacity-50">Choose…</button>
       <button disabled={busy} onClick={onDecline} data-testid="ways-decline"

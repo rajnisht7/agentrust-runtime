@@ -1542,14 +1542,27 @@ run_agent({TEMPLATE!r}, Ed25519PrivateKey.generate(),
         page.goto(url + "/")
         sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("Needs you 1",
                                                                        timeout=20000)
+        # The home page says it is a held call, answered in the run.
+        sync_api.expect(page.get_by_test_id("home-ask-word")).to_have_text("Held:")
+        assert page.get_by_test_id("home-ask-allow").count() == 0
         page.get_by_test_id("run-waiting").click()
         ask = page.get_by_test_id("ask")
         sync_api.expect(ask.get_by_test_id("ask-held")).to_contain_text(
             f"read {home.resolve()}/.ssh/id_test", timeout=10000)
+        # The graph and the list view offer what the steps do: Allow, Deny.
+        box = page.get_by_test_id("graph-ask")
+        sync_api.expect(box).to_have_attribute("data-kind", "held")
+        assert [box.get_by_test_id(f"graph-ask-{x}").count()
+                for x in ("allow", "deny", "explore")] == [1, 1, 0]
         ask.get_by_test_id("ask-held").click()
         sync_api.expect(page.get_by_test_id("held-detail")).to_contain_text(
             "Rule 0: files matching `~/.ssh/*` (keys)")
-        page.get_by_test_id("detail-allow").click()
+        page.get_by_test_id("view-list").click()
+        card = page.get_by_test_id("list-ask")
+        sync_api.expect(card).to_have_attribute("data-kind", "held")
+        sync_api.expect(card.get_by_test_id("list-ask-word")).to_have_text("Held:")
+        assert card.get_by_test_id("list-ask-explore").count() == 0
+        card.get_by_test_id("list-ask-allow").click()
         assert runner.wait(60) == 0
         assert (work / "result.txt").read_text() == "read"
         [run] = runs.iterdir()

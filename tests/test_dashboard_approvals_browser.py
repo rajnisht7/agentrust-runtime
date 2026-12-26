@@ -607,7 +607,17 @@ def test_a_model_revoked_from_the_agents_panel_is_asked_for_in_the_steps(page, s
         page.get_by_test_id("ask-allow").click()  # the held action; the next call needs the model
         sync_api.expect(page.get_by_test_id("ask-revoked")).to_have_text(
             "needs the model fake-agent", timeout=20000)
-        page.get_by_test_id("ask-restore").click()
+        # The graph and the list view offer what the steps do, never Explore.
+        box = page.get_by_test_id("graph-ask")
+        sync_api.expect(box).to_have_attribute("data-kind", "authority")
+        assert [box.get_by_test_id(f"graph-ask-{x}").count()
+                for x in ("allow-once", "restore", "keep", "explore")] == [1, 1, 1, 0]
+        page.get_by_test_id("view-list").click()
+        card = page.get_by_test_id("list-ask")
+        sync_api.expect(card).to_have_attribute("data-kind", "authority")
+        sync_api.expect(card.get_by_test_id("list-ask-word")).to_have_text("Revoked:")
+        assert card.get_by_test_id("list-ask-explore").count() == 0
+        card.get_by_test_id("list-ask-restore").click()  # restored from the list view
         assert process.wait(60) == 0
     finally:
         stop()

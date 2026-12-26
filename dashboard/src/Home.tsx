@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { answerAsk, type Ask, type Ways } from "./asks";
+import { answerAsk, askHeading, askKind, type Ask, type Ways } from "./asks";
 import { ago, pillOf, standingOf, startedMs, type RunFacts } from "./home";
 import type { Answer } from "./answers";
 import { UsageSection } from "./Usage";
@@ -212,15 +212,21 @@ function WaitingRun({ run, onOpen, signedIn }: { run: HomeRun; onOpen: (name: st
         {(held?.asks ?? []).map((a) => (
           <li key={a.id} className="rounded-lg bg-amber-50 px-3 py-2 dark:bg-amber-950/40" data-testid="home-ask">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-amber-900 dark:text-amber-200">{a.handover ? "Hand off?" : "Approve?"}</span>
-              <code className="rounded bg-white px-1.5 py-0.5 text-xs dark:bg-neutral-900">{a.tool}</code>
+              <span className="text-sm font-semibold text-amber-900 dark:text-amber-200" data-testid="home-ask-word">{askHeading(a).word}</span>
+              {askKind(a) === "approval" || askKind(a) === "handover"
+                ? <code className="rounded bg-white px-1.5 py-0.5 text-xs dark:bg-neutral-900">{a.tool}</code>
+                : <span className="min-w-0 text-sm" data-testid="home-ask-text">{askHeading(a).text}</span>}
               {a.maybe_done && <span className="rounded-full bg-amber-200 px-2 text-[11px] text-amber-900">may have happened already</span>}
-              <span className="ml-auto text-xs tabular-nums text-amber-800 dark:text-amber-300">{a.seconds_left} s to answer</span>
+              <span className="ml-auto text-xs tabular-nums text-amber-800 dark:text-amber-300">{a.seconds_left}{"\u00a0"}s to answer</span>
             </div>
+            {(askKind(a) === "approval" || askKind(a) === "handover") && (
             <pre className="mt-1 max-h-12 overflow-hidden whitespace-pre-wrap break-words font-mono text-xs text-neutral-700 dark:text-neutral-300">
-              {typeof a.input === "string" ? a.input : JSON.stringify(a.input)}</pre>
+              {typeof a.input === "string" ? a.input : JSON.stringify(a.input)}</pre>)}
             <div className="mt-2 flex flex-wrap gap-2">
-              {a.handover || a.maybe_done ? (
+              {/* Only a plain approval is answered here; every other kind (a
+                  question's form, a hand-off's choice, a held call, a revoked use)
+                  and an action that may have happened already, in the run. */}
+              {askKind(a) !== "approval" || a.maybe_done ? (
                 <button type="button" className={`${button} bg-indigo-600 hover:bg-indigo-700`} onClick={() => onOpen(run.name)}
                         data-testid="home-ask-open">Answer in the run…</button>
               ) : (
