@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+
 import uvicorn
 from agentrust_trace import behavior, key_to_jwk
 from agentrust_trace.edge import RunContext, new_commitment_key, start_run
@@ -18,6 +19,28 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentrust_runtime.model_gateway.app import create_app
 from agentrust_runtime.model_gateway.edge import ModelEdge
 from tests import fake_model, fake_openai, tool_server
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _own_user_directories(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Every test, and every program it starts, keeps its AgenTrust config, data
+    and state in folders of its own, never the person's (their requester key,
+    ledger, dashboard); a test that needs others sets them itself."""
+    import os
+
+    base = tmp_path_factory.mktemp("user")
+    old = {name: os.environ.get(name) for name in
+           ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")}
+    for name in old:
+        os.environ[name] = str(base / name.lower())
+    try:
+        yield
+    finally:
+        for name, value in old.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 #: The sign-in of each dashboard serve() started, by its URL (signed_in).

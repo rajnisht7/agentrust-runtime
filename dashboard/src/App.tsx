@@ -12,6 +12,7 @@ import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { attemptsOf, latestAttempts, type Attempt } from "./attempts";
 import { disagree } from "./scan";
+import { examineLedger, goneRuns, keepHere, keptHere, ledgerWords, type LedgerView, type ServedLedger } from "./ledger";
 import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
@@ -109,6 +110,27 @@ function useSignedIn(): boolean | null {
 
 export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
+  // This machine's run ledger: verified here, held to the head this browser kept.
+  const [ledger, setLedger] = useState<LedgerView | null>(null);
+  const [ledgerAt, setLedgerAt] = useState(0);
+  const ledgerRunsKey = (runs ?? []).filter((r) => !r.host).map((r) => `${r.name}:${r.finished}`).join(",");
+  useEffect(() => {
+    if (!SERVED) return;
+    let current = true;
+    void fetch("api/ledger", { cache: "no-store" })
+      .then((r) => (r.ok ? (r.json() as Promise<ServedLedger>) : null))
+      .then(async (served) => {
+        if (!served || !current) return;
+        const { view, keep } = await examineLedger(served, keptHere());
+        if (!current) return;
+        if (keep) keepHere(keep);
+        setLedger(view);
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [ledgerRunsKey, ledgerAt]);
   // The servers whose runs are listed too (agentrust connect), each with its state.
   const [hosts, setHosts] = useState<HostState[]>([]);
   const [serverClock, setServerClock] = useState<ServerClock | null>(null);
@@ -364,6 +386,16 @@ export function App() {
     >
       {sideOpen ? (
       <aside className="flex w-72 shrink-0 flex-col border-r border-neutral-200 bg-white dark:border-neutral-800 dark:bg-neutral-950" data-testid="sidebar">
+        {ledger && ledgerWords(ledger) && (
+          <div className="border-b border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+               role="alert" data-testid="ledger-alarm" data-state={ledger.state}>
+            <p className="font-semibold">{ledgerWords(ledger)}</p>
+            <p className="mt-1">This browser is one witness: someone who can change its data could fool it too.</p>
+            {(ledger.state === "rewritten" || ledger.state === "key-changed") && (
+              <button type="button" data-testid="ledger-accept"
+                      onClick={() => { keepHere(null); setLedgerAt((n) => n + 1); }}
+                      className="mt-1 underline decoration-dotted">Accept the ledger as it is now</button>)}
+          </div>)}
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
           <div className="flex items-center gap-2">
             <button type="button" data-testid="home-open"
@@ -600,6 +632,7 @@ export function App() {
                    }} />
         ) : SERVED ? (
           <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
+                gone={ledger ? goneRuns(ledger, new Set((runs ?? []).filter((r) => !r.host).map((r) => r.name))) : []}
                 given={allAnswers.length} onAnswers={() => go({ kind: "answers" })}
                 usage={allUsage} answers={allAnswers}
                 onOpen={(name) => {

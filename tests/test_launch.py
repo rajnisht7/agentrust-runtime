@@ -267,8 +267,13 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
     config = launch.config_dir(home).resolve()
     # The servers file too: an agent may not add a host (or an ssh option) to it; nor
     # a passkey of its own to yours, which every answer must be signed by.
+    # And the run ledger, its public key and its key: it may not rewrite what ran.
+    from agentrust_runtime import ledger
+
+    kept = [p.resolve() for p in ledger.guarded(launch.data_dir(home) / "runs",
+                                                launch.config_dir(home), home)]
     assert watch.guard == [config / "controls.md", config / "requester.pem", config / "hosts.json",
-                           config / "approvers.json"]
+                           config / "approvers.json", *kept]
     # Nor use the dashboard's SSH connections to servers.
     assert watch.closed_paths == [str(launch.ssh_folder(home).resolve())]
 

@@ -869,3 +869,35 @@ def test_no_edge_key_is_ever_in_a_file_the_agent_could_read(setup: dict[str, Any
     assert {b["edge"] for b in bundle["blocks"]} >= {"wrapper", "model-gateway", "cmcp"}
     assert seen == []
     assert sorted(p.name for p in (result.directory / "edges").iterdir()) == []
+
+
+def test_a_run_is_entered_in_its_machines_ledger(setup: dict[str, Any], monkeypatch: Any) -> None:
+    """Its start, checkpoints while it goes on, and its end: the ledger verifies,
+    and the run stands against it as recorded."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from agentrust_trace.ledger import check_run, verify_ledger
+
+    from agentrust_runtime import run as wrapper
+    from agentrust_runtime.ledger import Ledger, location, read
+
+    monkeypatch.setattr(wrapper, "LEDGER_EVERY", 0.2)
+    runs = setup["tmp"] / "runs"
+    book = Ledger(location(runs), Ed25519PrivateKey.generate())
+    os.environ["AGENT_PLAN"] = json.dumps([["model", "fake-text"], ["sleep", 1.5],
+                                           ["tool", "weather.get", WEATHER]])
+    result = wrapper.run_agent(_template(), setup["requester"], AGENT, runs_dir=runs,
+                               model_upstream=setup["upstream"],
+                               cmcp_config=setup["cmcp_config"], ledger=book)
+    assert result.exit_code == 0, result.notes
+    entries, keys = read(runs)
+    verdict = verify_ledger(entries, keys)
+    assert verdict["classification"] == "verified", verdict
+    events = [e["event"] for e in entries]
+    assert events[0] == "start" and events[-1] == "end" and "checkpoint" in events
+    assert {e["name"] for e in entries} == {result.directory.name}
+    # Kept apart from the runs directory, which holds only runs.
+    assert [p.name for p in runs.iterdir()] == [result.directory.name]
+    bundle = _bundle(result)
+    assert check_run(entries, bundle["blocks"]) == {
+        "run": result.run_id, "entered": True, "codes": [], "findings": []}

@@ -3,7 +3,8 @@
 // Python), with the content kept beside it checked against its commitments.
 
 import { useCallback, useEffect, useState } from "react";
-import { scanContractedRun } from "@agentrust-io/trust-record-verify";
+import { checkRun, scanContractedRun, type RunInLedger } from "@agentrust-io/trust-record-verify";
+import { examineLedger, keptHere, ledgerWords, type LedgerView, type ServedLedger } from "./ledger";
 import type { Scan } from "./model";
 import { agreement, findingWords, verdictWords, type ServiceScan } from "./scan";
 
@@ -30,6 +31,7 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
   const [scanning, setScanning] = useState(false);
   const [at, setAt] = useState<number>(() => Date.now());
   const [problem, setProblem] = useState<string | null>(null);
+  const [ledger, setLedger] = useState<{ view: LedgerView; run: RunInLedger | null } | null>(null);
 
   // Both scans again, of the run as it is on disk now.
   const again = useCallback(async (fresh: boolean) => {
@@ -40,13 +42,25 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
     setScanning(true);
     setProblem(null);
     try {
-      const [runReply, scanReply] = await Promise.all([
+      const [runReply, scanReply, ledgerReply] = await Promise.all([
         fetch(`api/runs/${encodeURIComponent(run)}`, { cache: "no-store" }),
         fetch(`api/runs/${encodeURIComponent(run)}/scan${fresh ? "?fresh=1" : ""}`, { cache: "no-store" }),
+        fetch("api/ledger", { cache: "no-store" }),
       ]);
       const data = runReply.ok ? (await runReply.json()) as { blocks: unknown; contract: unknown } : null;
       setHere(data ? await scanContractedRun(data.blocks, data.contract).then((s) => s as Scan, () => null) : null);
       setService(scanReply.ok ? (await scanReply.json()) as ServiceScan : null);
+      // This machine's ledger, as the run list holds it (what this browser kept is
+      // only read here), and how the run stands against it.
+      const served = ledgerReply.ok ? (await ledgerReply.json()) as ServedLedger : null;
+      if (served && data) {
+        const { view } = await examineLedger(served, keptHere());
+        const standing = view.state === "verified"
+          ? await checkRun(view.entries, data.blocks).catch(() => null) : null;
+        setLedger({ view, run: standing });
+      } else {
+        setLedger(null);
+      }
       setAt(Date.now());
     } catch {
       setProblem("the dashboard service could not be reached");
@@ -133,14 +147,48 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
             </li>)}
         </ul>
 
+        {ledger && (
+          <>
+            <h3 className="mb-1 mt-4 font-semibold">This machine's run ledger</h3>
+            <div data-testid="scan-ledger" data-state={ledger.view.state}
+                 data-codes={ledger.run ? ledger.run.codes.join(" ") : ""}
+                 className="text-neutral-700 dark:text-neutral-300">
+              {ledger.view.state === "none" ? <p>There is no run ledger here (runs before it, or from elsewhere).</p>
+                : ledgerWords(ledger.view) ? <p className="font-semibold text-red-700 dark:text-red-400">{ledgerWords(ledger.view)}</p>
+                : ledger.run && ledger.run.codes.length === 0
+                ? <p>Entered in the ledger as it started{ledger.run.findings.length === 0 && ledgerEnded(ledger.view, ledger.run.run)
+                    ? " and as it ended" : ""}; it matches what the ledger recorded.</p>
+                : <ul className="space-y-1">{(ledger.run?.codes ?? []).map((code) => (
+                    <li key={code} data-testid="scan-ledger-code" data-code={code}
+                        className={code === "end_not_in_ledger" ? "" : "font-semibold text-red-700 dark:text-red-400"}>
+                      {LEDGER_WORDS[code] ?? code}</li>))}</ul>}
+            </div>
+          </>
+        )}
+
         <h3 className="mb-1 mt-4 font-semibold">What this shows</h3>
         <p className="text-neutral-600 dark:text-neutral-400">
           Every block is checked against the key the contract pins for its edge, and every link between blocks: an edited,
           removed, added or reordered block is found, and where. It does not show who started the run or that no run was
-          deleted; and a page served by a tampered dashboard could say anything, so check important runs with
+          deleted, beyond what this machine's ledger and this browser's memory of it show; and a page served by a
+          tampered dashboard could say anything, so check important runs with
           <code className="mx-1">agentrust verify</code>, installed separately.
         </p>
       </div>
     </div>
   );
+}
+
+/** How a run differs from what the ledger recorded of it, said plainly. */
+const LEDGER_WORDS: Record<string, string> = {
+  not_in_ledger: "This run is not in this machine's run ledger: it came from another machine or from before the ledger, or it was made up.",
+  contract_differs: "The ledger recorded it started under another contract than the one it names now.",
+  block_missing: "Blocks the ledger recorded at a checkpoint or at its end are missing: they were taken out after.",
+  end_missing: "The ledger recorded its end, and the run has none: its end was cut off.",
+  end_differs: "Its end is not the one the ledger recorded: it was replaced.",
+  end_not_in_ledger: "The ledger did not get its end: its writer stopped before entering it.",
+};
+
+function ledgerEnded(view: LedgerView, run: string): boolean {
+  return view.runs.some((r) => r.run === run && r.ended);
 }

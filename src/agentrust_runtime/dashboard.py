@@ -1162,6 +1162,15 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
 
         return StreamingResponse(relay(), status_code=response.status_code, headers=kept)
 
+    async def run_ledger(_request: Request) -> Response:
+        """{"entries", "keys"}: this machine's run ledger for these runs, and its
+        public key, unchecked: the page verifies it, and holds it to the head it
+        kept from before (trace-spec docs/rfcs/run-ledger.md)."""
+        from agentrust_runtime import ledger as runs_ledger
+
+        entries, keys = await asyncio.to_thread(runs_ledger.read, runs.root)
+        return JSONResponse({"entries": entries, "keys": keys})
+
     async def run_scan(request: Request) -> Response:
         """The run scanned by the Python verifier, here: the page scans it too,
         with the TypeScript one, and says whether the two agree. ``?fresh=1``
@@ -1476,6 +1485,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/runs/{name}", one_run),
         Route("/api/runs/{name}/events", run_events),
         Route("/api/runs/{name}/scan", run_scan),
+        Route("/api/ledger", run_ledger),
         Route("/api/runs/{name}/content", run_content),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),

@@ -52,6 +52,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMappin
 from types import FrameType
 from typing import Any
 
+from agentrust_trace.behavior import block_digest
 from agentrust_trace.contract import contract_digest, sign_contract, verify_contract
 from agentrust_trace.edge import (
     ATTESTATION,
@@ -74,6 +75,7 @@ from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks, signed_changes
+from agentrust_runtime.ledger import Ledger
 from agentrust_runtime.controls import Controls
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
 from agentrust_runtime.watch import MECHANISM, Watch, unavailable
@@ -103,6 +105,8 @@ LAUNCH = "launch.json"
 RERUN_ENV = "AGENTRUST_RERUN"
 #: Who a person is, as the run's blocks name the one running it.
 PERSON = "local-user"
+#: How often a live run is checkpointed in the run ledger (s): each edge's last block.
+LEDGER_EVERY = 5.0
 #: Who re-ran a run with `agentrust rerun`, in a terminal (not asked to sign).
 COMMAND_LINE = "command-line"
 #: The rules of the run's controls as written (patterns, reasons, the text added
@@ -347,6 +351,7 @@ class RecordedRun:
         restartable: bool = False,
         relaunch: Sequence[str] | None = None,
         own_rules: Sequence[str] = (),
+        ledger: Ledger | None = None,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -511,6 +516,12 @@ class RecordedRun:
         )
         assert chain.run_id is not None
         self.run_id: str = chain.run_id
+        # This machine's ledger: the run is entered as it starts, at checkpoints,
+        # and as it ends (trace-spec docs/rfcs/run-ledger.md).
+        self.ledger = ledger
+        self._entered_tips: dict[str, str] = {}
+        self._next_checkpoint = time.monotonic() + LEDGER_EVERY
+        self._enter("start", contract=contract_digest(self.contract))
         for edge in self.edges.values():
             if edge.name not in ("wrapper", "watch"):  # the watch's chain is in this process
                 edge.settings = json.dumps({
@@ -619,6 +630,24 @@ class RecordedRun:
             self._record_stops()
             self._hold_lock()
             self._check_stop()
+            if time.monotonic() >= self._next_checkpoint:
+                self._next_checkpoint = time.monotonic() + LEDGER_EVERY
+                tips = self._tips.read()
+                if tips and tips != self._entered_tips:
+                    self._entered_tips = dict(tips)
+                    self._enter("checkpoint", tips=dict(sorted(tips.items())))
+
+    def _enter(self, event: str, **members: Any) -> None:
+        """Enter an event of this run in the ledger; a ledger that cannot be
+        written is noted, and the run goes on."""
+        if self.ledger is None:
+            return
+        try:
+            self.ledger.add(event, self.run_id, self.directory.name, **members)
+        except (OSError, ValueError) as exc:
+            note = f"the run ledger could not be written: {exc}"
+            if note not in self.notes:
+                self.notes.append(note)
 
     def _check_stop(self) -> None:
         """Act on an edge's request to stop the run (approvals.jsonl): stop the
@@ -820,6 +849,8 @@ class RecordedRun:
         stop = {"stop": self.person_stop} if self.person_stop is not None else {}
         self.end = self._wrapper.append(
             "run_end", {"outcome": outcome, **how, **stop}, parents=sorted(last.values()))
+        end = block_digest(self.end)
+        self._enter("end", end=end, tips=dict(sorted({**last, "wrapper": end}.items())))
         # Ended: re-run with `agentrust rerun`, no longer from the dashboard.
         (self.directory / asks.RESTARTABLE).unlink(missing_ok=True)
         (self.directory / "edges" / DELEGATE_FILE).unlink(missing_ok=True)
@@ -871,6 +902,7 @@ def run_agent(
     restartable: bool = False,
     relaunch: Sequence[str] | None = None,
     own_rules: Sequence[str] = (),
+    ledger: Ledger | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -894,7 +926,7 @@ def run_agent(
                            task=task, name=name, command=command, delegate=delegate,
                            approvals=approvals, watch=watch, controls=controls,
                            continues=continues, restartable=restartable,
-                           relaunch=relaunch, own_rules=own_rules)
+                           relaunch=relaunch, own_rules=own_rules, ledger=ledger)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()

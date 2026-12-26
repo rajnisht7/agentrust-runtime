@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import type { LedgerRun } from "./ledger";
 import { answerAsk, askHeading, askKind, type Ask, type Ways } from "./asks";
 import { StopButton } from "./RunControls";
 import { ago, pillOf, standingOf, startedMs, type RunFacts } from "./home";
@@ -20,8 +21,11 @@ export interface HomeRun {
 
 /** The home page: what needs the person first, then what is running, then
  * what went wrong lately, then the latest runs; and how to record an agent. */
-export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, usage = [], answers: yourAnswers = [] }: {
+export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, usage = [], answers: yourAnswers = [],
+                      gone = [] }: {
   runs: readonly HomeRun[];
+  /** Runs this machine's ledger has whose folder is gone. */
+  gone?: readonly LedgerRun[];
   /** For the charts: each verified run's usage, and your answers. */
   usage?: readonly RunUsage[];
   answers?: readonly Answer[];
@@ -57,6 +61,19 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
              data-testid="home-missing">
             The run in the link, <code className="text-xs">{missing}</code>, is not here. Choose a run below or in the list.
           </p>
+        )}
+        {gone.length > 0 && (
+          <div className="mb-4 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm text-red-900 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
+               role="alert" data-testid="home-gone">
+            <p className="font-semibold">
+              {gone.length} run{gone.length === 1 ? "" : "s"} in this machine's ledger {gone.length === 1 ? "is" : "are"} gone: the
+              ledger says {gone.length === 1 ? "it was" : "they were"} recorded here, and {gone.length === 1 ? "its folder is" : "their folders are"} not.</p>
+            <ul className="mt-1 list-disc pl-5" data-testid="home-gone-runs">
+              {gone.map((r) => (
+                <li key={r.run}><code className="text-xs">{r.name}</code>, started {new Date(r.at).toLocaleString()}
+                  {r.ended ? "" : ", not shown to have ended"}</li>))}
+            </ul>
+          </div>
         )}
         <h2 className="text-xl font-semibold text-neutral-900 dark:text-neutral-100">Your agents' runs</h2>
         <p className="mt-0.5 text-sm text-neutral-500">Every run is verified here, in this browser, from what its edges signed.</p>

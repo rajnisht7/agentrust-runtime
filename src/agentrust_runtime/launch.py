@@ -616,8 +616,14 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
         say(str(exc))
         return EXIT_SETUP
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
+    from agentrust_runtime import ledger as runs_ledger
+
     guard = [config_dir(environ) / controls_file.FILE, config_dir(environ) / "requester.pem",
-             config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE]
+             config_dir(environ) / servers.HOSTS_FILE, config_dir(environ) / passkeys.FILE,
+             *runs_ledger.guarded(runs, config_dir(environ), environ)]
+    book, why = runs_ledger.for_runs(runs, config_dir(environ), environ)
+    if why:
+        say(why)
     # The agent may not reach the dashboard, nor ask it for a sign-in code, nor
     # use its SSH connections to servers.
 
@@ -658,7 +664,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 arguments=arguments(profile, options.approvals or rules.explore),
                 watch=new_watch(),
                 controls=controls_file.with_run(rules, added) or None, continues=continues,
-                restartable=True, relaunch=list(argv), own_rules=added)
+                restartable=True, relaunch=list(argv), own_rules=added, ledger=book)
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP

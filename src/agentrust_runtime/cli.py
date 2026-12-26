@@ -414,6 +414,7 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
     except RunError as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
+    book = _runs_ledger(args.runs_dir)
     while True:  # once, and again each time a person re-runs it from the dashboard
         try:
             template = json.loads(args.contract.read_text(encoding="utf-8"))
@@ -427,7 +428,7 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
                                controls=controls.with_run(controls.Controls(), added) if added
                                else None,
                                continues=continues, restartable=True, relaunch=given,
-                               own_rules=added)
+                               own_rules=added, ledger=book)
         except (OSError, ValueError, RunError) as exc:
             print(f"agentrust: {exc}", file=sys.stderr)
             return EXIT_SETUP
@@ -442,6 +443,17 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
     if result.report is not None:
         _summary(result.report, result.bundle)
     return result.exit_code
+
+
+def _runs_ledger(runs_dir: pathlib.Path) -> Any:
+    """The ledger of *runs_dir* (trace-spec docs/rfcs/run-ledger.md), or None, said."""
+    from agentrust_runtime import launch
+    from agentrust_runtime import ledger as runs_ledger
+
+    book, why = runs_ledger.for_runs(runs_dir, launch.config_dir(os.environ))
+    if why:
+        print(f"agentrust: {why}", file=sys.stderr)
+    return book
 
 
 def _rerun(args: argparse.Namespace) -> int:
@@ -524,8 +536,11 @@ def _watch(args: argparse.Namespace) -> Watch | None:
 
     config = launch.config_dir(os.environ)
     # The requester's key too: with it, anyone could sign a run's contract as you.
+    from agentrust_runtime import ledger as runs_ledger
+
     return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
-                                            args.requester_key.resolve()],
+                                            args.requester_key.resolve(),
+                                            *runs_ledger.guarded(args.runs_dir.resolve(), config)],
                  closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 
 
@@ -677,7 +692,8 @@ def _host(args: argparse.Namespace) -> int:
             [_public_hex(v) for v in args.trust_requester],
             runs_dir=args.runs_dir, model_upstream=args.model_upstream,
             cmcp_config=args.cmcp_config, keep_content=not args.no_content,
-            delegate=_peers(args.delegate))
+            delegate=_peers(args.delegate),
+            ledger=_runs_ledger(args.runs_dir))
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP
