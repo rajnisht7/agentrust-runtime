@@ -655,7 +655,7 @@ unchanged; an empty label removes it. A bundle opened from a file shows only its
 signed name.
 
 The status box states facts only: verification failed, truncated, live and
-unverified, a hard rule fired, informational signals fired, or 0 signals. It
+unverified, a hard rule fired, signals worth knowing fired, or 0 signals. It
 never says a run is safe. The coverage bar shows the tier and which pinned edges
 wrote blocks; in the quick tier, the agent's own tools (shell, files, web) are
 not observed.

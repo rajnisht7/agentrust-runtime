@@ -2344,7 +2344,7 @@ export function statusText(status: Status, coverage: Coverage): string {
     case "hard":
       return `Hard rule fired (${status.count})`;
     case "info":
-      return `Informational signals fired (${status.count})`;
+      return `Worth knowing (${status.count})`;
     case "none":
       // A fact, not a judgement: the record verifies and no rule fired.
       return `Verified · 0 signals · ${coverageLabel(coverage)}`;
