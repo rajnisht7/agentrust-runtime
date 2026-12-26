@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
 import { contractSections } from "./contract";
@@ -102,6 +102,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [opening] = useState(() => placeFor(run.name, served));
   const [tab, setTab] = useState<Tab>(() => (TABS as readonly string[]).includes(opening?.tab ?? "")
     ? opening?.tab as Tab : "steps");
+  // Tabs past the row's edge (a narrow window): that edge fades, so it shows there are more.
+  const [tabRow, setTabRow] = useState<HTMLDivElement | null>(null);
+  const more = useMoreSideways(tabRow);
   // The run as a graph (the default) or as a list, top to bottom.
   const [display, setDisplay] = useState<View>(() => opening?.view ?? "graph");
   const [selected, setSelected] = useState<string | null>(() => opening?.step ?? null);
@@ -580,7 +583,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           {/* One line on every tab; it scrolls sideways rather than wrap. */}
           <div className="flex items-center border-b border-neutral-200 dark:border-neutral-800">
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap px-2 text-xs"
-               role="tablist">
+               role="tablist" ref={setTabRow} data-more={more || undefined} style={fadeAt(more)}>
             <TabButton id="steps" tab={tab} setTab={setTab}
               title="In signed-link order: signed links fix the order; steps they leave unordered follow the edges' clocks">
               Steps ({analysis.nodes.length}){asks.length + ways.length ? <span className="ml-1 rounded bg-amber-500 px-1 text-white">{asks.length + ways.length} waiting</span> : null}
@@ -2524,4 +2527,37 @@ function Findings({ run, verified }: { run: RunData; verified: Verified }) {
 async function sha256Name(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return `sha256:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Whether *el* (a scrolling row, once in the page) has more to scroll to on
+ * the left or the right, kept up to date as it scrolls and changes size. */
+function useMoreSideways(el: HTMLElement | null): "" | "left" | "right" | "both" {
+  const [more, setMore] = useState<"" | "left" | "right" | "both">("");
+  useEffect(() => {
+    if (!el) return;
+    const check = () => {
+      const left = el.scrollLeft > 1;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+      setMore(left && right ? "both" : left ? "left" : right ? "right" : "");
+    };
+    check();
+    el.addEventListener("scroll", check, { passive: true });
+    const sizes = new ResizeObserver(check);
+    sizes.observe(el);
+    for (const child of el.children) sizes.observe(child);
+    return () => {
+      el.removeEventListener("scroll", check);
+      sizes.disconnect();
+    };
+  }, [el]);
+  return more;
+}
+
+/** The mask that fades a row's edges where it has more to scroll to. */
+function fadeAt(more: "" | "left" | "right" | "both"): CSSProperties | undefined {
+  if (!more) return undefined;
+  const start = more === "left" || more === "both" ? "transparent, black 24px" : "black";
+  const end = more === "right" || more === "both" ? "black calc(100% - 24px), transparent" : "black";
+  const mask = `linear-gradient(to right, ${start}, ${end})`;
+  return { maskImage: mask, WebkitMaskImage: mask };
 }

@@ -985,3 +985,27 @@ def test_the_page_never_grows_past_the_window(page: Any, two: pathlib.Path) -> N
     finally:
         stop()
     assert page.problems == []
+
+
+def test_the_tab_row_shows_when_it_has_more_tabs(browser: Any, two: pathlib.Path) -> None:
+    """In a narrow window the panel's tabs scroll sideways; the edge with more
+    tabs past it fades (data-more), and a window wide enough has no fade."""
+    url, stop = serve(create_app(two))
+    try:
+        for width, want in ((1024, "right"), (1600, None)):
+            page = browser.new_page(viewport={"width": width, "height": 760})
+            sign_in_pages(page)
+            page.goto(url + "/")
+            page.get_by_test_id("run-row").first.click()
+            row = page.locator("[data-testid=run-view] [role=tablist]")
+            sync_api.expect(page.get_by_test_id("status")).to_be_visible(timeout=20000)
+            page.wait_for_timeout(300)
+            assert row.get_attribute("data-more") == want, width
+            if want:
+                row.evaluate("e => { e.scrollLeft = e.scrollWidth; }")
+                sync_api.expect(row).to_have_attribute("data-more", "left")
+                assert row.evaluate("e => getComputedStyle(e).maskImage").startswith(
+                    "linear-gradient")
+            page.close()
+    finally:
+        stop()

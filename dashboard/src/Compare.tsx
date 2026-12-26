@@ -73,7 +73,7 @@ export function Compare({ runs, a, b, onPick, onBack, onOpen, titleOf }: {
     <div className="h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="compare">
       {/* Laid out as the other pages are: a centred column. */}
       <div className="mx-auto max-w-5xl px-6 py-6">
-      <button type="button" onClick={onBack} className="text-sm text-violet-700 hover:underline dark:text-violet-400"
+      <button type="button" onClick={onBack} className="text-sm text-violet-700 hover:text-violet-900 dark:text-violet-300 dark:hover:text-violet-100"
               data-testid="compare-back">← Back</button>
       <h2 className="mt-2 text-xl font-semibold">Compare two runs</h2>
       <p className="text-sm text-neutral-500">Each is verified here first; only what its signed record says is compared.</p>

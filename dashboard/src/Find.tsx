@@ -85,7 +85,7 @@ export function Find({ runs, initial, onOpen, onBack, left, onQuery }: {
     <div className="h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="find">
       <div className="mx-auto max-w-5xl px-6 py-6">
         <button type="button" onClick={onBack} data-testid="find-back"
-                className="mb-2 text-sm text-violet-700 hover:underline dark:text-violet-300">← Home</button>
+                className="mb-2 text-sm text-violet-700 hover:text-violet-900 dark:text-violet-300 dark:hover:text-violet-100">← Home</button>
         <h2 className="text-xl font-semibold">Search every run</h2>
         <p className="mt-0.5 text-sm text-neutral-500">
           Tools, models, signals, your answers and outcomes, from each run's verified record; and commands, files,
