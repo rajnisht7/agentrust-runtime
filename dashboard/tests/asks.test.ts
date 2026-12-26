@@ -151,6 +151,8 @@ group("what waits, in words", () => {
     expect(waitingWords(1, 0)).toBe("1 action waits for your approval");
     expect(waitingWords(2, 1)).toBe("2 actions wait for your approval; 1 choice of ways waits for you");
     expect(waitingWords(0, 3)).toBe("3 choices of ways wait for you");
+    expect(waitingWords(1, 0, 1)).toBe("1 question waits for your answer");
+    expect(waitingWords(3, 0, 1)).toBe("2 actions wait for your approval; 1 question waits for your answer");
   });
 });
 
@@ -190,8 +192,11 @@ group("what waits, counted once", () => {
     const child = { waiting: 1, choosing: 1 };
     // "child" is listed (its questions count there); "gone" is not (counted here).
     expect(waitingTotals([parent, child], [{ run_id: "p" }, { run_id: "child" }]))
-      .toEqual({ waiting: 2, choosing: 1 });
-    expect(waitingTotals([parent], [{ run_id: "p" }])).toEqual({ waiting: 2, choosing: 1 });
+      .toEqual({ waiting: 2, choosing: 1, questions: 0 });
+    expect(waitingTotals([parent], [{ run_id: "p" }])).toEqual({ waiting: 2, choosing: 1, questions: 0 });
+    // Of what waits, the questions (the agent's or a tool's), added up.
+    expect(waitingTotals([{ waiting: 2, questions: 1 }, { waiting: 1, questions: 1 }], []))
+      .toEqual({ waiting: 3, choosing: 0, questions: 2 });
   });
 });
 

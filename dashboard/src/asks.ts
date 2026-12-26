@@ -455,10 +455,13 @@ export function secondsLeft(given: number, at: number, now: number): number {
   return Math.max(0, Math.round(given - Math.max(0, now - at) / 1000));
 }
 
-/** What waits for a person, in words: actions to approve, ways to choose from. */
-export function waitingWords(waiting: number, choosing: number): string {
+/** What waits for a person, in words: actions to approve, questions to answer
+ * (*questions* of the *waiting*), ways to choose from. */
+export function waitingWords(waiting: number, choosing: number, questions = 0): string {
+  const actions = waiting - questions;
   const parts = [
-    ...(waiting ? [`${waiting} action${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} for your approval`] : []),
+    ...(actions > 0 ? [`${actions} action${actions === 1 ? "" : "s"} wait${actions === 1 ? "s" : ""} for your approval`] : []),
+    ...(questions > 0 ? [`${questions} question${questions === 1 ? "" : "s"} wait${questions === 1 ? "s" : ""} for your answer`] : []),
     ...(choosing ? [`${choosing} choice${choosing === 1 ? "" : "s"} of ways wait${choosing === 1 ? "s" : ""} for you`] : []),
   ];
   return parts.join("; ");
@@ -468,16 +471,19 @@ export function waitingWords(waiting: number, choosing: number): string {
  * run from a run it handed a task to is counted there, not again here, when
  * that run is among *all* listed. */
 export function waitingTotals(
-  waiting: readonly { waiting?: number; choosing?: number; relayed?: string[]; relayed_ways?: string[] }[],
+  waiting: readonly { waiting?: number; choosing?: number; questions?: number; relayed?: string[];
+                      relayed_ways?: string[] }[],
   all: readonly { run_id?: string | null }[],
-): { waiting: number; choosing: number } {
+): { waiting: number; choosing: number; questions: number } {
   const listed = new Set(all.map((r) => r.run_id).filter((id): id is string => typeof id === "string"));
   const twice = (ids: string[] | undefined) => (ids ?? []).filter((id) => listed.has(id)).length;
   let actions = 0;
   let choices = 0;
+  let questions = 0;
   for (const r of waiting) {
     actions += (r.waiting ?? 0) - twice(r.relayed);
     choices += (r.choosing ?? 0) - twice(r.relayed_ways);
+    questions += r.questions ?? 0;
   }
-  return { waiting: Math.max(0, actions), choosing: Math.max(0, choices) };
+  return { waiting: Math.max(0, actions), choosing: Math.max(0, choices), questions };
 }

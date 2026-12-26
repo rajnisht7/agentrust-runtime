@@ -696,7 +696,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                     left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(input) => void answering(selectedAsk.id,
                                       answerQuestion(run.name, selectedAsk.id, input),
-                                      input === null ? "Declined the question" : "Answered the agent")} />
+                                      input === null ? "Declined the question"
+                                        : selectedAsk.schema ? `Answered ${selectedAsk.tool}` : "Answered the agent")} />
             : selectedAsk?.held ? <HeldDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow) => void answer(selectedAsk, allow)} />
             : selectedAsk?.authority ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
@@ -1578,7 +1579,8 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
              selected ? "ring-1 ring-inset ring-sky-500" : ""}`}>
         <button onClick={() => onSelect(`ask:${ask.id}`)} className="flex min-w-0 flex-1 items-center gap-2 text-left"
                 title="The agent asks you: choose to answer">
-          <span className="shrink-0 font-semibold text-sky-800 dark:text-sky-300">The agent asks:</span>
+          <span className="shrink-0 font-semibold text-sky-800 dark:text-sky-300">
+            {ask.schema ? `${ask.tool} asks:` : "The agent asks:"}</span>
           <span className="min-w-0 truncate" data-testid="ask-question">{ask.question}</span>
         </button>
         <span className="shrink-0 tabular-nums text-neutral-500" data-testid="ask-left">{left} s</span>

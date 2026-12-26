@@ -64,6 +64,8 @@ interface Summary {
   parent: { run: string; credential: string } | null;
   /** The run id this run takes over from: a person restarted it with new rules. */
   continues?: string;
+  /** Of what waits, how many are questions (the agent's or a tool's). */
+  questions?: number;
   /** A run with no end yet: when a block was last written and after how many
    * seconds without one a heartbeat is missed, on the dashboard machine's clock. */
   written_at?: number | null;
@@ -220,7 +222,7 @@ export function App() {
     return () => clearInterval(timer);
   }, [unfinished]);
   const waitingRuns = (runs ?? []).filter((r) => (r.waiting ?? 0) + (r.choosing ?? 0) > 0);
-  const { waiting, choosing } = waitingTotals(waitingRuns, runs ?? []);
+  const { waiting, choosing, questions } = waitingTotals(waitingRuns, runs ?? []);
   useNotifyOnMore(waiting + choosing);
   const quietOf = (name: string): Quiet | null => {
     const r = runs?.find((s) => s.name === name);
@@ -393,7 +395,7 @@ export function App() {
               setSelected(waitingRuns[0]?.name ?? null);
               setWhole(false);
             }} className="mt-2 block w-full rounded-md bg-amber-500 px-2 py-1 text-center text-xs font-semibold text-white hover:bg-amber-600">
-              {waitingWords(waiting, choosing)}
+              {waitingWords(waiting, choosing, questions)}
             </button>
           )}
           <NotifyToggle />
@@ -498,7 +500,7 @@ export function App() {
           <button type="button" onClick={() => setHelpOpen(true)} aria-label="Help" title="Keys and the words the dashboard uses ( ? )"
                   className="rounded px-1.5 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900">?</button>
           {waiting + choosing > 0 && (
-            <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white" title={waitingWords(waiting, choosing)}>
+            <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white" title={waitingWords(waiting, choosing, questions)}>
               {waiting + choosing}</span>
           )}
         </div>

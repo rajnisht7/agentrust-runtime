@@ -211,6 +211,10 @@ def test_a_tool_asks_through_cmcp_and_the_person_answers_its_form(page: Any,
             _open_run(page, url, directory.name)
             sync_api.expect(page.get_by_test_id("ask-question")).to_have_text(
                 "Where and for how many nights?", timeout=60000)
+            # Said as the tool's question, not an action to approve.
+            assert page.get_by_test_id("ask").inner_text().startswith("hotels.book asks:")
+            sync_api.expect(page.get_by_test_id("waiting-all")).to_have_text(
+                "1 question waits for your answer", timeout=15000)
             page.get_by_test_id("ask-answer").click()
             detail = page.get_by_test_id("question-detail")
             sync_api.expect(detail).to_contain_text("The tool hotels.book asks you")

@@ -370,6 +370,8 @@ class Runs:
                 waiting = asks.waiting(directory / asks.ASKS)
                 ways = asks.ways(directory / asks.ASKS)
                 found["waiting"] = len(waiting)
+                # Of them, questions (the agent's or a tool's), not actions.
+                found["questions"] = sum(1 for e in waiting if "question" in e)
                 found["choosing"] = len(ways)
                 # Relayed from runs this one handed tasks to: the page counts
                 # each only once when that run is listed too.
