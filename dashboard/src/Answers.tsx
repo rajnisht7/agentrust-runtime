@@ -60,7 +60,7 @@ export function Answers({ answers, titleOf, left, onOpen, onBack, now }: {
         )}
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by action or run"
-                 aria-label="Search your answers" data-testid="answers-search"
+                 aria-label="Search approvals" data-testid="answers-search"
                  className="w-64 rounded-md border border-neutral-300 bg-white px-2 py-1 text-sm dark:border-neutral-700 dark:bg-neutral-900" />
           {FILTERS.map(([id, word]) => (
             <button key={id} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}

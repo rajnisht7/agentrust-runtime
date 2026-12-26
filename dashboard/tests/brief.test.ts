@@ -83,7 +83,7 @@ group("a run in brief", () => {
                       { reasons: [{ type: "decision", name: "deny", severity: "hard" }] });
     expect(texts([info]).look).toBeUndefined();
     const look = runBrief([info, hard], null).find((f) => f.key === "look");
-    expect([look?.text, look?.go, look?.tone]).toEqual(["1 step to look at", { tab: "incidents" }, "bad"]);
+    expect([look?.text, look?.go, look?.tone]).toEqual(["1 step with a hard rule", { tab: "incidents" }, "bad"]);
   });
 
   it("adds what the agent did on the machine", () => {

@@ -37,14 +37,17 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
   const by = (s: ReturnType<typeof standingOf>) => runs.filter((r) => standingOf(r.facts) === s);
   const waiting = by("waiting");
   const live = runs.filter((r) => !r.facts.finished);
-  const problems = by("problem").filter((r) => r.facts.finished);
+  // Counted as the run list's filters count them (a run whose recording died is
+  // live and a problem); listed below once (finished problems; the rest are live).
+  const problems = by("problem");
+  const finishedProblems = problems.filter((r) => r.facts.finished);
   const verified = runs.filter((r) => ["verified", "signals"].includes(standingOf(r.facts)));
   // The latest runs are the top-level ones (a run's sub-runs are listed with
   // it), leaving out those already listed above.
-  const above = new Set([...waiting, ...live, ...problems.slice(0, 6)].map((r) => r.name));
+  const above = new Set([...waiting, ...live, ...finishedProblems.slice(0, 6)].map((r) => r.name));
   const newest = runs.filter((r) => !r.sub && !above.has(r.name))
     .sort((a, b) => (startedMs(b.name) ?? 0) - (startedMs(a.name) ?? 0));
-  const answers = waiting.reduce((n, r) => n + r.facts.waiting, 0);
+
   return (
     <div className="relative h-full overflow-y-auto bg-neutral-50 dark:bg-neutral-950" data-testid="home">
       <div className="mx-auto max-w-5xl px-6 py-6">
@@ -57,9 +60,9 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
         <h2 className="text-xl font-semibold text-neutral-900 dark:text-neutral-100">Your agents' runs</h2>
         <p className="mt-0.5 text-sm text-neutral-500">Every run is verified here, in this browser, from what its edges signed.</p>
         <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6" data-testid="home-counts">
-          <Tile label="Need you" value={answers} tone={answers ? "ask" : "muted"} hint="Actions and choices waiting for your answer" />
+          <Tile label="Needs you" value={waiting.length} tone={waiting.length ? "ask" : "muted"} hint="Runs waiting for your answer" />
           <Tile label="Live" value={live.length} tone={live.length ? "live" : "muted"} hint="Runs still being recorded" />
-          <Tile label="Problems" value={problems.length} tone={problems.length ? "bad" : "muted"} hint="Hard rules fired, failed checks or truncated records" />
+          <Tile label="Problems" value={problems.length} tone={problems.length ? "bad" : "muted"} hint="Runs where a hard rule fired, verification failed, or the record is truncated" />
           <Tile label="Verified" value={verified.length} tone="good" hint="Finished runs whose record verifies" />
           <Tile label="All runs" value={runs.length} tone="muted" hint="Runs in this dashboard's folder, sub-runs included" />
           <Tile label="Approval history" value={given} tone="muted" onClick={onAnswers} testId="home-answers"
@@ -78,9 +81,9 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
           </Section>
         )}
 
-        {problems.length > 0 && (
+        {finishedProblems.length > 0 && (
           <Section title="Recent problems" testId="home-problems">
-            <RunCards runs={problems.slice(0, 6)} onOpen={onOpen} now={now} />
+            <RunCards runs={finishedProblems.slice(0, 6)} onOpen={onOpen} now={now} />
           </Section>
         )}
 

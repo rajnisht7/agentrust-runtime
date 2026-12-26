@@ -31,7 +31,7 @@ group("the home page and the run list", () => {
   });
 
   it("gives each run its standing and its pill", () => {
-    expect([standingOf(facts({ waiting: 2 })), pillOf(facts({ waiting: 2 })).text]).toEqual(["waiting", "2 waiting"]);
+    expect([standingOf(facts({ waiting: 2 })), pillOf(facts({ waiting: 2 })).text]).toEqual(["waiting", "Needs you 2"]);
     expect([standingOf(facts({ finished: false })), pillOf(facts({ finished: false })).text]).toEqual(["live", "Live"]);
     const quiet = facts({ finished: false, quiet: { short: "no end, quiet 10 min", gone: false } });
     expect([standingOf(quiet), pillOf(quiet)]).toEqual(["quiet", { text: "no end, quiet 10 min", tone: "warn" }]);
@@ -39,7 +39,7 @@ group("the home page and the run list", () => {
     expect([standingOf(gone), pillOf(gone).tone]).toEqual(["problem", "bad"]);
     expect(pillOf(facts({ status: { state: "hard", count: 5 } }))).toEqual({ text: "Hard rule 5", tone: "bad" });
     expect(pillOf(facts({ status: { state: "info", count: 3 } }))).toEqual({ text: "Worth knowing 3", tone: "warn" });
-    expect(pillOf(facts({ status: { state: "failed", reasons: [] } })).text).toBe("Check failed");
+    expect(pillOf(facts({ status: { state: "failed", reasons: [] } })).text).toBe("Verification failed");
     expect(pillOf(facts({ status: { state: "truncated" } })).text).toBe("Truncated");
     expect(pillOf(facts())).toEqual({ text: "Verified", tone: "good" });
     expect([standingOf(facts({ status: null })), pillOf(facts({ status: null })).text]).toEqual(["checking", "Checking…"]);

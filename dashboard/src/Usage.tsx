@@ -189,7 +189,7 @@ export function UsageSection({ runs, answers, now }: {
         <Tile label="Runs" value={count(recent.length)} testId="usage-runs" title="Runs started in the last 30 days" />
         <Tile label="Tokens" value={count(sum((d) => d.tokensIn + d.tokensOut))} testId="usage-tokens"
               title="Input and output tokens, as the model gateway signed them" />
-        <Tile label="Your answers" value={count(sum((d) => d.allowed + d.denied))} testId="usage-answers"
+        <Tile label="Approvals" value={count(sum((d) => d.allowed + d.denied))} testId="usage-answers"
               title="Actions you allowed or denied" />
         <Tile label="Typical wait for you" value={median === null ? "none" : took(median)} testId="usage-wait"
               title="The median time an agent waited for your answer" />

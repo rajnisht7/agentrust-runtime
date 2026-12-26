@@ -14,11 +14,11 @@ group("signals in plain words", () => {
   it("says how much each matters", () => {
     expect(plainReason({ type: "signal", name: "first_touch.tool", severity: "info" }))
       .toEqual({ title: "First use of a tool", means: "The first call of this tool in the run.", weight: "worth knowing" });
-    expect(plainReason({ type: "signal", name: "stopped_used", severity: "hard" }).weight).toBe("needs a look");
+    expect(plainReason({ type: "signal", name: "stopped_used", severity: "hard" }).weight).toBe("hard rule");
     expect(plainReason({ type: "decision", name: "deny", severity: "hard" }).title).toBe("Refused by policy");
     expect(plainReason({ type: "decision", name: "rejected", severity: "info" }).title).toBe("Denied by a person");
     const record = plainReason({ type: "record", name: "signature_invalid", severity: "failure" });
-    expect([record.title, record.weight]).toEqual(["Problem with the record", "record problem"]);
+    expect([record.title, record.weight]).toEqual(["Problem with the record", "verification failed"]);
     expect(record.means).toContain("signature_invalid");
   });
 
@@ -42,6 +42,6 @@ group("reasons that read the same, once", () => {
     ]);
     const worst = plainGroups([{ type: "signal", name: "approval_denied", severity: "info" },
                                { type: "decision", name: "rejected", severity: "hard" }]);
-    expect([worst[0]?.severity, worst[0]?.weight]).toEqual(["hard", "needs a look"]);
+    expect([worst[0]?.severity, worst[0]?.weight]).toEqual(["hard", "hard rule"]);
   });
 });

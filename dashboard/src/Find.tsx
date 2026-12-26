@@ -86,13 +86,13 @@ export function Find({ runs, initial, onOpen, onBack, left, onQuery }: {
       <div className="mx-auto max-w-5xl px-6 py-6">
         <button type="button" onClick={onBack} data-testid="find-back"
                 className="mb-2 text-sm text-violet-700 hover:text-violet-900 dark:text-violet-300 dark:hover:text-violet-100">← Home</button>
-        <h2 className="text-xl font-semibold">Search every run</h2>
+        <h2 className="text-xl font-semibold">Search inside runs</h2>
         <p className="mt-0.5 text-sm text-neutral-500">
-          Tools, models, signals, your answers and outcomes, from each run's verified record; and commands, files,
+          Tools, models, signals, approvals and outcomes, from each run's verified record; and commands, files,
           addresses and inputs the edges kept, each checked here against the run's signed record before it is shown.
         </p>
         <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} data-testid="find-input"
-               placeholder="git push, ~/.ssh, weather.get, denied, Refused by policy…" aria-label="Search every run"
+               placeholder="git push, ~/.ssh, weather.get, denied, Refused by policy…" aria-label="Search inside runs"
                className="mt-3 w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900" />
         <p className="mt-1.5 text-xs text-neutral-500" data-testid="find-summary">
           {wanted.length < 2 ? "Type two characters or more."

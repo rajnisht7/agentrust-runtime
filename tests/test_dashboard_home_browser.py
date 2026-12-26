@@ -64,8 +64,8 @@ def test_the_home_page_counts_and_lists_the_runs(page: Any, two: pathlib.Path) -
         sync_api.expect(home).to_be_visible()
         _checked(page)
         counts = home.get_by_test_id("home-counts").inner_text().split()
-        # "0 Need you 0 Live 1 Problems 2 Verified 2 All runs" (one with signals is verified)
-        assert counts[:2] == ["0", "Need"]
+        # "0 Needs you 0 Live 1 Problems 2 Verified 2 All runs" (one with signals is verified)
+        assert counts[:2] == ["0", "Needs"]
         assert counts[counts.index("Problems") - 1] == "1"
         assert counts[counts.index("All") - 1] == "2"
         problems = home.get_by_test_id("home-problems").get_by_test_id("home-run")
@@ -97,7 +97,8 @@ def test_an_action_waiting_is_answered_from_the_home_page(page: Any,
         waiting = page.get_by_test_id("home-waiting")
         sync_api.expect(waiting.get_by_test_id("home-ask")).to_have_count(2, timeout=10000)
         assert "City 1" in waiting.get_by_test_id("home-ask").first.inner_text()
-        assert "2" == page.get_by_test_id("home-counts").inner_text().split()[0]
+        # Runs, as the run list's "Needs you" counts them: one run holds both.
+        assert "1" == page.get_by_test_id("home-counts").inner_text().split()[0]
         waiting.get_by_test_id("home-ask").first.get_by_test_id("home-ask-allow").click()
         sync_api.expect(waiting.get_by_test_id("home-ask")).to_have_count(1, timeout=2000)
         waiting.get_by_test_id("home-ask").first.get_by_test_id("home-ask-deny").click()
@@ -313,7 +314,7 @@ def test_the_brief_counts_the_run_and_leads_to_each_figure(page: Any,
         assert brief.get_by_test_id("brief-model").inner_text().startswith("1 model call")
         assert brief.get_by_test_id("brief-tools").inner_text() == "2 tool calls"
         assert brief.get_by_test_id("brief-refused").inner_text() == "1 refused by policy"
-        assert brief.get_by_test_id("brief-look").inner_text() == "1 step to look at"
+        assert brief.get_by_test_id("brief-look").inner_text() == "1 step with a hard rule"
         assert brief.get_by_test_id("brief-time").inner_text()  # how long it ran
         # A figure leads to its step...
         page.get_by_test_id("tab-contract").click()
@@ -564,7 +565,7 @@ def test_a_live_run_folds_nothing_until_it_ends(page: Any, setup: dict[str, Any]
     assert page.problems == []
 
 
-# ── Your answers, across runs ────────────────────────────────────────────────
+# ── Approvals, across runs ────────────────────────────────────────────────────
 
 
 def test_your_answers_are_listed_across_runs_and_lead_to_their_step(
@@ -698,7 +699,7 @@ def test_a_run_whose_record_does_not_verify_is_not_searched(page: Any, setup: di
     url, stop = serve(create_app(copies))
     try:
         page.goto(url + "/")
-        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Check failed",
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Verification failed",
                                                                          timeout=20000)
         page.get_by_test_id("find-open-page").click()
         page.get_by_test_id("find-input").fill("Paris")  # kept, but its record does not verify
@@ -732,7 +733,7 @@ def test_the_home_page_charts_the_verified_runs_usage(page: Any, two: pathlib.Pa
         _checked(page)
         statuses = page.get_by_test_id("run-status")
         sync_api.expect(statuses).to_have_count(3)
-        sync_api.expect(statuses.filter(has_text="Check failed")).to_have_count(1)
+        sync_api.expect(statuses.filter(has_text="Verification failed")).to_have_count(1)
         usage = page.get_by_test_id("usage")
         sync_api.expect(usage).to_be_visible(timeout=10000)
         assert usage.get_by_test_id("usage-runs").inner_text().split()[-1] == "2"

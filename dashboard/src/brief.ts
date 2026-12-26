@@ -132,8 +132,10 @@ export function runBrief(nodes: readonly Node[], machine: MachineView | null): F
 
   const hard = present.filter((n) => n.reasons.some((r) => r.severity !== "info")).length;
   if (hard) {
-    figures.push({ key: "look", text: `${plural(hard, "step")} to look at`, tone: "bad",
-                   title: "Steps a hard rule or a record problem flagged", go: { tab: "incidents" } });
+    // As the status names it (a hard rule), not the list view's wider "problems"
+    // (which also counts gaps in the record and failed steps).
+    figures.push({ key: "look", text: `${plural(hard, "step")} with a hard rule`, tone: "bad",
+                   title: "Steps where a hard rule fired: see the incidents", go: { tab: "incidents" } });
   }
   return figures;
 }

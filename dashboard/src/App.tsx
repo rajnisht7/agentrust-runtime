@@ -866,7 +866,7 @@ function RunSummary({ summary, checked, quiet, children, expanded, now }: {
         {(summary.waiting ?? 0) > 0 && (
           <span className="shrink-0 rounded bg-amber-500 px-1 text-[10px] font-semibold text-white" data-testid="run-waiting"
                 title="Actions this run holds until you answer them">
-            {summary.waiting} waiting
+            Needs you {summary.waiting}
           </span>
         )}
         {(summary.choosing ?? 0) > 0 && (

@@ -261,7 +261,7 @@ def test_a_policy_deny_is_a_hard_rule_in_the_incident_view(page: Any, denied: pa
         page.get_by_test_id("status").click()  # opens the incidents
         rows = page.get_by_test_id("incidents").locator("li")
         denial = rows.filter(has_text="admin.delete")
-        assert "needs a look" in denial.inner_text() and "decision: deny" in denial.inner_text()
+        assert "hard rule" in denial.inner_text() and "decision: deny" in denial.inner_text()
         assert "Refused by policy" in denial.inner_text()  # in plain words, beside the code
         assert "out_of_scope.tool" in denial.inner_text()
         denial.get_by_role("button").click()
@@ -1004,7 +1004,7 @@ def test_a_run_that_fails_verification_gets_no_name(page: Any, setup: dict[str, 
     try:
         _open_run(page, url, directory.name)
         assert _status(page)[0] == "failed"
-        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Check failed",
+        sync_api.expect(page.get_by_test_id("run-status")).to_have_text("Verification failed",
                                                                         timeout=10000)
         assert "Forged name" not in page.locator("body").inner_text()
     finally:
@@ -1540,7 +1540,8 @@ run_agent({TEMPLATE!r}, Ed25519PrivateKey.generate(),
     url, stop = serve(create_app(runs, poll=0.1))
     try:
         page.goto(url + "/")
-        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("1 waiting", timeout=20000)
+        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("Needs you 1",
+                                                                       timeout=20000)
         page.get_by_test_id("run-waiting").click()
         ask = page.get_by_test_id("ask")
         sync_api.expect(ask.get_by_test_id("ask-held")).to_contain_text(

@@ -73,7 +73,7 @@ export function standingOf(f: RunFacts): Standing {
 
 /** The pill a run shows in the list: short, on one line. */
 export function pillOf(f: RunFacts): { text: string; tone: "bad" | "warn" | "good" | "live" | "muted" | "ask" } {
-  if (f.waiting > 0) return { text: `${f.waiting} waiting`, tone: "ask" };
+  if (f.waiting > 0) return { text: `Needs you ${f.waiting}`, tone: "ask" };
   if (!f.finished) {
     if (f.quiet) return { text: f.quiet.short, tone: f.quiet.gone ? "bad" : "warn" };
     return { text: "Live", tone: "live" };
@@ -82,7 +82,7 @@ export function pillOf(f: RunFacts): { text: string; tone: "bad" | "warn" | "goo
   const s = f.status;
   const count = "count" in s && typeof s.count === "number" ? ` ${s.count}` : "";
   switch (s.state) {
-    case "failed": return { text: "Check failed", tone: "bad" };
+    case "failed": return { text: "Verification failed", tone: "bad" };
     case "truncated": return { text: "Truncated", tone: "bad" };
     case "hard": return { text: `Hard rule${count}`, tone: "bad" };
     case "info": return { text: `Worth knowing${count}`, tone: "warn" };

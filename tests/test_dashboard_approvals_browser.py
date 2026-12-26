@@ -113,7 +113,8 @@ def test_an_action_is_approved_where_its_block_will_come(page, setup):
     url, stop = serve(create_app(directory.parent, poll=0.1))
     try:
         page.goto(url + "/")
-        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("1 waiting", timeout=10000)
+        sync_api.expect(page.get_by_test_id("run-waiting")).to_have_text("Needs you 1",
+                                                                       timeout=10000)
         sync_api.expect(page.get_by_test_id("waiting-all")).to_contain_text("1 action waits")
         _open_run(page, url, directory.name)
         ask = page.get_by_test_id("ask")

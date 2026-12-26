@@ -8,14 +8,14 @@ import { covered, tickStep, timelineOf, timeShares, YOU, type Span, type SpanKin
 const ROW = 40;
 const NO_FADE: ReadonlySet<string> = new Set();
 const LABELS = 150;
-const KIND: Record<SpanKind, { bar: string; word: string }> = {
-  model: { bar: "bg-blue-500/80 border-blue-700", word: "model call" },
-  tool: { bar: "bg-violet-500/80 border-violet-700", word: "tool run" },
-  wait: { bar: "bg-amber-400/80 border-amber-600", word: "waiting for you" },
-  choose: { bar: "bg-teal-500/80 border-teal-700", word: "choosing a way" },
-  handoff: { bar: "bg-orange-500/80 border-orange-700", word: "hand-off" },
-  machine: { bar: "bg-neutral-400 border-neutral-500", word: "on the machine" },
-  point: { bar: "bg-neutral-500 border-neutral-600", word: "a moment" },
+const KIND: Record<SpanKind, { bar: string; word: string; many: string }> = {
+  model: { bar: "bg-blue-500/80 border-blue-700", word: "model call", many: "model calls" },
+  tool: { bar: "bg-violet-500/80 border-violet-700", word: "tool run", many: "tool runs" },
+  wait: { bar: "bg-amber-400/80 border-amber-600", word: "waiting for you", many: "waits for you" },
+  choose: { bar: "bg-teal-500/80 border-teal-700", word: "choosing a way", many: "choices of a way" },
+  handoff: { bar: "bg-orange-500/80 border-orange-700", word: "hand-off", many: "hand-offs" },
+  machine: { bar: "bg-neutral-400 border-neutral-500", word: "on the machine", many: "batches on the machine" },
+  point: { bar: "bg-neutral-500 border-neutral-600", word: "a moment", many: "moments" },
 };
 const LANE_WORD: Record<string, string> = { [YOU]: "you", "model-gateway": "model", cmcp: "tools", watch: "machine",
                                             wrapper: "run", ca2a: "hand-offs" };
@@ -220,7 +220,7 @@ function TimeSplit({ shares, total, busy }: {
       <span className="font-semibold text-neutral-700 dark:text-neutral-300">Where the time went</span>
       {shares.map((s) => (
         <span key={s.kind} className="flex items-center gap-1" data-testid="timeline-share" data-kind={s.kind}
-              title={`${s.count} ${KIND[s.kind].word}${s.count === 1 ? "" : "s"}, ${took(s.ms) || "0 ms"} (overlaps counted once)`}>
+              title={`${s.count} ${s.count === 1 ? KIND[s.kind].word : KIND[s.kind].many}, ${took(s.ms) || "0 ms"} (overlaps counted once)`}>
           <span aria-hidden className={`inline-block h-2.5 w-3 rounded-sm border ${KIND[s.kind].bar}`} />
           {KIND[s.kind].word} <span className="tabular-nums font-medium">{took(s.ms) || "0 ms"}</span>
           <span className="tabular-nums text-neutral-500">({Math.round((s.ms / Math.max(total, 1)) * 100)}%)</span>

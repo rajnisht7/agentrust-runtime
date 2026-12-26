@@ -38,7 +38,7 @@ export function Help({ onClose }: { onClose: () => void }) {
           <Word w="Replay">Play a run back step by step, by its own timing or at a steady pace.</Word>
           <Word w="Compare">Two runs side by side: figures, contracts, tools, signals, and where they part.</Word>
           <Word w="Export">A run as evidence: one HTML page that verifies it again offline, or JSON.</Word>
-          <Word w="Inside runs">Search every run: tools, signals, your answers, commands, files, addresses.</Word>
+          <Word w="Inside runs">Search inside runs: tools, signals, approvals, commands, files, addresses.</Word>
           <Word w="Approvals">Every action you allowed or denied, across runs, and how long agents waited.</Word>
           <Word w="Agents">Who each agent in the run is, what it may do and must ask; revoke and restore here.</Word>
           <Word w="Add to controls">Make a rule (restrict or prefer) of a step or the run, for the agent's next runs.</Word>
@@ -62,7 +62,7 @@ export function Help({ onClose }: { onClose: () => void }) {
           <Word w="Verified">Every step is signed by a key the contract pins, each edge's chain is complete, and the run
             has one end. It does not show that an edge is honest, or why the agent acted.</Word>
           <Word w="Signal">A rule that fired on the record. "Worth knowing" ones (like a first use of a tool) are normal;
-            "needs a look" ones are the ones to check.</Word>
+            "hard rule" ones are the ones to check.</Word>
           <Word w="Tier">How much was observed. In the quick tier each edge's key is made on this machine for the run,
             and the agent's own tools (shell, files, web) are only seen if the watch is on.</Word>
           <Word w="signed">Read from a signed step.</Word>
