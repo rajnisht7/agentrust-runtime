@@ -536,7 +536,7 @@ export function App() {
         <div className={`absolute inset-0 ${group && whole ? "invisible" : ""}`}
              aria-hidden={group && whole ? true : undefined}>
         {views.length && (opened || selected) ? views.map((v) => (
-          <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`}
+          <div key={v.key} className={`absolute inset-0 ${v.visible ? "" : "invisible"}`} data-run={v.run.name}
                aria-hidden={v.visible ? undefined : true} data-testid={v.visible ? "run-view" : "run-view-loading"}>
             <RunView run={v.run} served={v.served} label={v.label}
                      asks={v.served && v.key === current?.key ? asks : undefined}

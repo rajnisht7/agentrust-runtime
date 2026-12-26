@@ -14,9 +14,10 @@ import {
   type NodeProps,
   useReactFlow,
   useStore,
+  useUpdateNodeInternals,
   useViewport,
 } from "@xyflow/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { describe, failedBlock, NO_ANSWER, type Analysis, type Link, type Node } from "./model";
 import { plainGroups } from "./signals";
 import { useDismiss } from "./dismiss";
@@ -282,6 +283,25 @@ export const KIND_COLOUR: Record<string, string> = {
   input: "#0369a1",
 };
 
+/** Keeps every box's links drawn. React Flow draws a link only between boxes
+ * whose handle positions it knows, and measures them once, when a box first
+ * reports its size; a box it later takes as new (its object replaced in the
+ * same moment) can be left with a size but no handle positions, and its links
+ * stay hidden until something resizes it. Any box in the page without them is
+ * measured again here, on the next frame (React Flow's updateNodeInternals). */
+function KeepLinksDrawn() {
+  const update = useUpdateNodeInternals();
+  const missing = useStore((s) => {
+    const ids: string[] = [];
+    for (const n of s.nodeLookup.values()) if (!n.hidden && n.internals.handleBounds === undefined) ids.push(n.id);
+    return ids.join("\n");
+  });
+  useEffect(() => {
+    if (missing) update(missing.split("\n"));
+  }, [missing, update]);
+  return null;
+}
+
 /** Calls *onReady* once the graph is drawn where it belongs: its boxes measured
  * and the first fit done, so nothing moves after it is shown. */
 function Ready({ onReady }: { onReady?: () => void }) {
@@ -348,6 +368,13 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       if (c.type === "dimensions" && c.dimensions) measured.current.set(c.id, c.dimensions);
     }
   }, []);
+  // What the boxes' buttons call, as the page last gave it: read when clicked,
+  // so a new function from each render of the page does not rebuild every box
+  // (React Flow takes a rebuilt box as new and measures it again).
+  const act = useRef({ onAnswer, onSelect });
+  useLayoutEffect(() => {
+    act.current = { onAnswer, onSelect };
+  });
   const { nodes, edges, shown, focus } = useMemo(() => {
     let within = analysis.nodes;
     const all = analysis.nodes.map((n) => n.block);
@@ -486,25 +513,25 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
               <div className="mt-1 flex gap-1">
                 <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
-                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Hand over all</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, true); }}>Hand over all</button>
                 <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-handover-choose"
-                        onClick={(e) => { e.stopPropagation(); onSelect(`ask:${a.id}`); }}>Choose…</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onSelect(`ask:${a.id}`); }}>Choose…</button>
                 <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
-                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false); }}>Deny</button>
               </div>
               ) : (
               <div className="mt-1 flex gap-1">
                 <button className="nodrag nopan rounded bg-emerald-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-allow"
-                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, true); }}>Allow</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, true); }}>Allow</button>
                 <button className="nodrag nopan rounded bg-red-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-deny"
-                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false); }}>Deny</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false); }}>Deny</button>
                 <button className="nodrag nopan rounded bg-indigo-600 px-1 text-white disabled:opacity-50"
                         disabled={busy?.has(a.id)} data-testid="graph-ask-explore"
-                        onClick={(e) => { e.stopPropagation(); onAnswer?.(a, false, true); }}>Explore</button>
+                        onClick={(e) => { e.stopPropagation(); act.current.onAnswer?.(a, false, true); }}>Explore</button>
               </div>
               )}
             </div>
@@ -580,7 +607,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       return size ? { ...node, measured: size } : node;
     });
     return { nodes, edges, shown, focus };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, onAnswer, ways, onSelect, faded]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, ways, faded]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);
@@ -646,6 +673,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
         <Background />
         <Controls showInteractive={false} />
         <Follow selected={selected} focus={focus} />
+        <KeepLinksDrawn />
         <Ready onReady={onReady} />
       </ReactFlow>
     </div>
