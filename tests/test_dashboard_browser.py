@@ -91,7 +91,7 @@ def test_a_recorded_run_verifies_in_the_browser(page: Any, recorded: pathlib.Pat
         _open_run(page, url, recorded.name)
         state, text = _status(page)
         report = json.loads((recorded / "bundle.json").read_text())["report"]
-        assert state == "info" and text == f"Worth knowing ({len(report['signals'])})"
+        assert state == "info" and text == f"Findings ({len(report['signals'])})"
         findings = page.get_by_test_id("findings").inner_text()
         assert "Classification: verified" in findings
         assert "the recorded report matches the one computed here" in findings
@@ -864,7 +864,7 @@ def test_the_run_list_shows_what_was_checked_here(page: Any, setup: dict[str, An
         checking = statuses.filter(has_text=re.compile("checking", re.IGNORECASE))
         sync_api.expect(checking).to_have_count(0, timeout=20000)
         texts = sorted(statuses.all_inner_texts())
-        assert texts[0].startswith("Hard rule ") and texts[1].startswith("Worth knowing "), texts
+        assert texts[0].startswith("Findings ") and texts[1].startswith("Hard rule "), texts
         assert page.get_by_role("navigation", name="Runs").get_by_text("run completed").count() == 2
     finally:
         stop()

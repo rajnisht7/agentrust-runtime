@@ -38,7 +38,7 @@ group("the home page and the run list", () => {
     const gone = facts({ finished: false, quiet: { short: "no end, process exited", gone: true } });
     expect([standingOf(gone), pillOf(gone).tone]).toEqual(["problem", "bad"]);
     expect(pillOf(facts({ status: { state: "hard", count: 5 } }))).toEqual({ text: "Hard rule 5", tone: "bad" });
-    expect(pillOf(facts({ status: { state: "info", count: 3 } }))).toEqual({ text: "Worth knowing 3", tone: "warn" });
+    expect(pillOf(facts({ status: { state: "info", count: 3 } }))).toEqual({ text: "Findings 3", tone: "warn" });
     expect(pillOf(facts({ status: { state: "failed", reasons: [] } })).text).toBe("Verification failed");
     expect(pillOf(facts({ status: { state: "truncated" } })).text).toBe("Truncated");
     expect(pillOf(facts())).toEqual({ text: "Verified", tone: "good" });

@@ -41,7 +41,7 @@ const ROWS: [keyof Figures, string, (v: Figures[keyof Figures]) => string][] = [
   ["denied", "you denied", String],
   ["unanswered", "no answer in time", String],
   ["hard", "hard rules", String],
-  ["info", "worth knowing", String],
+  ["info", "findings", String],
 ];
 
 function Section({ title, children, testId }: { title: string; children: React.ReactNode; testId: string }) {

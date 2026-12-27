@@ -13,7 +13,7 @@ group("signals in plain words", () => {
 
   it("says how much each matters", () => {
     expect(plainReason({ type: "signal", name: "first_touch.tool", severity: "info" }))
-      .toEqual({ title: "First use of a tool", means: "The first call of this tool in the run.", weight: "worth knowing" });
+      .toEqual({ title: "First use of a tool", means: "The first call of this tool in the run.", weight: "finding" });
     expect(plainReason({ type: "signal", name: "stopped_used", severity: "hard" }).weight).toBe("hard rule");
     expect(plainReason({ type: "decision", name: "deny", severity: "hard" }).title).toBe("Refused by policy");
     expect(plainReason({ type: "decision", name: "rejected", severity: "info" }).title).toBe("Denied by a person");
@@ -24,7 +24,7 @@ group("signals in plain words", () => {
 
   it("still says something for a signal it does not know", () => {
     expect(plainReason({ type: "signal", name: "brand_new.thing", severity: "info" }))
-      .toMatchObject({ title: "brand new: thing", weight: "worth knowing" });
+      .toMatchObject({ title: "brand new: thing", weight: "finding" });
   });
 });
 

@@ -61,7 +61,7 @@ export function Help({ onClose }: { onClose: () => void }) {
             what needs your approval, and your rules.</Word>
           <Word w="Verified">Every step is signed by a key the contract pins, each edge's chain is complete, and the run
             has one end. It does not show that an edge is honest, or why the agent acted.</Word>
-          <Word w="Signal">A rule that fired on the record. "Worth knowing" ones (like a first use of a tool) are normal;
+          <Word w="Signal">A rule that fired on the record. "Findings" (like a first use of a tool) are normal, worth a look;
             "hard rule" ones are the ones to check.</Word>
           <Word w="Tier">How much was observed. In the quick tier each edge's key is made on this machine for the run,
             and the agent's own tools (shell, files, web) are only seen if the watch is on.</Word>

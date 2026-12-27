@@ -2226,7 +2226,7 @@ function ReviewBox({ run, on, review, onSaved }: {
 const ORDER: Severity[] = ["failure", "hard", "info"];
 const worstOf = (reasons: Reason[]): Severity =>
   ORDER.find((s) => reasons.some((r) => r.severity === s)) ?? "info";
-const SEVERITY_WORD: Record<Severity, string> = { failure: "verification failed", hard: "hard rule", info: "worth knowing" };
+const SEVERITY_WORD: Record<Severity, string> = { failure: "verification failed", hard: "hard rule", info: "finding" };
 const SEVERITY_BAR: Record<Severity, string> = { failure: "bg-red-800", hard: "bg-red-600", info: "bg-amber-400" };
 const BADGE: Record<Severity, string> = {
   failure: "bg-red-800 text-white",
@@ -2426,7 +2426,7 @@ export function statusText(status: Status, coverage: Coverage): string {
     case "hard":
       return `Hard rule fired (${status.count})`;
     case "info":
-      return `Worth knowing (${status.count})`;
+      return `Findings (${status.count})`;
     case "none":
       // A fact, not a judgement: the record verifies and no rule fired.
       return `Verified · 0 signals · ${coverageLabel(coverage)}`;

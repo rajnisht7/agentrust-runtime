@@ -85,7 +85,7 @@ export function pillOf(f: RunFacts): { text: string; tone: "bad" | "warn" | "goo
     case "failed": return { text: "Verification failed", tone: "bad" };
     case "truncated": return { text: "Truncated", tone: "bad" };
     case "hard": return { text: `Hard rule${count}`, tone: "bad" };
-    case "info": return { text: `Worth knowing${count}`, tone: "warn" };
+    case "info": return { text: `Findings${count}`, tone: "warn" };
     case "none": return { text: "Verified", tone: "good" };
     default: return { text: "Live", tone: "live" };
   }

@@ -8,9 +8,9 @@ export interface Plain {
   title: string;
   /** What fired it, in a sentence. */
   means: string;
-  /** How much it matters, in the words the whole dashboard uses: worth knowing,
+  /** How much it matters, in the words the whole dashboard uses: a finding,
    * a hard rule, or the record does not verify. */
-  weight: "worth knowing" | "hard rule" | "verification failed";
+  weight: "finding" | "hard rule" | "verification failed";
 }
 
 const SIGNALS: Record<string, [string, string]> = {
@@ -75,7 +75,7 @@ const DECISIONS: Record<string, [string, string]> = {
 
 /** A reason in plain words. */
 export function plainReason(r: Reason): Plain {
-  const weight = r.severity === "failure" ? "verification failed" : r.severity === "info" ? "worth knowing" : "hard rule";
+  const weight = r.severity === "failure" ? "verification failed" : r.severity === "info" ? "finding" : "hard rule";
   if (r.type === "record") {
     return { title: "Problem with the record", means: `The record itself fails a check (${r.name}): what it says cannot be relied on.`, weight };
   }

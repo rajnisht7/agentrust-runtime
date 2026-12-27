@@ -362,7 +362,7 @@ def test_a_held_action_on_a_server_is_answered_from_this_machine(sides, setup, p
             assert approval["body"]["approver"] not in ("timeout", "remembered", "controls")
             # Ended and verified here (with info signals only: first uses).
             sync_api.expect(page.get_by_test_id("run-status").first).to_have_text(
-                re.compile(r"^(Verified|Worth knowing \d+)$"), timeout=30000)
+                re.compile(r"^(Verified|Findings \d+)$"), timeout=30000)
             # The open run's view learns the run ended a moment after the list does.
             box = page.get_by_test_id("run-view").get_by_test_id("status")
             sync_api.expect(box).not_to_have_attribute("data-state", "live", timeout=20000)
