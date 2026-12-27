@@ -54,6 +54,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentrust_runtime import controls as controls_file
 from agentrust_runtime import approvers as passkeys
 from agentrust_runtime import hosts as servers
+from agentrust_runtime import tpm
 
 #: Where each provider's SDK sends requests unless told otherwise.
 PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
@@ -625,7 +626,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
              config_dir(environ) / "timestamps.json",
              *runs_ledger.guarded(runs, environ)]
     # Keys the agent may not even read: with them it could sign runs as you.
-    secrets = [config_dir(environ) / "requester.pem", config_dir(environ) / runs_ledger.KEY]
+    secrets = [config_dir(environ) / "requester.pem", config_dir(environ) / runs_ledger.KEY,
+               *tpm.guarded(config_dir(environ))]
     book, why = runs_ledger.for_runs(runs, config_dir(environ), environ)
     if why:
         say(why)
@@ -670,7 +672,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 arguments=arguments(profile, options.approvals or rules.explore),
                 watch=new_watch(),
                 controls=controls_file.with_run(rules, added) or None, continues=continues,
-                restartable=True, relaunch=list(argv), own_rules=added, ledger=book)
+                restartable=True, relaunch=list(argv), own_rules=added, ledger=book,
+                attest=tpm.attester(config_dir(environ)))
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP

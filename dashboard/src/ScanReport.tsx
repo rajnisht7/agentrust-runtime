@@ -3,7 +3,8 @@
 // Python), with the content kept beside it checked against its commitments.
 
 import { useCallback, useEffect, useState } from "react";
-import { checkRun, scanContractedRun, type RunInLedger } from "@agentrust-io/trust-record-verify";
+import { checkRun, scanContractedRun, verifyAttestation, type AttestationResult, type RunInLedger } from "@agentrust-io/trust-record-verify";
+import { TPM_ROOTS } from "./roots";
 import { examineLedger, hostOf, keptHere, ledgerWords, type LedgerView, type ServedLedger, type Stamp } from "./ledger";
 import { originWords, type Origin } from "./origin";
 import type { Scan } from "./model";
@@ -34,6 +35,7 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
   const [scanning, setScanning] = useState(false);
   const [at, setAt] = useState<number>(() => Date.now());
   const [problem, setProblem] = useState<string | null>(null);
+  const [tpm, setTpm] = useState<AttestationResult | null>(null);
   const [ledger, setLedger] = useState<{ view: LedgerView; run: RunInLedger | null; stamps: Stamp[] } | null>(null);
 
   // Both scans again, of the run as it is on disk now.
@@ -50,8 +52,11 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
         fetch(`api/runs/${encodeURIComponent(run)}/scan${fresh ? "?fresh=1" : ""}`, { cache: "no-store" }),
         fetch("api/ledger", { cache: "no-store" }),
       ]);
-      const data = runReply.ok ? (await runReply.json()) as { blocks: unknown; contract: unknown } : null;
+      const data = runReply.ok ? (await runReply.json()) as { blocks: unknown; contract: unknown; attestation?: unknown } : null;
       setHere(data ? await scanContractedRun(data.blocks, data.contract).then((s) => s as Scan, () => null) : null);
+      setTpm(data?.attestation == null ? null
+        : await verifyAttestation(data.attestation, data.contract as Record<string, unknown>, TPM_ROOTS)
+          .catch(() => null));
       setService(scanReply.ok ? (await scanReply.json()) as ServiceScan : null);
       // This machine's ledger, as the run list holds it (what this browser kept is
       // only read here), and how the run stands against it.
@@ -158,6 +163,27 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
                  : "font-semibold text-amber-800 dark:text-amber-300"}>{originWords(origin)}.</p>
           </>
         )}
+        {tpm && (
+          <>
+            <h3 className="mb-1 mt-4 font-semibold">Hardware (TPM)</h3>
+            <div data-testid="scan-tpm" data-state={tpm.classification}
+                 data-agree={tpmAgrees(tpm, service?.attestation) ? "yes" : "no"}
+                 className="text-neutral-700 dark:text-neutral-300">
+              <p className={tpm.classification === "attested" ? "" : "font-semibold text-red-700 dark:text-red-400"}>
+                {tpm.classification === "attested"
+                  ? "Quoted by this machine's TPM as the run started: its certificate chains to the TPM maker's root, and the quote is over this run's contract."
+                  : `Not attested: ${tpm.codes.filter((c) => c !== "enrollment_unsigned" && c !== "boot_state_changed").join(", ")}.`}
+                {tpm.codes.includes("enrollment_unsigned") ? " No one signed its enrollment." : ""}
+                {tpm.boot_state_changed ? " The boot state changed since it was enrolled." : ""}
+              </p>
+              <p className="mt-0.5 text-[11px] opacity-80">
+                {tpmAgrees(tpm, service?.attestation)
+                  ? "This browser (TypeScript) and the dashboard service (Python) agree."
+                  : "The dashboard service's check of it differs from this browser's: trust neither until you check with agentrust verify."}
+              </p>
+            </div>
+          </>
+        )}
         {ledger && (
           <>
             <h3 className="mb-1 mt-4 font-semibold">This machine's run ledger</h3>
@@ -197,6 +223,12 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
       </div>
     </div>
   );
+}
+
+/** Whether the service's check of the TPM quote is the one made here. */
+function tpmAgrees(here: AttestationResult, service: ServiceScan["attestation"]): boolean {
+  return service !== undefined && !("error" in service)
+    && service.classification === here.classification && service.codes.join() === here.codes.join();
 }
 
 /** Each timestamp of the ledger, said plainly. */

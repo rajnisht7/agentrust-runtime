@@ -42,7 +42,10 @@ class Passkey:
     def sign_body(self, kind: str, run_id: str, members: dict[str, Any], *,
                   flags: int = 0x05) -> dict[str, str]:
         block = {"run_id": run_id, "kind": kind, "body": members}
-        challenge = answers.challenge(answers.statement(block))
+        return self.sign_challenge(answers.challenge(answers.statement(block)), flags=flags)
+
+    def sign_challenge(self, challenge: str, *, flags: int = 0x05) -> dict[str, str]:
+        """The assertion over *challenge* (base64url), as a browser makes it."""
         client = json.dumps({"type": "webauthn.get", "challenge": challenge,
                              "origin": "http://localhost:8700"}).encode()
         data = hashlib.sha256(b"localhost").digest() + bytes([flags]) + bytes(4)

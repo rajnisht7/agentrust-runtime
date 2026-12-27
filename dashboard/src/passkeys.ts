@@ -131,9 +131,15 @@ export async function signAnswer(kind: "approval" | "path_choice" | "authority" 
                                  runId: string,
                                  members: AnswerMembers,
                                  approvers: readonly Approver[]): Promise<PasskeySignature> {
+  const challenge = await answerChallenge(answerStatement({ run_id: runId, kind, body: members }));
+  return signChallenge(challenge, approvers);
+}
+
+/** Sign *challenge* (base64url) with one of *approvers*: a WebAuthn assertion,
+ * the person verified. Throws when cancelled or no such passkey is here. */
+export async function signChallenge(challenge: string, approvers: readonly Approver[]): Promise<PasskeySignature> {
   const why = passkeysUnavailable();
   if (why) throw new Error(why);
-  const challenge = await answerChallenge(answerStatement({ run_id: runId, kind, body: members }));
   const got = (await navigator.credentials.get({
     publicKey: {
       challenge: decodeBase64urlSafe(challenge) as BufferSource,

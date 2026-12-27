@@ -622,3 +622,41 @@ def listing(hosts_file: pathlib.Path, folder: pathlib.Path, out: Any) -> int:
                       h.destination], timeout=10.0)[0] == 0
         print(f"{h.name}\t{h.destination}\t{'connected' if alive else 'not connected'}", file=out)
     return 0
+
+
+def enroll_tpm(host: Host, folder: pathlib.Path, key: Any, say: Any) -> int:
+    """Enroll a connected server's TPM, this machine running the challenge
+    (trace-spec docs/rfcs/tpm-attestation.md section 2): the server makes its
+    attestation key; this machine checks its EK's chain, wraps a secret to the
+    EK for the AK's name, and signs the enrollment with *key* only if the
+    server's TPM gives the secret back. 0 when done."""
+    import base64
+    import secrets as random
+
+    from agentrust_runtime import tpm
+
+    base = [*ssh_argv(host, folder / f"{host.name}.ctl"), "--", host.destination]
+
+    def step(word: str, given: str | None = None) -> str:
+        code, out, err = _run([*base, remote_command(host, "tpm", "challenge", word)],
+                              given=given, timeout=120.0)
+        if code != 0:
+            raise tpm.TpmError(f"the server's `agentrust tpm challenge {word}` failed: "
+                               f"{_last(err) or code}")
+        return out
+
+    try:
+        statement = json.loads(step("start"))
+        tpm.check_statement(statement)
+        secret = random.token_bytes(32)
+        blob = tpm.make_credential(statement, secret)
+        back = bytes.fromhex(step("answer", base64.b64encode(blob).decode()).strip())
+        if back != secret:
+            raise tpm.TpmError("the server's TPM did not give the secret back: its attestation "
+                               "key is not in the TPM its EK certificate names")
+        step("finish", json.dumps(tpm.sign_as_machine(statement, key)))
+    except (tpm.TpmError, ValueError, KeyError) as exc:
+        say(str(exc))
+        return 1
+    say(f"{host.name}'s TPM is enrolled, signed by this machine: each run there is quoted by it")
+    return 0

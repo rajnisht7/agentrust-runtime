@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 from typing import Any
 
 from agentrust_trace.sign import load_key
@@ -158,6 +159,18 @@ def main(argv: list[str] | None = None) -> int:
                           "(set up in the dashboard); `approvers import` reads JSON on stdin")
     keys.add_argument("words", nargs="*")
 
+    chip = sub.add_parser("tpm", help="this machine's TPM: enroll it so each run is quoted by "
+                          "it (hardware attestation), say how it stands, or forget it")
+    chip.add_argument("action", choices=["enroll", "status", "forget", "challenge"], nargs="?",
+                      default="status")
+    chip.add_argument("step", nargs="?", choices=["start", "answer", "finish"],
+                      help=argparse.SUPPRESS)  # challenge: run by another machine over SSH
+    chip.add_argument("--unsigned", action="store_true",
+                      help="enroll without your passkey's signature (said so in each run)")
+    chip.add_argument("--server", metavar="NAME",
+                      help="enroll a connected server's TPM (agentrust connect), this machine "
+                           "running the challenge and signing it")
+
     stamps = sub.add_parser("timestamps", help="timestamps of the run ledger from an outside "
                             "authority (RFC 3161; only a digest is sent): on, off, status, stamp")
     stamps.add_argument("action", choices=["on", "off", "status", "stamp"], nargs="?",
@@ -226,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
             return _approvers(args)
         if args.command == "timestamps":
             return _timestamps(args)
+        if args.command == "tpm":
+            return _tpm(args)
         if args.command == "dashboard-link":
             from agentrust_runtime import launch as launcher
 
@@ -270,7 +285,8 @@ def _dashboard(args: argparse.Namespace) -> int:
                      approvers=launch.config_dir(os.environ) / passkeys.FILE,
                      requesters=launch.config_dir(os.environ) / requesters.FILE,
                      witnessed=launch.state_dir(os.environ) / "witnessed.json",
-                     timestamps=launch.config_dir(os.environ))
+                     timestamps=launch.config_dir(os.environ),
+                     config=launch.config_dir(os.environ))
     # Stopping, the page's open event streams end after 2 seconds: else a stopped
     # dashboard would wait on them, not listening and never gone.
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning",
@@ -338,6 +354,73 @@ def _connect(args: argparse.Namespace) -> int:
     if not args.no_open and not launch.open_browser(launch.signed_in_link(url)):
         say("no browser could be opened; `agentrust open` opens it signed in")
     return 0
+
+
+def _tpm(args: argparse.Namespace) -> int:
+    """`agentrust tpm`: enroll this machine's TPM (its attestation key signed
+    by your passkey in the dashboard, or --unsigned), say how it stands, or forget it."""
+    from agentrust_runtime import approvers as passkeys
+    from agentrust_runtime import launch
+    from agentrust_runtime import tpm
+
+    config = launch.config_dir(os.environ)
+    try:
+        if args.action == "challenge":
+            # Run on a server, by the machine enrolling it (hosts.enroll_tpm).
+            if args.step == "start":
+                print(json.dumps(tpm.prepare(config)))
+            elif args.step == "answer":
+                blob = base64.b64decode(sys.stdin.read().strip(), validate=True)
+                print(tpm.activate(config, blob).hex())
+            elif args.step == "finish":
+                tpm.finish_by_machine(config, json.loads(sys.stdin.read()))
+            else:
+                raise tpm.TpmError("challenge: start, answer or finish")
+            return 0
+        if args.action == "enroll" and args.server:
+            from agentrust_runtime import hosts as servers
+
+            host = next((h for h in servers.load(config / servers.HOSTS_FILE)
+                         if h.name == args.server), None)
+            if host is None:
+                raise tpm.TpmError(f"no server {args.server!r}: `agentrust connect` it first")
+            key, _ = launch.requester_key(config / "requester.pem")
+            return servers.enroll_tpm(host, launch.ssh_folder(os.environ), key,
+                                      lambda m: print(f"agentrust: {m}", file=sys.stderr))
+        if args.action == "forget":
+            print("agentrust: the TPM enrollment is forgotten; runs are not attested" if
+                  tpm.forget(config) else "agentrust: the TPM was not enrolled")
+            return 0
+        if args.action == "status":
+            found = tpm.enrolled(config)
+            why = tpm.unavailable()
+            if found is None:
+                print("TPM: not enrolled" + (f" ({why})" if why else
+                                             "; `agentrust tpm enroll` to attest each run"))
+                if tpm.pending(config):
+                    print("  an enrollment waits for your passkey: open the dashboard")
+                return 0
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(found["at"] / 1000))
+            by = found["by"]["kind"]
+            print(f"TPM: enrolled {when}, " + {"passkey": "signed with your passkey",
+                                                "machine": "signed by another machine",
+                                                "none": "not signed"}.get(by, by))
+            print("  each run is quoted by it" if why is None else f"  but now: {why}")
+            return 0
+        if passkeys.load(config / passkeys.FILE) == [] and not args.unsigned:
+            raise tpm.TpmError("no passkey is set up to sign the enrollment: set one up in the "
+                               "dashboard, or enroll with --unsigned")
+        tpm.prepare(config)
+        if args.unsigned:
+            tpm.finish(config, {"kind": "none"})
+            print("agentrust: the TPM is enrolled, unsigned: each run is quoted by it, and says "
+                  "no one signed the enrollment")
+            return 0
+        print("agentrust: confirm the TPM's enrollment with your passkey in the dashboard")
+        return launch.open_dashboard(None, None, os.environ)
+    except (tpm.TpmError, passkeys.ApproversError, OSError, ValueError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return EXIT_SETUP
 
 
 def _timestamps(args: argparse.Namespace) -> int:
@@ -504,7 +587,8 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
                                controls=controls.with_run(controls.Controls(), added) if added
                                else None,
                                continues=continues, restartable=True, relaunch=given,
-                               own_rules=added, ledger=book)
+                               own_rules=added, ledger=book,
+                               attest=_tpm_attester())
         except (OSError, ValueError, RunError) as exc:
             print(f"agentrust: {exc}", file=sys.stderr)
             return EXIT_SETUP
@@ -519,6 +603,15 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
     if result.report is not None:
         _summary(result.report, result.bundle)
     return result.exit_code
+
+
+def _tpm_attester() -> Any:
+    """What quotes each run's contract when this machine's TPM is enrolled
+    (`agentrust tpm enroll`), else None."""
+    from agentrust_runtime import launch
+    from agentrust_runtime import tpm
+
+    return tpm.attester(launch.config_dir(os.environ))
 
 
 def _runs_ledger(runs_dir: pathlib.Path) -> Any:
@@ -613,6 +706,7 @@ def _watch(args: argparse.Namespace) -> Watch | None:
     config = launch.config_dir(os.environ)
     # The requester's key too: with it, anyone could sign a run's contract as you.
     from agentrust_runtime import ledger as runs_ledger
+    from agentrust_runtime import tpm
 
     return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
                                             config / "trusted-requesters.json",
@@ -620,7 +714,8 @@ def _watch(args: argparse.Namespace) -> Watch | None:
                                             config / "timestamps.json",
                                             *runs_ledger.guarded(args.runs_dir.resolve())],
                  # Keys it may not even read: with them it could sign runs as you.
-                 secrets=[args.requester_key.resolve(), config / runs_ledger.KEY],
+                 secrets=[args.requester_key.resolve(), config / runs_ledger.KEY,
+                          *tpm.guarded(config)],
                  closed_ports=ports, closed_paths=[launch.ssh_folder(os.environ)])
 
 
@@ -773,7 +868,7 @@ def _host(args: argparse.Namespace) -> int:
             runs_dir=args.runs_dir, model_upstream=args.model_upstream,
             cmcp_config=args.cmcp_config, keep_content=not args.no_content,
             delegate=_peers(args.delegate),
-            ledger=_runs_ledger(args.runs_dir))
+            ledger=_runs_ledger(args.runs_dir), attest=_tpm_attester())
     except (OSError, ValueError, RunError) as exc:
         print(f"agentrust: {exc}", file=sys.stderr)
         return EXIT_SETUP

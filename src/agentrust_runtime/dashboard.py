@@ -616,7 +616,7 @@ class Runs:
         bundle = stamp(directory / "bundle.json")
         if bundle is not None:
             return ("bundle", bundle)
-        return ("live", stamp(directory / "contract.json"),
+        return ("live", stamp(directory / "contract.json"), stamp(directory / "attestation.json"),
                 tuple(stamp(p) for p in self.block_files(directory)))
 
     def scan(self, name: str, fresh: bool = False) -> dict[str, Any] | None:
@@ -639,6 +639,15 @@ class Runs:
                                    "result": scan_contracted_run(run["blocks"], run["contract"])}
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             out = {"verifier": "python", "error": str(exc)[:500]}
+        if run.get("attestation") is not None:
+            # The TPM's quote, checked here too (trace-spec docs/rfcs/tpm-attestation.md).
+            from agentrust_trace.tpm import known_roots, verify_attestation
+
+            try:
+                out["attestation"] = verify_attestation(run["attestation"], run["contract"],
+                                                        known_roots())
+            except (ValueError, TypeError) as exc:
+                out["attestation"] = {"error": str(exc)[:500]}
         self._scans[name] = (key, out)
         return out
 
@@ -797,15 +806,21 @@ class Runs:
         name = directory.name
         bundle = _json(directory / "bundle.json")
         if isinstance(bundle, dict):
-            return {"name": name, "finished": True, "contract": bundle.get("contract"),
-                    "blocks": bundle.get("blocks"), "report": bundle.get("report")}, {}
+            snap = {"name": name, "finished": True, "contract": bundle.get("contract"),
+                    "blocks": bundle.get("blocks"), "report": bundle.get("report")}
+            if bundle.get("attestation") is not None:  # the TPM quoted it
+                snap["attestation"] = bundle["attestation"]
+            return snap, {}
         blocks: list[Any] = []
         offsets: dict[str, int] = {}
         for path in self.block_files(directory):
             found, offsets[path.name] = _lines(_read(path) or b"")
             blocks.extend(found)
-        return {"name": name, "finished": False, "contract": _json(directory / "contract.json"),
-                "blocks": blocks, "report": None}, offsets
+        snap = {"name": name, "finished": False, "contract": _json(directory / "contract.json"),
+                "blocks": blocks, "report": None}
+        if (quote := _json(directory / "attestation.json")) is not None:
+            snap["attestation"] = quote
+        return snap, offsets
 
 
 def _guidance(rules: Any) -> dict[str, Any] | None:
@@ -989,7 +1004,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                approvers: pathlib.Path | None = None,
                requesters: pathlib.Path | None = None,
                witnessed: pathlib.Path | None = None,
-               timestamps: pathlib.Path | None = None) -> Starlette:
+               timestamps: pathlib.Path | None = None,
+               config: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
     (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
@@ -1073,6 +1089,51 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         except trust.RequestersError as exc:
             return JSONResponse({"error": str(exc)}, 400)
         return JSONResponse({"trusted": found})
+
+    async def tpm_enrollment(request: Request) -> Response:
+        """This machine's TPM enrollment (trace-spec docs/rfcs/tpm-attestation.md).
+        GET: ``{"pending": the statement waiting for your passkey or null,
+        "enrolled": {at, by} or null}``. POST: your passkey's assertion over the
+        pending statement (``credential``, ``authenticator_data``, ``client_data``,
+        ``signature``), from the page, signed in; checked before it is kept."""
+        from agentrust_runtime import tpm
+
+        if config is None:
+            if request.method == "GET":  # a dashboard started without a config: none
+                return JSONResponse({"pending": None, "enrolled": None},
+                                    headers={"cache-control": "no-store"})
+            return JSONResponse({"error": "this dashboard keeps no TPM enrollment"}, 404)
+        if request.method == "GET":
+            statement = await asyncio.to_thread(tpm.pending, config)
+            found = await asyncio.to_thread(tpm.enrolled, config)
+            return JSONResponse({"pending": statement,
+                                 "enrolled": {"at": found.get("at"), "by": found.get("by")}
+                                 if found else None}, headers={"cache-control": "no-store"})
+        if (no := refused(request, "confirm the TPM's enrollment")) is not None:
+            return no
+        from agentrust_trace.answers import _assertion_holds, challenge
+
+        try:
+            body = json.loads(await request.body())
+            if not isinstance(body, dict):
+                raise ValueError("send your passkey's assertion")
+            statement = await asyncio.to_thread(tpm.pending, config)
+            if statement is None:
+                return JSONResponse({"error": "no enrollment is waiting"}, 409)
+            known = await asyncio.to_thread(passkeys.load, approvers) if approvers else []
+            approver = next((a for a in known if a.get("credential") == body.get("credential")),
+                            None)
+            if approver is None:
+                return JSONResponse({"error": "not one of your passkeys"}, 403)
+            by = {"kind": "passkey", "credential": approver["credential"],
+                  "rp_id": approver.get("rp_id", passkeys.RP_ID), "key": approver["key"],
+                  **{k: body.get(k) for k in ("authenticator_data", "client_data", "signature")}}
+            if not _assertion_holds(by, by, challenge(statement)):
+                return JSONResponse({"error": "the passkey's signature does not hold"}, 403)
+            await asyncio.to_thread(tpm.finish, config, by)
+        except (ValueError, passkeys.ApproversError, tpm.TpmError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        return JSONResponse({"enrolled": True})
 
     async def passkeys_file(request: Request) -> Response:
         """GET: your passkeys (their names and credential ids). POST ``{"add":
@@ -1612,6 +1673,7 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/hosts", list_hosts),
         Route("/api/search", search_runs),
         Route("/api/approvers", passkeys_file, methods=["GET", "POST"]),
+        Route("/api/tpm", tpm_enrollment, methods=["GET", "POST"]),
         Route("/api/requesters", requesters_file, methods=["GET", "POST"]),
     ]
 

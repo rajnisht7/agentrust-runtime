@@ -1,3 +1,4 @@
+import type { AttestationResult } from "@agentrust-io/trust-record-verify";
 // A run's scan, in words: whether it changed since it was recorded and, if so,
 // where. The page scans each run with the TypeScript verifier; the service
 // scans it with the Python one. The two are separate implementations of the
@@ -11,6 +12,8 @@ export interface ServiceScan {
   verifier: "python";
   result?: Scan;
   error?: string;
+  /** The run's TPM quote checked by the service, when the run has one. */
+  attestation?: AttestationResult | { error: string };
 }
 
 /** Whether the two scans of a run agree: the same verdict and the same findings. */

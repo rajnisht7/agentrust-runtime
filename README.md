@@ -795,13 +795,24 @@ waited for you, and the busiest tools.
   each token stands.
 - **Made-up runs:** each run says who started it: you (this machine's requester
   key), a requester you trust, or a key you have not trusted.
+- **Recorded on this machine's hardware:** `agentrust tpm enroll` makes an
+  attestation key in this machine's TPM (it never leaves it), checks it there,
+  and has you sign the enrollment with your passkey in the dashboard
+  (`--unsigned` to skip; `agentrust tpm enroll --server NAME` enrolls a
+  connected server's TPM, this machine running the check and signing it). Each
+  run is then quoted by the TPM as it starts: its banner says
+  "Hardware-attested", checked against the TPM maker's root certificate (Intel's
+  On-Die root is built in) by both verifiers, and notes a boot state changed
+  since enrollment. Needs tpm2-tools and access to `/dev/tpmrm0` (the `tss`
+  group); a watched agent may not open the TPM.
 - **Kept from the agent:** a watched agent may not read the requester or ledger
   keys, nor read or change any browser profile (`protected_refused`, hard); a
   controls.md line ``- allow path `~/.config/chromium/Agent/**`: reason`` lets
   it use one.
 
 What this cannot show: someone with full control of your account during a run
-can still change what no outside witness has seen yet. Check important runs with
+can still change what no outside witness has seen yet, and can use the TPM
+too: a quote shows the machine and its boot state, not who on it. Check important runs with
 `agentrust verify`, installed separately.
 
 ## Agents on a server

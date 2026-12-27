@@ -113,9 +113,11 @@ class AgentHost:
         keep_content: bool = True,
         delegate: Mapping[str, str] | None = None,
         ledger: Any = None,
+        attest: Any = None,
     ) -> None:
         """*delegate*, as for RecordedRun: the agents each child run may hand
-        tasks on to (three levels and more). *ledger*: this machine's run ledger,
+        tasks on to (three levels and more). *attest*: quotes each run's contract
+        with this machine's TPM, when it is enrolled. *ledger*: this machine's run ledger,
         each child run entered in it."""
         from ca2a_runtime.node import PeerNode
         from ca2a_runtime.policy import LocalPolicy
@@ -131,6 +133,7 @@ class AgentHost:
         self.runs_dir, self.model_upstream = runs_dir, model_upstream
         self.cmcp_config, self.keep_content = cmcp_config, keep_content
         self.ledger = ledger
+        self.attest = attest
         self.delegate = dict(delegate or {})
         self.node = PeerNode(LocalPolicy.of({capability(agent)}),
                              trusted_root_issuers=trusted_requesters)
@@ -173,7 +176,7 @@ class AgentHost:
                 runs_dir=self.runs_dir, model_upstream=self.model_upstream,
                 cmcp_config=self.cmcp_config, keep_content=self.keep_content,
                 task=task, name=name, command=[*self.command, task], parent=parent,
-                delegate=self.delegate, ledger=self.ledger)
+                delegate=self.delegate, ledger=self.ledger, attest=self.attest)
         except (RunError, ValueError) as exc:
             return 500, {"error": {"code": "RUN_NOT_STARTED", "message": str(exc)}}
         state = {"token": secrets.token_hex(32), "state": "running",

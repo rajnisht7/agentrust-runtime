@@ -276,7 +276,10 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
                            launch.state_dir(home).resolve() / "witnessed.json",
                            config / "timestamps.json", *kept]
     # The keys it may not even read: the requester's, and the ledger's.
-    assert watch.secrets == [config / "requester.pem", config / "ledger.pem"]
+    assert watch.secrets[:2] == [config / "requester.pem", config / "ledger.pem"]
+    # The TPM and the attestation key's blobs: with them it could quote any contract.
+    assert pathlib.Path("/dev/tpmrm0") in watch.secrets
+    assert config / "tpm" / "ak.priv" in watch.secrets
     # Nor use the dashboard's SSH connections to servers.
     assert watch.closed_paths == [str(launch.ssh_folder(home).resolve())]
 

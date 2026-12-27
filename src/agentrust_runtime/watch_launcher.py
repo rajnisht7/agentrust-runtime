@@ -330,7 +330,8 @@ class _Places:
     def path(self, path: str) -> str:
         name = os.path.basename(path)
         if any(path == g or _under(path, g) for g in (*self.guard, *self.secrets)):
-            return "controls"
+            # A protected device (the TPM) is a private place, not the run's controls.
+            return "private" if path.startswith("/dev/") else "controls"
         if any(_under(path, p) or path.startswith(p + ".") for p in self.own):
             return "agent"  # its files, and their siblings: ~/.claude.json.lock
         if (any(_under(path, p) for p in self.private) or name == ".env"

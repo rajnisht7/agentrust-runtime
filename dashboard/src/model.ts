@@ -3,11 +3,14 @@
 // trust: a recorded report is only compared with the one computed here.
 
 import { batchSummary } from "./machine";
+import { TPM_ROOTS } from "./roots";
 import {
   blockDigest,
   canonicalJson,
   runReport,
   scanContractedRun,
+  verifyAttestation,
+  type AttestationResult,
   SIGNAL_RULESET,
   type ContractedScanFinding,
   type RunReport,
@@ -23,6 +26,8 @@ export interface RunData {
   report: unknown;
   /** The incident list of an exported file, if any; compared, never trusted. */
   incidents?: unknown;
+  /** This machine's TPM quote over the run's contract, if it is enrolled. */
+  attestation?: unknown;
 }
 
 export interface Block {
@@ -121,6 +126,8 @@ export interface Verified {
   open: boolean;
   /** The run scanned here (TypeScript): where each failure is; null if it could not be. */
   scan: Scan | null;
+  /** The run's TPM quote checked here; null when the run has none. */
+  tpm: AttestationResult | null;
 }
 
 /** A run's scan: the verdict, and each failure where it is (trace-spec scanContractedRun). */
@@ -729,6 +736,10 @@ export async function verify(run: RunData): Promise<Verified> {
     open: !blocks.some((b) => b.kind === "run_end"),
     scan: await scanContractedRun(run.blocks, run.contract).then(
       (s) => s as Scan, () => null),
+    tpm: run.attestation == null ? null
+      : await verifyAttestation(run.attestation, run.contract as Record<string, unknown>, TPM_ROOTS)
+        .catch(() => ({ classification: "rejected", codes: ["schema_invalid"], enrolled_by: null,
+                        boot_state_changed: false }) as AttestationResult),
   };
 }
 

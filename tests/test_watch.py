@@ -662,3 +662,29 @@ def test_the_controls_may_allow_one_browser_profile(place, tmp_path):
     [allowed] = contract["controls"]["allow"]
     assert allowed["kind"] == "path" and allowed["commitment"].startswith("sha256:")
     assert result.report["verification"]["classification"] == "verified"
+
+
+TPM_AGENT = """
+    import os, pathlib
+    try:
+        os.close(os.open("/dev/tpmrm0", os.O_RDWR))
+        said = "tpm:ok"
+    except PermissionError:
+        said = "tpm:refused"
+    pathlib.Path("result.txt").write_text(said)
+"""
+
+
+@pytest.mark.skipif(not os.access("/dev/tpmrm0", os.R_OK | os.W_OK),
+                    reason="no TPM this user may open")
+def test_the_tpm_is_kept_from_the_agent(place, tmp_path):
+    """With the TPM a watched agent could load the attestation key and quote any
+    contract: opening it is refused, like a key's read."""
+    from agentrust_runtime import tpm
+
+    result = run_agent(TEMPLATE, Ed25519PrivateKey.generate(), _agent(tmp_path, TPM_AGENT),
+                       runs_dir=place["runs"], model_upstream="http://127.0.0.1:9",
+                       watch=Watch(place["work"], secrets=tpm.guarded(place["home"] / "config")))
+    assert (place["work"] / "result.txt").read_text() == "tpm:refused"
+    refused = [f["op"] for f in _signals(result)["protected_refused"]]
+    assert refused and set(refused) <= {"read", "write"}

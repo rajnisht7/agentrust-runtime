@@ -357,6 +357,7 @@ class RecordedRun:
         relaunch: Sequence[str] | None = None,
         own_rules: Sequence[str] = (),
         ledger: Ledger | None = None,
+        attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -529,6 +530,14 @@ class RecordedRun:
         self._entered_tips: dict[str, str] = {}
         self._next_checkpoint = time.monotonic() + LEDGER_EVERY
         self._enter("start", contract=contract_digest(self.contract))
+        # This machine's TPM quotes the contract (trace-spec docs/rfcs/tpm-attestation.md);
+        # one that cannot is noted, and the run goes on without it.
+        if attest is not None:
+            try:
+                _write(directory / TPM_ATTESTATION,
+                       json.dumps(attest(self.contract), indent=1) + "\n", 0o644)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.notes.append(f"the TPM did not attest this run: {exc}")
         for edge in self.edges.values():
             if edge.name not in ("wrapper", "watch"):  # the watch's chain is in this process
                 edge.settings = json.dumps({
@@ -910,6 +919,7 @@ def run_agent(
     relaunch: Sequence[str] | None = None,
     own_rules: Sequence[str] = (),
     ledger: Ledger | None = None,
+    attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -933,7 +943,8 @@ def run_agent(
                            task=task, name=name, command=command, delegate=delegate,
                            approvals=approvals, watch=watch, controls=controls,
                            continues=continues, restartable=restartable,
-                           relaunch=relaunch, own_rules=own_rules, ledger=ledger)
+                           relaunch=relaunch, own_rules=own_rules, ledger=ledger,
+                           attest=attest)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -1333,6 +1344,8 @@ MANIFEST_TRUST_ANCHOR = "agent-manifest-trust-anchor.json"
 CMCP_AUDIT = "cmcp-audit.db"
 CMCP_CLAIM = "cmcp-trace-claim.json"
 CMCP_AUDIT_BUNDLE = "cmcp-audit-bundle.json"
+#: The TPM's quote over the run's contract, when this machine's TPM is enrolled.
+TPM_ATTESTATION = "attestation.json"
 
 
 def _open_cmcp_session(directory: pathlib.Path) -> str | None:
@@ -1401,6 +1414,11 @@ def _assemble(
         blocks.extend(read_jsonl(path))
     report = run_report(blocks, contract)
     bundle = {"bundle": BUNDLE, "contract": contract, "blocks": blocks, "report": report}
+    try:
+        bundle["attestation"] = json.loads(
+            (directory / TPM_ATTESTATION).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass  # no TPM attested this run
     path = directory / "bundle.json"
     _write(path, json.dumps(bundle, indent=1) + "\n", 0o644)
     return path, report

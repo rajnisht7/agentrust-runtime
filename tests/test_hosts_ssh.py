@@ -37,6 +37,12 @@ pytestmark = pytest.mark.skipif(not (shutil.which("ssh") and os.path.exists(SSHD
 AGENTRUST = str(pathlib.Path(sys.executable).with_name("agentrust"))
 
 
+def tpm_unavailable() -> str | None:
+    from agentrust_runtime import tpm
+
+    return tpm.unavailable()
+
+
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -481,3 +487,35 @@ def test_machines_witness_each_others_run_ledgers(sides, monkeypatch) -> None:
             "rewritten")
     finally:
         stop()
+
+
+@pytest.mark.skipif(tpm_unavailable() is not None, reason="no usable TPM here")
+def test_a_server_tpm_is_enrolled_by_this_machine(sides) -> None:
+    """`agentrust tpm enroll --server`: the server makes its attestation key, this
+    machine runs the challenge against its EK and signs; a run's quote on the
+    server then verifies as enrolled by this machine's key."""
+    import base64
+
+    from agentrust_trace import tpm as attestation
+    from cryptography.hazmat.primitives import serialization
+
+    from agentrust_runtime import launch, tpm
+
+    assert _connect(sides).returncode == 0
+    done = subprocess.run([AGENTRUST, "tpm", "enroll", "--server", "srv"], env=sides["env"],
+                          capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 0, done.stderr
+    assert "srv's TPM is enrolled, signed by this machine" in done.stderr
+    server_config = sides["server"] / "config" / "agentrust"
+    kept = tpm.enrolled(server_config)
+    assert kept is not None and kept["by"]["kind"] == "machine"
+    laptop_key, _ = launch.requester_key(sides["laptop"] / "config" / "agentrust" / "requester.pem")
+    raw = laptop_key.public_key().public_bytes(serialization.Encoding.Raw,
+                                               serialization.PublicFormat.Raw)
+    assert base64.urlsafe_b64decode(kept["by"]["key"]["x"] + "=") == raw
+    contract = {"v": "a run on the server"}
+    checked = attestation.verify_attestation(tpm.quote(server_config, contract), contract,
+                                             attestation.known_roots())
+    assert checked == {"classification": "attested", "codes": [],
+                       "enrolled_by": {"kind": "machine", "key": kept["by"]["key"]},
+                       "boot_state_changed": False}

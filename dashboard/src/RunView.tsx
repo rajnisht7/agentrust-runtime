@@ -54,6 +54,8 @@ import {
   quietWords,
 } from "./model";
 import { ReplayBar } from "./Replay";
+import { tpmWords, type TpmWords } from "./hardware";
+import { listPasskeys, type Approver } from "./passkeys";
 import { useReplay } from "./replay";
 import { answersOf } from "./answers";
 import { figuresOf } from "./compare";
@@ -356,6 +358,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // does not wait (and the finished run's report has them all).
   const current = useMemo(() => (verified ? waitingAside(verified, asks) : null), [verified, asks]);
   const analysis = useMemo(() => (current ? view(current, hide) : null), [current, hide]);
+  // Your passkeys: whether a run's TPM was enrolled with one of yours.
+  const [approvers, setApprovers] = useState<Approver[]>([]);
+  useEffect(() => {
+    if (analysis?.tpm) void listPasskeys().then((found) => setApprovers(found ?? []));
+  }, [analysis?.tpm]);
   const byDigest = useMemo(() => new Map(analysis?.nodes.map((n) => [n.digest, n])), [analysis]);
   const blocks = useMemo(() => analysis?.nodes.map((n) => n.block) ?? [], [analysis]);
   // When the run started, by its first block's clock: the steps' time column.
@@ -576,7 +583,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
           </div>
         </div>
       </header>
-      <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"} />
+      <TrustBanner trust={analysis.trust} failed={analysis.status.state === "failed"}
+                   tpm={tpmWords(analysis.tpm, approvers, requesters)} />
       <RunBrief figures={brief} onGo={(go) => {
         if ("step" in go) {
           setSelected(go.step);
@@ -1101,7 +1109,7 @@ function edgeClaim(e: Trust["edges"][number]): string {
   return e.attestation.join(", then ") + (e.devMode ? " (development mode)" : "");
 }
 
-function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
+function TrustBanner({ trust, failed, tpm }: { trust: Trust; failed: boolean; tpm: TpmWords | null }) {
   const { headline, explain } = trustText(trust);
   const [why, setWhy] = useState(() => {
     try {
@@ -1125,7 +1133,13 @@ function TrustBanner({ trust, failed }: { trust: Trust; failed: boolean }) {
       className={`flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-200 px-3 py-1 text-xs dark:border-neutral-800 ${
         trust.notAttested ? "bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-100"
                           : "bg-neutral-50 text-neutral-800 dark:bg-neutral-900 dark:text-neutral-200"}`}>
-      <span className="font-semibold">{headline}</span>
+      {tpm ? (
+        <span data-testid="trust-tpm" data-state={tpm.state} title={tpm.detail}
+              className={`font-semibold ${tpm.state === "attested" ? "text-emerald-800 dark:text-emerald-300"
+                : "text-red-700 dark:text-red-400"}`}>
+          {tpm.headline} <span className="font-normal">({tpm.detail})</span>
+        </span>
+      ) : <span className="font-semibold">{headline}</span>}
       {trust.edges.map((e) => (
         <span key={e.edge} title="What this edge stated in its signed blocks (labelled asserted)">
           {e.edge}: <span className={e.attestation.length ? "" : "italic"}>{edgeClaim(e)}</span>
