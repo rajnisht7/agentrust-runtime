@@ -70,6 +70,23 @@ def test_an_actions_evidence_in_order_and_linked_to_its_steps(page: Any,
         steps.get_by_role("button").filter(has_text="weather.get: allow").nth(1).click()
         page.get_by_test_id("evidence-open").click()
         sync_api.expect(page.get_by_test_id("evidence-item")).to_have_count(3, timeout=20000)
+        # The run page's Evidence button: the run's actions in order, then one's evidence.
+        page.keyboard.press("Escape")
+        page.get_by_test_id("steps").get_by_role("button").filter(has_text="run started").click()
+        page.get_by_test_id("run-evidence-open").click()
+        picks = page.get_by_test_id("evidence-action-pick")
+        sync_api.expect(picks).to_have_count(2, timeout=20000)  # the two weather asks
+        sync_api.expect(picks.nth(1)).to_contain_text("sunny in Paris")  # its input, as asked
+        picks.nth(1).click()
+        sync_api.expect(page.get_by_test_id("evidence-item")).to_have_count(3)
+        page.get_by_test_id("evidence-back").click()
+        sync_api.expect(picks).to_have_count(2)
+        page.keyboard.press("Escape")
+        # With an action's step selected, it opens straight on that action.
+        steps.get_by_role("button").filter(has_text="asks for").nth(1).click()
+        page.get_by_test_id("run-evidence-open").click()
+        sync_api.expect(page.get_by_test_id("evidence-item")).to_have_count(3, timeout=20000)
+        page.get_by_test_id("evidence-item").nth(2).get_by_test_id("evidence-go").click()
         # In the list view too, an item opens its step there.
         page.get_by_test_id("evidence-item").nth(2).get_by_test_id("evidence-go").click()
         page.keyboard.press("Escape")

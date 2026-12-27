@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 
-import { NOTABLE_PLACES, type Evidence, type EvidenceItem } from "./actionEvidence";
+import { NOTABLE_PLACES, type Evidence, type EvidenceItem, type RunAction } from "./actionEvidence";
 import { useDismiss } from "./dismiss";
 
 const KIND_WORD: Record<EvidenceItem["kind"], string> = {
@@ -92,8 +92,14 @@ function Machine({ items, chosen, onGo }: { items: EvidenceItem[]; chosen: strin
 }
 
 /** The evidence for one action, in the order the agent worked, first on top. */
-export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false }: {
-  evidence: Evidence;
+export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false, actions, onPick, onBack }: {
+  /** The action's evidence; null: the list of the run's actions to choose from. */
+  evidence: Evidence | null;
+  /** The run's actions (the run page's Evidence button), and choosing one. */
+  actions?: readonly RunAction[];
+  onPick?: (action: RunAction) => void;
+  /** Back to the list of actions, when the panel was opened on it. */
+  onBack?: () => void;
   /** The run's kept content is still being read and checked. */
   reading?: boolean;
   /** The block shown now, to mark the item at it. */
@@ -103,12 +109,49 @@ export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false
 }) {
   const box = useRef<HTMLDivElement>(null);
   useDismiss(true, onClose, box);
+  if (evidence === null) {
+    return (
+      <aside ref={box} role="dialog" aria-label="Evidence" data-testid="evidence"
+             className="fixed bottom-0 right-0 top-0 z-40 flex w-[min(30rem,100vw)] flex-col border-l border-neutral-200 bg-white text-sm shadow-2xl dark:border-neutral-800 dark:bg-neutral-950">
+        <header className="border-b border-neutral-200 p-4 dark:border-neutral-800">
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-semibold">Evidence</h2>
+            <button type="button" onClick={onClose} className="ml-auto text-neutral-500 hover:text-neutral-900" aria-label="Close">✕</button>
+          </div>
+          <p className="mt-2 text-xs text-neutral-600 dark:text-neutral-400">
+            Each action the model asked for in this run, in order. Choose one to see what was in front of the model when it
+            asked for it.</p>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          {(actions ?? []).length === 0
+            ? <p className="text-xs text-neutral-500" data-testid="evidence-no-actions">The model asked for no action in this run.</p>
+            : (
+              <ol className="space-y-2" data-testid="evidence-actions">
+                {(actions ?? []).map((a, i) => (
+                  <li key={`${a.digest}:${a.index}`}>
+                    <button type="button" onClick={() => onPick?.(a)} data-testid="evidence-action-pick"
+                            className="w-full rounded-lg border border-neutral-200 px-3 py-2 text-left hover:border-violet-400 hover:bg-violet-50 dark:border-neutral-800 dark:hover:bg-violet-950/40">
+                      <span className="mr-2 text-xs tabular-nums text-neutral-500">{i + 1}.</span>
+                      <span className="font-medium">{a.tool}</span>
+                      {a.input !== null && (
+                        <span className="mt-0.5 block font-mono text-xs text-neutral-600 [overflow-wrap:anywhere] dark:text-neutral-400">
+                          {a.input.length > 160 ? `${a.input.slice(0, 160)}…` : a.input}</span>)}
+                    </button>
+                  </li>))}
+              </ol>)}
+        </div>
+      </aside>
+    );
+  }
   const fresh = evidence.items.filter((i) => i.fresh).length;
   return (
     <aside ref={box} role="dialog" aria-label="Evidence" data-testid="evidence"
            className="fixed bottom-0 right-0 top-0 z-40 flex w-[min(30rem,100vw)] flex-col border-l border-neutral-200 bg-white text-sm shadow-2xl dark:border-neutral-800 dark:bg-neutral-950">
       <header className="border-b border-neutral-200 p-4 dark:border-neutral-800">
         <div className="flex items-center gap-2">
+          {onBack && (
+            <button type="button" onClick={onBack} data-testid="evidence-back"
+                    className="text-xs text-violet-700 hover:text-violet-900 dark:text-violet-300">← All actions</button>)}
           <h2 className="text-base font-semibold">Evidence</h2>
           <button type="button" onClick={onClose} className="ml-auto text-neutral-500 hover:text-neutral-900" aria-label="Close">✕</button>
         </div>

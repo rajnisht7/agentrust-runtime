@@ -3,7 +3,7 @@ import { originOf, originWords, trustRequester, type Origin, type Requesters } f
 import { ScanReport } from "./ScanReport";
 import { WhatIf, type WhatIfResult } from "./WhatIf";
 import { EvidencePanel } from "./EvidencePanel";
-import { actionOf, evidenceFor } from "./actionEvidence";
+import { actionOf, actionsOf, evidenceFor } from "./actionEvidence";
 import { RerunMenu, StopButton } from "./RunControls";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
@@ -190,6 +190,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const marked = useMemo(() => new Set(whatIf?.hits.map((h) => h.block) ?? []), [whatIf]);
   // Evidence: the action it is for (a block, and the action's position for a model call).
   const [evidenceOf, setEvidenceOf] = useState<{ digest: string; index: number | null } | null>(null);
+  // Opened from the run's Evidence button: the list of its actions first.
+  const [evidenceList, setEvidenceList] = useState(false);
   // Who started the run: its requester key, against this user's own and trusted ones.
   const [requestersAt, setRequestersAt] = useState(0);
   const [requesters, setRequesters] = useState<Requesters | null>(null);
@@ -393,7 +395,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // Whether the kept content was read at least once (Evidence waits for it).
   const [contentTried, setContentTried] = useState(false);
   useEffect(() => {
-    if (!(details || machineOpen || scanOpen || evidenceOf) || !available) return;
+    if (!(details || machineOpen || scanOpen || evidenceOf || evidenceList) || !available) return;
     let current = true;
     const after = Object.entries(contentRead.current).map(([edge, n]) => `${edge}:${n}`).join(",");
     void fetch(`api/runs/${encodeURIComponent(run.name)}/content${after ? `?after=${encodeURIComponent(after)}` : ""}`)
@@ -410,7 +412,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
     return () => {
       current = false;
     };
-  }, [details, machineOpen, scanOpen, evidenceOf, available, run]);
+  }, [details, machineOpen, scanOpen, evidenceOf, evidenceList, available, run]);
   // What the agent did on the machine, when the run was watched.
   const machine = useMemo(() => (verified
     ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
@@ -579,6 +581,15 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                 title="What if: which steps of this run rules you are thinking of would have refused (a simulation)">
                 What if{whatIf ? ` (${whatIf.hits.length})` : ""}
               </HeaderButton>)}
+            <HeaderButton onClick={() => {
+              // The step selected now, if it is an action: straight to it; else the list of the run's actions.
+              const action = selected && analysis ? actionOf(analysis.nodes, selected, 0) : null;
+              setEvidenceList(true);
+              setEvidenceOf(action ? { digest: action.model.digest, index: action.index } : null);
+            }} testId="run-evidence-open" label="Evidence: what was in front of the model for each action"
+              title="Evidence: for each action, what was in front of the model when it asked for it">
+              Evidence
+            </HeaderButton>
             <HeaderButton onClick={() => setScanOpen(true)} testId="scan-open" label="Scan the run"
               title="Scan the run: whether anything in it changed since it was recorded, and where, by two separate verifiers">
               Scan
@@ -814,10 +825,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                                onRule={served ? setRulesOpen : undefined} />}
       {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
                                 onClose={() => setRulesOpen(null)} />}
-      {evidence && (
-        <EvidencePanel evidence={evidence} chosen={selected} onGo={setSelected}
+      {(evidence || (evidenceList && !evidenceOf)) && (
+        <EvidencePanel evidence={evidenceOf ? evidence : null} chosen={selected} onGo={setSelected}
                        reading={available && !contentTried}
-                       onClose={() => setEvidenceOf(null)} />)}
+                       actions={evidenceList && analysis ? actionsOf(analysis.nodes, kept.values) : undefined}
+                       onPick={(a) => setEvidenceOf({ digest: a.digest, index: a.index })}
+                       onBack={evidenceList ? () => setEvidenceOf(null) : undefined}
+                       onClose={() => { setEvidenceOf(null); setEvidenceList(false); }} />)}
       {whatIfOpen && (
         <WhatIf run={run.name} text={whatIfText} setText={setWhatIfText} result={whatIf} setResult={setWhatIf}
                 onOpenStep={setSelected} onClose={() => setWhatIfOpen(false)} />)}

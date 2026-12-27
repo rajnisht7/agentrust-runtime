@@ -309,3 +309,24 @@ export function evidenceFor(nodes: readonly Node[], kept: Kept, model: Node, ind
   }
   return { model: model.digest, index, tool: String(action.tool ?? ""), input: inputText, items, machine, notes };
 }
+
+/** One action of a run, for choosing which one's evidence to see. */
+export interface RunAction {
+  digest: string;
+  index: number;
+  tool: string;
+  input: string | null;
+  at: number;
+}
+
+/** Every action the model asked for in a run, in the order asked. */
+export function actionsOf(nodes: readonly Node[], kept: Kept): RunAction[] {
+  const out: RunAction[] = [];
+  for (const n of nodes) {
+    if (n.block.kind !== "model_call" || n.block.edge !== "model-gateway") continue;
+    const asked = (n.block.body as { requested_tools?: { tool?: unknown; args?: unknown }[] }).requested_tools ?? [];
+    asked.forEach((a, index) => out.push({ digest: n.digest, index, tool: String(a.tool ?? ""),
+                                           input: keptText(kept, a.args), at: n.block.t?.observed_at ?? 0 }));
+  }
+  return out.sort((a, b) => a.at - b.at || a.index - b.index);
+}
