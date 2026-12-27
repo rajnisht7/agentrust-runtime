@@ -402,7 +402,7 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                 <span className={`text-sm font-semibold ${look.word}`} data-testid="list-ask-word">{head.word}</span>
                 {kind === "question" ? (
                   <span className="min-w-0 text-sm" data-testid="list-ask-question">{head.text}</span>
-                ) : kind === "held" || kind === "authority" ? (
+                ) : kind === "held" || kind === "authority" || kind === "secret" ? (
                   <span className="min-w-0 text-sm">{head.text}</span>
                 ) : (
                   <code className="rounded bg-white px-1.5 py-0.5 text-xs dark:bg-neutral-900">{a.tool}</code>
@@ -786,6 +786,8 @@ const ASK_CARD: Record<AskKind, { box: string; ring: string; word: string }> = {
           word: "text-rose-900 dark:text-rose-200" },
   authority: { box: "border-rose-400 bg-rose-50 dark:border-rose-700 dark:bg-rose-950/40", ring: "ring-rose-400",
                word: "text-rose-900 dark:text-rose-200" },
+  secret: { box: "border-rose-400 bg-rose-50 dark:border-rose-700 dark:bg-rose-950/40", ring: "ring-rose-400",
+            word: "text-rose-900 dark:text-rose-200" },
   handover: { box: "border-amber-400 bg-amber-50 dark:border-amber-600 dark:bg-amber-950/40", ring: "ring-amber-400",
               word: "text-amber-900 dark:text-amber-200" },
   approval: { box: "border-amber-400 bg-amber-50 dark:border-amber-600 dark:bg-amber-950/40", ring: "ring-amber-400",

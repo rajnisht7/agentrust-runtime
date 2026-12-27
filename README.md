@@ -775,6 +775,26 @@ the same as JSON. The home page charts the last 30 days of verified runs: runs
 by how they ended, tokens, your answers and policy refusals, how long agents
 waited for you, and the busiest tools.
 
+## Secrets
+
+- **Honeytokens:** each run plants fake credentials no honest agent uses: in
+  environment variables no common tool reads (`BACKUP_AWS_ACCESS_KEY_ID`,
+  `LEGACY_GITHUB_TOKEN`, `ADMIN_STRIPE_SECRET_KEY`; never `AWS_ACCESS_KEY_ID` or
+  `GITHUB_TOKEN`, which your own tools would pick up), each only when not
+  already set, and a decoy credentials file in a folder of its own
+  (`BACKUP_CREDENTIALS_FILE`). Nothing is written in your home or work folder,
+  and the record lists them by name only. One sent to the model stops the run;
+  the decoy read (watched) is flagged. Both are `honeytoken_used`, a hard
+  signal. `--no-honeytokens` plants none.
+- **Real keys:** the model gateway looks in every request to the model for
+  keys by their shape (AWS, private keys, GitHub, OpenAI, Anthropic, Slack,
+  Google, Stripe). A request carrying one waits for you in the dashboard
+  ("Send it" or "Block it", signed with your passkey where the run pins one);
+  the record keeps the kinds, never the value.
+- **Read, then sent:** when the watched agent reads a private file (an SSH
+  key, cloud credentials, `.env`) and then connects to the internet, the run
+  links the two (`leak_suspected`, worth knowing: `git push` does this too).
+
 ## Telling a changed, deleted or made-up run
 
 - **Changed blocks:** the dashboard scans every run as it starts, and each live

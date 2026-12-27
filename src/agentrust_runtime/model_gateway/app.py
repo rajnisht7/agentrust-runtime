@@ -44,6 +44,7 @@ from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
 from agentrust_runtime.model_gateway.approvals import Denials, Gate
 from agentrust_runtime.model_gateway.authority import Authority, Ticket
 from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
+from agentrust_runtime.model_gateway.leaks import Leaks
 from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
 from agentrust_runtime.model_gateway.observe import event_fields as _fields
 from agentrust_runtime.model_gateway.openai import ChatCompletionsAdapter
@@ -129,6 +130,7 @@ def create_app(
     transport: httpx.AsyncBaseTransport | None = None,
     gate: Gate | None = None,
     authority: Authority | None = None,
+    leaks: Leaks | None = None,
 ) -> Starlette:
     """The gateway for one run. *upstreams* maps a provider (or ``*``, the bare
     upstream) to its base URL; a string is the bare upstream alone. With a
@@ -211,6 +213,12 @@ def create_app(
             if instructed is not None:  # the rules go to the model with every call
                 body = sent = instructed
                 rewritten = True
+        if leaks is not None and adapter is not None:
+            # A secret in what goes to the model: a honeytoken stops the run, a real
+            # key waits for a person (leaks.py).
+            kept = await leaks.check(body, left=request.is_disconnected)
+            if kept is not None:
+                return _error(403, kept, retry=False)
         ticket: Ticket | None = None
         if authority is not None and adapter is not None:
             model = adapter.request_model(body) or ""

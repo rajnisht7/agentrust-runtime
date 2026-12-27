@@ -449,6 +449,8 @@ class Options:
     watch: bool = True
     open_browser: bool = True
     keep_content: bool = True
+    #: Plant fake credentials the gateway and the watch look for (--no-honeytokens).
+    honeytokens: bool = True
     name: str | None = None
     task: str | None = None
     #: Started by a shim (`agentrust track`): inside a recorded run, the real
@@ -465,6 +467,7 @@ class Options:
                                      ("--no-watch", not self.watch),
                                      ("--no-open", not self.open_browser),
                                      ("--no-content", not self.keep_content),
+                                     ("--no-honeytokens", not self.honeytokens),
                                      ("--lock-rules", self.lock_rules)) if on]
         for flag, value in (("--name", self.name), ("--task", self.task)):
             if value is not None:
@@ -474,8 +477,9 @@ class Options:
         return out
 
 
-USAGE = """usage: agentrust [--approvals] [--no-watch] [--no-open] [--no-content] [--name NAME]
-                 [--task TEXT] [--rule RULE]... [--lock-rules] <agent> [the agent's own arguments]
+USAGE = """usage: agentrust [--approvals] [--no-watch] [--no-open] [--no-content] [--no-honeytokens]
+                 [--name NAME] [--task TEXT] [--rule RULE]... [--lock-rules]
+                 <agent> [the agent's own arguments]
 
 Record an agent as one run, with the dashboard open on it, watching what it does
 on this machine (Linux; --no-watch to leave that out). Known agents: {known}.
@@ -507,6 +511,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, list[str]]:
             options.open_browser = False
         elif word == "--no-content":
             options.keep_content = False
+        elif word == "--no-honeytokens":
+            options.honeytokens = False
         elif word == "--lock-rules":
             options.lock_rules = True
         elif word == "--from-shim":
@@ -673,7 +679,7 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 watch=new_watch(),
                 controls=controls_file.with_run(rules, added) or None, continues=continues,
                 restartable=True, relaunch=list(argv), own_rules=added, ledger=book,
-                attest=tpm.attester(config_dir(environ)))
+                attest=tpm.attester(config_dir(environ)), honeytokens=options.honeytokens)
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP

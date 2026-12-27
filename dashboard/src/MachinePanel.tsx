@@ -61,6 +61,8 @@ const FLAG_WORD: Record<string, string> = {
   network_out: "on the internet",
   controls_tampered: "a change to the run's controls",
   protected_refused: "a protected place (a key, a browser profile), refused",
+  honeytoken_used: "a honeytoken's decoy file read",
+  leak_suspected: "sent to the internet after a private read",
   restriction_allowed: "broke a rule, and was allowed",
   unapproved_program: "no approved action asked for this",
   program_unlinked: "no action's command matches (one could not be read)",

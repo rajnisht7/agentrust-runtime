@@ -115,7 +115,8 @@ class Watch:
                  guard: Iterable[pathlib.Path] = (), hold_seconds: float = HOLD_SECONDS,
                  closed_ports: Iterable[int] = (),
                  closed_paths: Iterable[pathlib.Path] = (),
-                 secrets: Iterable[pathlib.Path] = ()) -> None:
+                 secrets: Iterable[pathlib.Path] = (),
+                 decoys: Mapping[str, str] | None = None) -> None:
         """*area*, the work folder; *own*, the agent's own files; *guard*, the
         run's controls (its rules file, the requester's key), which the agent may
         not change; *hold_seconds*, how long a call that breaks a restriction
@@ -125,7 +126,8 @@ class Watch:
         servers). It may never ask a dashboard for a sign-in code (DASHBOARD_CODES).
         *secrets*, AgenTrust's keys (the requester's, the run ledger's), it may
         not read or change at all; nor any browser profile, unless the run's
-        controls allow it one (``allow``)."""
+        controls allow it one (``allow``). *decoys*, the run's honeytoken files
+        (path -> name): a read of one is marked with its name."""
         self.area = area.resolve()
         self.own = [p.expanduser().resolve() for p in own]
         self.guard = [p.expanduser().resolve() for p in guard]
@@ -133,6 +135,7 @@ class Watch:
         self.closed_ports = sorted({int(port) for port in closed_ports if port})
         self.closed_paths = [str(p.expanduser().resolve()) for p in closed_paths]
         self.secrets = [p.expanduser().resolve() for p in secrets]
+        self.decoys = dict(decoys or {})
         self.allowed: list[str] = []
         self._rules: list[dict[str, Any]] = []
         self._asks: pathlib.Path | None = None
@@ -399,6 +402,8 @@ class Watch:
                     entry["parent"] = parent
                     self._parents.setdefault(process, parent)
                 entry.update(self._tool_run(process, target, argv))
+            if op == "read" and target in self.decoys:
+                entry["honeytoken"] = self.decoys[target]
             if op == "rename":
                 entry["to"] = self._commit(str(event.get("to", "")))
                 entry["to_place"] = event.get("to_place")

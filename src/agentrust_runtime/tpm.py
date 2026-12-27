@@ -11,6 +11,8 @@ Kept in ``<config>/tpm/``: ``ak.pub``, ``ak.priv``, ``enrollment.json``, and
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -55,16 +58,44 @@ def unavailable() -> str | None:
     return None
 
 
-def _tool(*argv: str, cwd: pathlib.Path) -> str:
+@contextlib.contextmanager
+def _exclusive() -> Iterator[None]:
+    """The TPM to this process alone, while a sequence of its commands runs: a
+    firmware TPM holds few objects and sessions at once, so two runs starting
+    together would make each other's commands fail. One lock for every
+    AgenTrust process of this user."""
+    path = pathlib.Path(tempfile.gettempdir()) / f"agentrust-tpm-{os.getuid()}.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT,
-                              check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise TpmError(f"{argv[0]}: {exc}") from exc
-    if done.returncode != 0:
-        last = (done.stderr.strip().splitlines() or ["failed"])[-1]
-        raise TpmError(f"{argv[0]}: {last}")
-    return done.stdout
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+#: TPM response codes that mean "busy now, ask again" (TPM 2.0 part 2, 6.6.3):
+#: TPM_RC_RETRY, TPM_RC_YIELDED, TPM_RC_CANCELED, TPM_RC_TESTING, TPM_RC_NV_RATE.
+_TRY_AGAIN = ("0x922", "0x908", "0x909", "0x90a", "0x920")
+
+
+def _tool(*argv: str, cwd: pathlib.Path) -> str:
+    for attempt in range(4):
+        try:
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                                  timeout=TIMEOUT, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TpmError(f"{argv[0]}: {exc}") from exc
+        if done.returncode == 0:
+            return done.stdout
+        said = done.stderr.lower()
+        if attempt < 3 and any(code in said for code in _TRY_AGAIN):
+            time.sleep(0.25 * (attempt + 1))  # the TPM asked to be asked again
+            continue
+        lines = done.stderr.strip().splitlines() or ["failed"]
+        # The TPM's own answer (an ERROR line with its response code), when it gave one.
+        coded = next((ln for ln in lines if "0x" in ln and "rc" in ln.lower()), None)
+        raise TpmError(f"{argv[0]}: {coded or lines[-1]}")
+    raise TpmError(f"{argv[0]}: the TPM stayed busy")
 
 
 def _flush(cwd: pathlib.Path) -> None:
@@ -193,7 +224,7 @@ def prepare(config: pathlib.Path, roots: list[str] | None = None) -> dict[str, A
         raise TpmError(why)
     roots = roots if roots is not None else attestation.known_roots()
     here = folder(config)
-    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work:
+    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work, _exclusive():
         cwd = pathlib.Path(work)
         try:
             _ek(cwd)
@@ -276,7 +307,7 @@ def quote(config: pathlib.Path, contract: dict[str, Any]) -> dict[str, Any]:
         raise TpmError(why)
     here = folder(config)
     binding = attestation.attestation_binding(contract)
-    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work:
+    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work, _exclusive():
         cwd = pathlib.Path(work)
         shutil.copy(here / "ak.pub", cwd / "ak.pub")
         shutil.copy(here / "ak.priv", cwd / "ak.priv")
@@ -365,7 +396,7 @@ def activate(config: pathlib.Path, blob: bytes) -> bytes:
     if pending(config) is None:
         raise TpmError("no enrollment is waiting")
     here = folder(config)
-    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work:
+    with tempfile.TemporaryDirectory(prefix="agentrust-tpm-") as work, _exclusive():
         cwd = pathlib.Path(work)
         shutil.copy(here / "ak.pub", cwd / "ak.pub")
         shutil.copy(here / "ak.priv", cwd / "ak.priv")

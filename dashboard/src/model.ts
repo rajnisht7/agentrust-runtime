@@ -2,6 +2,7 @@
 // contract with the pinned verifier. Nothing the service says is taken on
 // trust: a recorded report is only compared with the one computed here.
 
+import { secretWords } from "./asks";
 import { batchSummary } from "./machine";
 import { TPM_ROOTS } from "./roots";
 import {
@@ -912,6 +913,8 @@ export function describe(block: Block, run?: readonly Block[]): string {
       return ruleLabel(body);
     case "input":
       return inputLabel(body);
+    case "secret":
+      return secretLabel(body);
     case "delegation_result":
       return `delegated run ended: ${str(body.outcome)}`;
     case "heartbeat":
@@ -1031,4 +1034,17 @@ export function authorityLabel(body: Record<string, unknown>): string {
   const who = body.by === "timeout" ? "no answer in time" : body.by === "shutdown" ? "the use was gone"
     : "person";
   return `${said[String(body.change)] ?? String(body.change)}: ${named} (${who})`;
+}
+
+/** A secret the model gateway found, in words (the kinds only: never a value). */
+export function secretLabel(body: Record<string, unknown>): string {
+  const kinds = Array.isArray(body.kinds) ? body.kinds.map(String) : [];
+  const where = body.in === "response" ? "the model's reply" : "a request to the model";
+  if (typeof body.honeytoken === "string") {
+    return `honeytoken ${body.honeytoken} in ${where}: the run was stopped`;
+  }
+  const what = secretWords(kinds.length ? kinds : ["a secret"]);
+  const who = body.approver === "timeout" ? "no answer in time" : body.approver === "shutdown"
+    ? "run ended first" : "person";
+  return `${what} in ${where}: ${body.decision === "approved" ? "sent" : "blocked"} (${who})`;
 }

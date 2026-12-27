@@ -64,6 +64,12 @@ line, only ever appended to:
 - ``{"held_target": id, "commitment"}``: beside a call the watch held (an ask
   with ``"edge": "watch"``), in a run that pins a person's passkeys, the
   commitment the record makes to its target, which the person's answer signs.
+- ``{"ask": id, "edge", "secret": {"in", "kinds", "content"}, "until"}``: the
+  model gateway holds a request to the model that carries a real secret of
+  those *kinds* (the values are not written anywhere); ``content`` is the
+  record's commitment to the request, which a person's signed answer covers.
+  Answered ``{"answer": id, "allow": bool}``, signed with ``"nonce"`` and
+  ``"passkey"`` where the run pins approvers.
 - ``{"ask": id, "edge", "authority": {"kind", "name"}, "until"}``: the agent
   needs what was revoked; the edge holds that use. Answered ``{"answer": id,
   "allow": bool}``, with ``"restore": true`` to give it back for the rest of
@@ -222,9 +228,10 @@ def answer(path: pathlib.Path, ask: str, allow: bool, remember: str | None = Non
     if input is not None and (not allow or not question):
         raise ValueError("an input answers a question the agent or a tool asked, allowing it")
     if nonce is not None and (passkey is None or not (
-            "authority" in open_[ask] or open_[ask].get("edge") == "watch" or question)):
+            "authority" in open_[ask] or open_[ask].get("edge") == "watch" or question
+            or "secret" in open_[ask])):
         raise ValueError("a nonce goes with a signed answer to a held use of what was revoked, "
-                         "to a call the watch held, or to a question")
+                         "to a call the watch held, to a question, or to a held secret")
     if passkey is not None:
         entry["passkey"] = _passkey(passkey)
     if nonce is not None:

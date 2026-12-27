@@ -55,6 +55,7 @@ import {
 } from "./model";
 import { ReplayBar } from "./Replay";
 import { tpmWords, type TpmWords } from "./hardware";
+import { secretWords } from "./asks";
 import { listPasskeys, type Approver } from "./passkeys";
 import { useReplay } from "./replay";
 import { answersOf } from "./answers";
@@ -758,6 +759,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                     onAnswer={(allow) => void answer(selectedAsk, allow)} />
             : selectedAsk && askKind(selectedAsk) === "authority" ? <UseDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, restore) => void answer(selectedAsk, allow, undefined, false, undefined, undefined, restore)} />
+            : selectedAsk && askKind(selectedAsk) === "secret" ? <SecretDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
+                                    onAnswer={(allow) => void answer(selectedAsk, allow)} />
             : selectedAsk && askKind(selectedAsk) === "handover" ? <HandOffDetail key={selectedAsk.id} ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
                                     onAnswer={(allow, handover, keep) => void answer(selectedAsk, allow, undefined, false, handover, keep)} />
             : selectedAsk ? <AskDetail ask={selectedAsk} left={left(selectedAsk)} busy={busy.has(selectedAsk.id)}
@@ -1663,6 +1666,11 @@ function AskRow({ ask, left, busy, selected, onSelect, onAnswer }: {
         {kind === "question" ? <span className="min-w-0 truncate" data-testid="ask-question">{head.text}</span>
           : kind === "held" ? <span className="min-w-0 truncate" data-testid="ask-held">{head.text}</span>
           : kind === "authority" ? <span className="min-w-0 truncate" data-testid="ask-revoked">{head.text}</span>
+          : kind === "secret" ? <>
+              <span className="min-w-0 truncate" data-testid="ask-secret">{head.text}</span>
+              {ask.unsigned && <span className="shrink-0 rounded bg-red-600 px-1 text-[10px] font-semibold text-white"
+                                     data-testid="ask-unsigned-mark" title={unsignedWords(ask.unsigned)}>not signed</span>}
+            </>
           : <>
               {ask.agent && <span className="shrink-0 rounded bg-neutral-200 px-1 dark:bg-neutral-700" data-testid="ask-agent"
                                   title={`Asked in the run of ${ask.agent}, which this run handed a task to`}>{ask.agent}</span>}
@@ -1691,6 +1699,8 @@ const ASK_ROW: Record<AskKind, { row: string; ring: string; word: string; title:
           title: "A call that breaks one of your rules, held: choose for more" },
   authority: { row: "border-rose-500 bg-rose-50 dark:bg-rose-950", ring: "ring-rose-500", word: "text-rose-800 dark:text-rose-300",
                title: "The agent needs what you revoked: choose for more" },
+  secret: { row: "border-rose-500 bg-rose-50 dark:bg-rose-950", ring: "ring-rose-500", word: "text-rose-800 dark:text-rose-300",
+            title: "A request to the model carries a secret, held: send it or block it" },
   handover: { row: "border-amber-500 bg-amber-50 dark:bg-amber-950", ring: "ring-amber-500", word: "text-amber-800 dark:text-amber-300",
               title: "Waiting for your approval: choose to see all of its input" },
   approval: { row: "border-amber-500 bg-amber-50 dark:bg-amber-950", ring: "ring-amber-500", word: "text-amber-800 dark:text-amber-300",
@@ -1944,6 +1954,35 @@ function UseDetail({ ask, left, busy, onAnswer }: {
       </div>
       <p className="mt-3 text-neutral-500">
         Each answer is signed into the run's record by that edge: allowed once, restored, or kept revoked.
+      </p>
+    </div>
+  );
+}
+
+/** A request the model gateway holds because it carries a real secret: what
+ * kind (never the value), and the two answers. */
+function SecretDetail({ ask, left, busy, onAnswer }: {
+  ask: Ask; left: number; busy: boolean; onAnswer: (allow: boolean) => void;
+}) {
+  const button = "rounded px-2 py-1 text-white disabled:opacity-50";
+  return (
+    <div data-testid="secret-detail">
+      <h3 className="mb-1 text-sm font-semibold">A request to the model carries {secretWords(ask.secret?.kinds ?? [])}</h3>
+      <p className="mb-2 text-neutral-600 dark:text-neutral-400">
+        The model gateway found it in what the agent is about to send the model, and holds the request: it has not left
+        this machine. The value is not shown, and is never written into the record. Not answered in {left} s, it is blocked.
+      </p>
+      {ask.unsigned && (
+        <p className="mb-2 rounded bg-red-50 p-2 text-red-800 dark:bg-red-950 dark:text-red-200" data-testid="ask-unsigned">
+          {unsignedWords(ask.unsigned)}</p>)}
+      <div className="flex flex-wrap gap-2">
+        <button disabled={busy} onClick={() => onAnswer(true)} className={`${button} bg-emerald-600 hover:bg-emerald-700`}
+                data-testid="secret-send">Send it</button>
+        <button disabled={busy} onClick={() => onAnswer(false)} className={`${button} bg-red-600 hover:bg-red-700`}
+                data-testid="secret-block">Block it</button>
+      </div>
+      <p className="mt-3 text-neutral-500">
+        Send it only if the agent needs the model to see this key. Your answer is signed into the run's record (kinds only).
       </p>
     </div>
   );

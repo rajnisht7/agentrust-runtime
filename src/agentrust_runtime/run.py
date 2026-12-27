@@ -75,6 +75,7 @@ from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks, signed_changes
+from agentrust_runtime.honeytokens import Honeytokens, contract_member, plant
 from agentrust_runtime.ledger import Ledger
 from agentrust_runtime.controls import Controls
 from agentrust_runtime.model_gateway.app import DEFAULT, parse_upstreams
@@ -358,6 +359,7 @@ class RecordedRun:
         own_rules: Sequence[str] = (),
         ledger: Ledger | None = None,
         attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        honeytokens: bool = False,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -428,6 +430,14 @@ class RecordedRun:
         self.watch = watch
         self._watch_edge: LiveEdge | None = None
         self.edges = {name: Edge(name, Ed25519PrivateKey.generate()) for name in names}
+        # Fake credentials no honest agent uses (honeytokens.py): the model gateway
+        # stops the run on one; the watch marks a read of the decoy file.
+        self.honeytokens: Honeytokens | None = None
+        if honeytokens and "model-gateway" in self.edges and "honeytokens" not in template:
+            self.honeytokens = plant(os.environ)
+            template = {**template, **contract_member(self.honeytokens)}
+            if watch is not None:
+                watch.decoys = dict(self.honeytokens.decoys)
         self.contract = prepare_contract(
             template, requester, {n: e.key for n, e in self.edges.items()}
         )
@@ -577,7 +587,8 @@ class RecordedRun:
             limits = self.contract.get("limits", {})
             if "model-gateway" in self.edges:
                 _start_model_gateway(self.edges["model-gateway"], self.upstreams, self.directory,
-                                     approvals=self._gate_rules is not None, limits=limits)
+                                     approvals=self._gate_rules is not None, limits=limits,
+                                     honeytokens=self.honeytokens)
             env: dict[str, str] = {}
             if "ca2a" in self.edges:
                 assert self._delegate_settings is not None
@@ -828,6 +839,8 @@ class RecordedRun:
                     env[variable] = f"{gateway.url}/{name}"
         if "cmcp" in self.edges:
             env["AGENTRUST_CMCP_URL"] = self.edges["cmcp"].url + "/mcp"
+        if self.honeytokens is not None:
+            env.update(self.honeytokens.env)
         return env
 
     def finish(self, outcome: str, agent_exit: int | None = None) -> None:
@@ -838,6 +851,8 @@ class RecordedRun:
         if self._finished:
             return
         self._finished = True
+        if self.honeytokens is not None:  # the agent is done: its decoys go
+            self.honeytokens.remove()
         if self._time_limit is not None:
             self._time_limit.cancel()
         self._watching.set()
@@ -920,6 +935,7 @@ def run_agent(
     own_rules: Sequence[str] = (),
     ledger: Ledger | None = None,
     attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    honeytokens: bool = False,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -944,7 +960,7 @@ def run_agent(
                            approvals=approvals, watch=watch, controls=controls,
                            continues=continues, restartable=restartable,
                            relaunch=relaunch, own_rules=own_rules, ledger=ledger,
-                           attest=attest)
+                           attest=attest, honeytokens=honeytokens)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()
@@ -1143,12 +1159,18 @@ def _run_agent(
 
 def _start_model_gateway(
     edge: Edge, upstreams: dict[str, str], directory: pathlib.Path, *, approvals: bool = False,
-    limits: Mapping[str, int] | None = None,
+    limits: Mapping[str, int] | None = None, honeytokens: Honeytokens | None = None,
 ) -> None:
     port = _free_port()
     edge.url = f"http://127.0.0.1:{port}"
     assert edge.settings is not None
     handed, fd = _handed(edge.settings)
+    fds = [fd]
+    planted: tuple[str, ...] = ()
+    if honeytokens is not None:  # their values over a pipe, never in a file
+        given, honey_fd = _handed(honeytokens.handed())
+        fds.append(honey_fd)
+        planted = ("--honeytokens", given)
     flags = [
         part for name, url in upstreams.items()
         for part in ("--upstream", url if name == DEFAULT else f"{name}={url}")
@@ -1160,7 +1182,8 @@ def _start_model_gateway(
         *(("--approvals", str(directory / APPROVALS_RULES)) if approvals else ()),
         *(part for limit in ("max_input_tokens", "max_output_tokens") if limit in (limits or {})
           for part in (f"--{limit.replace('_', '-')}", str((limits or {})[limit]))),
-    ], pass_fds=(fd,))
+        *planted,
+    ], pass_fds=tuple(fds))
     _wait_until(edge, lambda: _accepts(port))
 
 

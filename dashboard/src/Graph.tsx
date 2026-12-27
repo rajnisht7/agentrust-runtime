@@ -775,9 +775,10 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
 /** An ask's colour in the graph, by its kind (as in the list view). */
 const ASK_WORD: Record<AskKind, string> = {
   question: "text-sky-700 dark:text-sky-400", held: "text-rose-700 dark:text-rose-400",
-  authority: "text-rose-700 dark:text-rose-400", handover: "text-amber-700 dark:text-amber-400",
-  approval: "text-amber-700 dark:text-amber-400",
+  authority: "text-rose-700 dark:text-rose-400", secret: "text-rose-700 dark:text-rose-400",
+  handover: "text-amber-700 dark:text-amber-400", approval: "text-amber-700 dark:text-amber-400",
 };
 const ASK_BORDER: Record<AskKind, string> = {
-  question: "#0ea5e9", held: "#f43f5e", authority: "#f43f5e", handover: "#f59e0b", approval: "#f59e0b",
+  question: "#0ea5e9", held: "#f43f5e", authority: "#f43f5e", secret: "#f43f5e", handover: "#f59e0b",
+  approval: "#f59e0b",
 };

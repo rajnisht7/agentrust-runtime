@@ -9,6 +9,7 @@
 // Nothing is guessed: content that was not kept, or does not match, is shown
 // as not kept.
 
+import { secretWords } from "./asks";
 import { approverWords } from "./asks";
 import { ruleWords, type RuleView } from "./rules";
 import { howEnded, inputLabel, ruleLabel, type Block } from "./model";
@@ -550,6 +551,19 @@ export function lines(digest: string, block: Block, ctx: Context, full = false):
       });
       if (body.action === "accept") kept("your answer", body.answer, (b) => text(b));
       signed("the tool was told", String(body.action));
+      if (typeof body.signed === "object") signed("signed", "with your passkey (checked with the run's signals)");
+      break;
+    }
+    case "secret": {
+      // What the model gateway found: the kinds only; the values were never written down.
+      signed("in", body.in === "response" ? "the model's reply" : "a request to the model");
+      signed("what", secretWords(Array.isArray(body.kinds) ? body.kinds.map(String) : []));
+      if (typeof body.honeytoken === "string") {
+        signed("honeytoken", `${body.honeytoken}: planted for this run; the run was stopped`);
+      } else {
+        signed("decision", body.decision === "approved" ? "sent" : "blocked");
+        signed("by", String(body.approver));
+      }
       if (typeof body.signed === "object") signed("signed", "with your passkey (checked with the run's signals)");
       break;
     }

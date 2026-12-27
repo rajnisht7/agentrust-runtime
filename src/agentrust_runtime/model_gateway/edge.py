@@ -277,6 +277,27 @@ class ModelEdge:
                                   provenance={"/body/name": "derived"} if hashed else None)
         return block_digest(block), block["seq"]
 
+    def content(self, raw: bytes) -> str:
+        """The run's commitment to a request or reply, as a model call makes it."""
+        return self._commit.bytes(raw)
+
+    @staticmethod
+    def secret_body(where: str, kinds: list[str], content: str, decision: str, approver: str,
+                    *, honeytoken: str | None = None,
+                    signature: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """The body of a ``secret`` block (*signature*: the person's ``nonce``
+        and ``signed``, docs/rfcs/signed-answers.md)."""
+        body: dict[str, Any] = {"in": where, "kinds": list(kinds), "content": content,
+                                "decision": decision, "approver": approver}
+        if honeytoken is not None:
+            body["honeytoken"] = honeytoken
+        body.update(signature or {})
+        return body
+
+    def secret(self, body: Mapping[str, Any]) -> str:
+        """Sign a secret found in a request or reply (a ``secret`` block). Returns its digest."""
+        return block_digest(self._live.append("secret", dict(body)))
+
     @staticmethod
     def choice_body(alternatives: str, approver: str, index: int | None) -> dict[str, Any]:
         """The body of the path_choice answering *alternatives*, as ``choose``

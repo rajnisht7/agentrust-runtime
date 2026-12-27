@@ -10,6 +10,7 @@ then point the agent at it, for Claude Code with ANTHROPIC_BASE_URL.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import sys
 
@@ -18,6 +19,7 @@ from agentrust_trace.edge import load_run_file
 
 from agentrust_runtime.model_gateway.app import create_app, parse_upstreams
 from agentrust_runtime.model_gateway.approvals import Gate, Rules
+from agentrust_runtime.model_gateway.leaks import Leaks
 from agentrust_runtime.model_gateway.authority import Authority
 from agentrust_runtime.model_gateway.edge import ModelEdge
 
@@ -43,6 +45,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{limit}", type=int, metavar="N",
                             help=f"the contract's {limit.replace('-', '_')}: once the model "
                                  "calls used that many, no more go ahead and the run is stopped")
+    parser.add_argument("--honeytokens", type=pathlib.Path,
+                        help="the run's honeytokens, JSON {name: value} (the wrapper hands "
+                             "them over a pipe): a request carrying one stops the run")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8600)
     args = parser.parse_args(argv)
@@ -81,7 +86,20 @@ def main(argv: list[str] | None = None) -> int:
             gate = Gate(rules, args.asks, edge, authority=authority)
             if rules.instructions:
                 edge.instruct(rules.instructions)
-    uvicorn.run(create_app(edge, upstreams, gate=gate, authority=authority),
+    leaks = None
+    if authority is not None:
+        try:
+            planted = (json.loads(args.honeytokens.read_text(encoding="utf-8"))
+                       if args.honeytokens is not None else {})
+            if not isinstance(planted, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in planted.items()):
+                raise ValueError("honeytokens must be a JSON object of names to values")
+        except (OSError, ValueError) as exc:
+            print(f"agentrust-model-gateway: cannot read the honeytokens: {exc}", file=sys.stderr)
+            return 2
+        leaks = Leaks(args.asks, edge, planted, authority.ask_stop,
+                      approvers=rules.approvers if rules is not None else ())
+    uvicorn.run(create_app(edge, upstreams, gate=gate, authority=authority, leaks=leaks),
                 host=args.host, port=args.port)
     return 0
 

@@ -90,6 +90,22 @@ export interface Ask {
   fields?: QuestionField[];
   /** A tool's question through cMCP: its MCP form schema. */
   schema?: { properties?: unknown; required?: unknown };
+  /** A request to the model the gateway holds: it carries a real secret of
+   * these kinds (never the value); content, the commitment an answer signs. */
+  secret?: { in: string; kinds: string[]; content: string };
+}
+
+/** Each kind of secret the model gateway finds, in words. */
+export const SECRET_WORDS: Record<string, string> = {
+  honeytoken: "a planted honeytoken", aws_access_key: "an AWS access key", private_key: "a private key",
+  github_token: "a GitHub token", openai_key: "an OpenAI key", anthropic_key: "an Anthropic key",
+  slack_token: "a Slack token", google_api_key: "a Google API key", stripe_key: "a Stripe key",
+};
+
+/** The kinds of a secret, in words: "an AWS access key and a private key". */
+export function secretWords(kinds: readonly string[]): string {
+  const said = kinds.map((k) => SECRET_WORDS[k] ?? k.replace(/_/g, " "));
+  return said.length > 1 ? `${said.slice(0, -1).join(", ")} and ${said[said.length - 1]}` : (said[0] ?? "");
 }
 
 /** What a person may revoke during a run (agentrust_runtime.asks.AUTHORITY). */
@@ -244,12 +260,13 @@ export async function recordedName(name: string): Promise<string> {
 
 /** What an ask is, decided once here for every place that shows it (the steps,
  * the graph, the list view, the home page): each kind is answered differently. */
-export type AskKind = "question" | "held" | "authority" | "handover" | "approval";
+export type AskKind = "question" | "held" | "authority" | "secret" | "handover" | "approval";
 
 export function askKind(a: Ask): AskKind {
   if (a.question !== undefined) return "question";  // answered with a form, not allowed
   if (a.held) return "held";                         // a call the watch holds
   if (a.authority) return "authority";               // a use of what was revoked
+  if (a.secret) return "secret";                     // a request carrying a real secret
   if (a.handover) return "handover";                 // a hand-off to another agent
   return "approval";                                 // an action the model asked for
 }
@@ -260,6 +277,7 @@ export function askHeading(a: Ask): { word: string; text: string } {
     case "question": return { word: a.schema ? `${a.tool} asks:` : "The agent asks:", text: a.question ?? "" };
     case "held": return { word: "Held:", text: `${a.held?.op ?? ""} ${a.held?.target ?? ""}`.trim() };
     case "authority": return { word: "Revoked:", text: `needs ${revokedWords(a.authority as { kind: string; name: string })}` };
+    case "secret": return { word: "Secret:", text: `a request to the model carries ${secretWords(a.secret?.kinds ?? [])}` };
     case "handover": return { word: "Hand off?", text: a.tool };
     case "approval": return { word: "Approve?", text: a.tool };
   }
@@ -290,6 +308,13 @@ export function askActions(a: Ask): AskAction[] {
         { id: "allow-once", label: "Allow once", title: "Let this one use through; it stays revoked", tone: "allow", send: { allow: true } },
         { id: "restore", label: "Restore", title: "Give it back for the rest of the run", tone: "strong", send: { allow: true, restore: true } },
         { id: "keep", label: "Keep revoked", title: "Refuse this use; it stays revoked", tone: "deny", send: { allow: false } },
+      ];
+    case "secret":
+      return [
+        { id: "allow", label: "Send it", title: "Let the request go to the model with the secret in it", tone: "allow",
+          send: { allow: true } },
+        { id: "deny", label: "Block it", title: "Do not send it; the agent is told the request was refused", tone: "deny",
+          send: { allow: false } },
       ];
     case "handover":
       return [
@@ -378,7 +403,7 @@ async function waitingIn(run: string): Promise<{ asks: Ask[]; ways: Ways[]; sign
 
 /** Your passkey's signature over an answer, when the run asks for one, or
  * null when it does not; a string says why it could not be signed. */
-type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input" | "stop" | "rerun",
+type Signed = [kind: "approval" | "path_choice" | "authority" | "held" | "rule" | "input" | "stop" | "rerun" | "secret",
                members: Record<string, unknown>] | null;
 
 /** What the watch records of a person's answer to a call it held, as they sign it. */
@@ -418,6 +443,11 @@ export async function answerAsk(run: string, id: string, allow: boolean, remembe
     if (ask?.edge === "watch" && ask.held && ask.commitment) {
       change = true;
       return ["held", heldMembers(ask, allow, nonce)];
+    }
+    if (ask?.secret) {
+      change = true;
+      return ["secret", { in: ask.secret.in, kinds: ask.secret.kinds, content: ask.secret.content,
+                          decision: allow ? "approved" : "rejected", nonce }];
     }
     if (ask?.authority) {
       change = true;

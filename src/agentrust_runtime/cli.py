@@ -43,6 +43,11 @@ def main(argv: list[str] | None = None) -> int:
         help="keep only commitments: the run directory then holds no prompts, tool "
              "arguments or results (they are never in the bundle either way)",
     )
+    start.add_argument(
+        "--no-honeytokens", action="store_true",
+        help="plant no fake credentials (by default the agent gets some no honest agent "
+             "uses: one sent to the model stops the run)",
+    )
     start.add_argument("--task", help="what the run is for; its salted commitment is signed into "
                        "the contract and the text is kept in the run directory only")
     start.add_argument("--name", help="a name for the run, signed into the contract as it is")
@@ -588,7 +593,7 @@ def _run(args: argparse.Namespace, given: list[str] | None = None) -> int:
                                else None,
                                continues=continues, restartable=True, relaunch=given,
                                own_rules=added, ledger=book,
-                               attest=_tpm_attester())
+                               attest=_tpm_attester(), honeytokens=not args.no_honeytokens)
         except (OSError, ValueError, RunError) as exc:
             print(f"agentrust: {exc}", file=sys.stderr)
             return EXIT_SETUP

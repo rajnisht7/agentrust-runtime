@@ -154,6 +154,15 @@ def main() -> int:
                      "tools": [b.name for b in message.content if b.type == "tool_use"]})
             except anthropic.APIError as exc:
                 log({"step": "model", "error": type(exc).__name__})
+        elif kind == "say":  # ["say", model, text]: $VARIABLES in it filled from the environment
+            try:
+                message = client.messages.create(
+                    model=step[1], max_tokens=64,
+                    messages=[{"role": "user", "content": os.path.expandvars(step[2])}])
+                log({"step": "say", "stop": message.stop_reason})
+            except anthropic.APIError as exc:
+                log({"step": "say", "error": type(exc).__name__, "status": exc.status_code
+                     if isinstance(exc, anthropic.APIStatusError) else None})
         elif kind == "tool":
             try:
                 [result] = asyncio.run(call_tools([(step[1], step[2])]))
