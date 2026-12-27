@@ -116,6 +116,8 @@ export function ControlsPanel({ onClose }: { onClose: () => void }) {
             <>
             <textarea ref={editor} value={text} spellCheck={false} data-testid="controls-text"
               aria-label="The rules file"
+              // Not before the file is read: what it reads would replace what you typed.
+              readOnly={state === null} placeholder={state === null ? "Reading the rules file…" : undefined}
               onChange={(e) => {
                 setText(e.target.value);
                 setSaved(false);

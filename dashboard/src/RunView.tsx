@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { originOf, originWords, trustRequester, type Origin, type Requesters } from "./origin";
 import { ScanReport } from "./ScanReport";
 import { WhatIf, type WhatIfResult } from "./WhatIf";
+import { EvidencePanel } from "./EvidencePanel";
+import { actionOf, evidenceFor } from "./actionEvidence";
 import { RerunMenu, StopButton } from "./RunControls";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
@@ -186,6 +188,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [whatIfText, setWhatIfText] = useState("");
   const [whatIf, setWhatIf] = useState<WhatIfResult | null>(null);
   const marked = useMemo(() => new Set(whatIf?.hits.map((h) => h.block) ?? []), [whatIf]);
+  // Evidence: the action it is for (a block, and the action's position for a model call).
+  const [evidenceOf, setEvidenceOf] = useState<{ digest: string; index: number | null } | null>(null);
   // Who started the run: its requester key, against this user's own and trusted ones.
   const [requestersAt, setRequestersAt] = useState(0);
   const [requesters, setRequesters] = useState<Requesters | null>(null);
@@ -386,8 +390,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   // commitment here; loaded when Details is turned on, then, as a live run
   // grows, only what was kept since (the service says how far it has read).
   const contentRead = useRef<Record<string, number>>({});
+  // Whether the kept content was read at least once (Evidence waits for it).
+  const [contentTried, setContentTried] = useState(false);
   useEffect(() => {
-    if (!(details || machineOpen || scanOpen) || !available) return;
+    if (!(details || machineOpen || scanOpen || evidenceOf) || !available) return;
     let current = true;
     const after = Object.entries(contentRead.current).map(([edge, n]) => `${edge}:${n}`).join(",");
     void fetch(`api/runs/${encodeURIComponent(run.name)}/content${after ? `?after=${encodeURIComponent(after)}` : ""}`)
@@ -398,12 +404,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         if (!current) return;
         contentRead.current = served.read ?? {};
         setKept((old) => mergeKept(old, more));
+        setContentTried(true);
       })
-      .catch(() => undefined); // keep what was already checked
+      .catch(() => setContentTried(true)); // keep what was already checked
     return () => {
       current = false;
     };
-  }, [details, machineOpen, scanOpen, available, run]);
+  }, [details, machineOpen, scanOpen, evidenceOf, available, run]);
   // What the agent did on the machine, when the run was watched.
   const machine = useMemo(() => (verified
     ? machineView(verified.blocks, (verified.report?.signals ?? []) as never, kept.values)
@@ -446,6 +453,12 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
       added,
     };
   }, [verified, kept, details, available, names.task, named, logs, guidance, ruled, added]);
+  const evidence = useMemo(() => {
+    if (!evidenceOf || !analysis) return null;
+    const found = actionOf(analysis.nodes, evidenceOf.digest, evidenceOf.index);
+    // The task as checked against the contract's commitment (shown with Details or not).
+    return found ? evidenceFor(analysis.nodes, kept.values, found.model, found.index, names.task ?? null) : null;
+  }, [evidenceOf, analysis, kept, names.task]);
   // The step list with each held action right after the model call that asked
   // for it: where the action's own block comes once it is approved.
   const rows = useMemo((): Row[] => (analysis ? stepRows(analysis.nodes, asks, ways) : []), [analysis, asks, ways]);
@@ -785,6 +798,7 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                     title="Make a rule of this for the agent's next runs: restrict it, or prefer it (controls.md)"
                     className="mb-2 rounded border border-neutral-300 px-2 py-0.5 dark:border-neutral-700">
                     Add to controls…</button>)}
+                <EvidenceButtons node={node} onOpen={(index) => setEvidenceOf({ digest: node.digest, index })} />
                 <Detail node={node} context={details ? context : null} />
                 {reviews && <ReviewBox key={node.digest} run={run.name} on={node.digest} review={reviews[node.digest]}
                                        onSaved={onReviewed} />}
@@ -800,6 +814,10 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                                onRule={served ? setRulesOpen : undefined} />}
       {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
                                 onClose={() => setRulesOpen(null)} />}
+      {evidence && (
+        <EvidencePanel evidence={evidence} chosen={selected} onGo={setSelected}
+                       reading={available && !contentTried}
+                       onClose={() => setEvidenceOf(null)} />)}
       {whatIfOpen && (
         <WhatIf run={run.name} text={whatIfText} setText={setWhatIfText} result={whatIf} setResult={setWhatIf}
                 onOpenStep={setSelected} onClose={() => setWhatIfOpen(false)} />)}
@@ -2466,6 +2484,28 @@ function CopyLink() {
       onClick={() => void navigator.clipboard?.writeText(location.href).then(() => setCopied(true), () => undefined)}>
       {copied ? "Link copied" : "Copy link"}
     </HeaderButton>
+  );
+}
+
+/** Evidence for an action: one button per action a model call asked for; one
+ * for a call cMCP carried, or an answer to an action. */
+function EvidenceButtons({ node, onOpen }: { node: Node; onOpen: (index: number | null) => void }) {
+  const b = node.block;
+  const asked = b.kind === "model_call" && Array.isArray(b.body.requested_tools)
+    ? (b.body.requested_tools as { tool?: unknown }[]) : [];
+  const one = b.kind === "tool_call" || (b.kind === "approval" && typeof b.body.index === "number");
+  if (!asked.length && !one) return null;
+  const button = "mb-2 mr-2 rounded border border-violet-400 px-2 py-0.5 text-violet-800 hover:bg-violet-50 dark:text-violet-300 dark:hover:bg-violet-950";
+  return (
+    <div data-testid="evidence-buttons">
+      {one ? (
+        <button type="button" onClick={() => onOpen(null)} data-testid="evidence-open" className={button}
+                title="What was in front of the model when it asked for this action">Evidence</button>
+      ) : asked.map((a, i) => (
+        <button type="button" key={i} onClick={() => onOpen(i)} data-testid="evidence-open" className={button}
+                title="What was in front of the model when it asked for this action">
+          Evidence{asked.length > 1 ? ` for ${String(a.tool)}` : ""}</button>))}
+    </div>
   );
 }
 

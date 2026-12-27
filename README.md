@@ -775,6 +775,28 @@ the same as JSON. The home page charts the last 30 days of verified runs: runs
 by how they ended, tokens, your answers and policy refusals, how long agents
 waited for you, and the busiest tools.
 
+## Evidence
+
+Every action in a run (a tool the model asked for, a call cMCP carried, your
+answer to one) has an **Evidence** button. It lists what was in front of the
+model when it asked for that action, in the order the agent worked, first on
+top:
+- **The model's input:** the task, the model's earlier replies, each tool
+  result (and whether cMCP carried that tool or it was the agent's own), and
+  text from files or pages the agent passed in. Items that arrived since the
+  model's previous call are marked "new for this decision".
+- **Where values came from:** each value of the action's input that first
+  appears in that input, matched character for character, is marked "came
+  from here".
+- **The machine:** what the watch saw since the model's previous call.
+
+Each item opens its step in the graph or the list, and **View more detail**
+shows all of it. It is put together in your browser from the signed record
+and the content the run kept, each value checked against its commitment, and
+linked to a step only where a signed link or an exact match proves it. It
+shows what the model had, not why it decided: nothing outside a model can see
+that.
+
 ## What if
 
 Try rules before you keep them, on runs already recorded. In a run, **What

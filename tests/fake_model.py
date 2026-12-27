@@ -24,6 +24,8 @@ no provider is called. Scripts:
                         it was paid, then answers quoting it
     fake-agent          a tool-use loop: asks for the request's weather tool, then,
                         given its tool_result, answers quoting it
+    fake-chain          as fake-agent, but given the first tool_result it asks for the
+                        weather tool again, with a value copied from that result
     fake-bash           a Bash tool_use (Claude Code's shell tool) running BASH; given
                         tool results, text quoting them
     anything else       echoed as the model, with one text block
@@ -85,6 +87,26 @@ def _agent_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": "I have no weather tool."}]
 
 
+def _chain_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
+    """fake-chain: ask for the weather; given its result, ask again with a value
+    taken from it (so it can be traced there); given that one, answer."""
+    messages = params.get("messages") or []
+    asked = sum(1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant")
+    if asked == 1:
+        last = messages[-1].get("content")
+        parts = [b for b in last if isinstance(b, dict) and b.get("type") == "tool_result"] \
+            if isinstance(last, list) else []
+        texts = [c.get("text", "") for part in parts for c in (part.get("content") or [])
+                 if isinstance(c, dict)]
+        copied = (" ".join(texts))[:40]
+        for tool in params.get("tools") or []:
+            name = tool.get("name", "") if isinstance(tool, dict) else ""
+            if "weather" in name and copied:
+                return [{"type": "tool_use", "id": "toolu_chain2", "name": name,
+                         "input": {**TOOL_INPUT, "note": copied}}]
+    return _agent_turn(params)
+
+
 def _delegator_turn(params: dict[str, Any]) -> list[dict[str, Any]]:
     """Hand the worker a task with the request's hand-off tool; given its result, quote it."""
     answered = _answered(params)
@@ -136,6 +158,8 @@ def _content(model: str, params: dict[str, Any] | None = None) -> list[dict[str,
         return [{"type": "text", "text": f"Taking the way: {chosen}"}]
     if model == "fake-agent":
         return _agent_turn(params or {})
+    if model == "fake-chain":
+        return _chain_turn(params or {})
     if model == "fake-pay":
         return _pay_turn(params or {})
     if model == "fake-delegator":
