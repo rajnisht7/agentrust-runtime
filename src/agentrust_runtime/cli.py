@@ -158,6 +158,19 @@ def main(argv: list[str] | None = None) -> int:
                           "(set up in the dashboard); `approvers import` reads JSON on stdin")
     keys.add_argument("words", nargs="*")
 
+    stamps = sub.add_parser("timestamps", help="timestamps of the run ledger from an outside "
+                            "authority (RFC 3161; only a digest is sent): on, off, status, stamp")
+    stamps.add_argument("action", choices=["on", "off", "status", "stamp"], nargs="?",
+                        default="status")
+    stamps.add_argument("--url", default=None,
+                        help="the authority's address (default: FreeTSA, "
+                             "https://freetsa.org/tsr)")
+    stamps.add_argument("--roots", type=pathlib.Path,
+                        help="its root certificate(s), PEM (default for FreeTSA: fetched from "
+                             "freetsa.org, its fingerprint shown to compare)")
+    stamps.add_argument("--runs-dir", type=pathlib.Path,
+                        help="whose ledger (default: where `agentrust <agent>` keeps its runs)")
+
     again = sub.add_parser("rerun", help="start an ended run's agent again, as the run's next "
                            "attempt (the dashboard re-runs a live one)")
     again.add_argument("run", help="the run: its folder, or its name in --runs-dir")
@@ -211,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
             return _hosts(args)
         if args.command == "approvers":
             return _approvers(args)
+        if args.command == "timestamps":
+            return _timestamps(args)
         if args.command == "dashboard-link":
             from agentrust_runtime import launch as launcher
 
@@ -254,7 +269,8 @@ def _dashboard(args: argparse.Namespace) -> int:
                      ssh_folder=launch.ssh_folder(os.environ),
                      approvers=launch.config_dir(os.environ) / passkeys.FILE,
                      requesters=launch.config_dir(os.environ) / requesters.FILE,
-                     witnessed=launch.state_dir(os.environ) / "witnessed.json")
+                     witnessed=launch.state_dir(os.environ) / "witnessed.json",
+                     timestamps=launch.config_dir(os.environ))
     # Stopping, the page's open event streams end after 2 seconds: else a stopped
     # dashboard would wait on them, not listening and never gone.
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning",
@@ -322,6 +338,63 @@ def _connect(args: argparse.Namespace) -> int:
     if not args.no_open and not launch.open_browser(launch.signed_in_link(url)):
         say("no browser could be opened; `agentrust open` opens it signed in")
     return 0
+
+
+def _timestamps(args: argparse.Namespace) -> int:
+    """`agentrust timestamps`: turn timestamps of the run ledger on or off, say
+    how they stand, or have the ledger's head stamped now."""
+    from agentrust_runtime import launch
+    from agentrust_runtime import ledger as runs_ledger
+
+    try:
+        from agentrust_runtime import timestamps as stamps
+    except ImportError:
+        print("agentrust: timestamps need the extra: pip install 'agentrust-runtime[timestamps]'",
+              file=sys.stderr)
+        return EXIT_SETUP
+    config = launch.config_dir(os.environ)
+    runs = (args.runs_dir or launch.data_dir(os.environ) / "runs").resolve()
+    directory = runs_ledger.location(runs)
+    try:
+        if args.action == "on":
+            url = args.url or stamps.FREETSA
+            if args.roots is not None:
+                pem = args.roots.read_text(encoding="utf-8")
+            elif url == stamps.FREETSA:
+                import httpx
+
+                pem = httpx.get(stamps.FREETSA_ROOT, timeout=stamps.TIMEOUT).raise_for_status().text
+            else:
+                raise stamps.TimestampError("give the authority's root certificate (--roots)")
+            for fingerprint in stamps.turn_on(config, url, pem):
+                print(f"agentrust: root kept, SHA-256 {fingerprint}: compare it with the "
+                      "authority's own")
+            print(f"agentrust: timestamps on, from {url}; the ledger's head is sent (a digest "
+                  "only) after a run ends, at most once an hour")
+            return 0
+        if args.action == "off":
+            print("agentrust: timestamps off" if stamps.turn_off(config)
+                  else "agentrust: timestamps were off")
+            return 0
+        chosen = stamps.settings(config)
+        if args.action == "stamp":
+            if chosen is None:
+                raise stamps.TimestampError("timestamps are off: `agentrust timestamps on`")
+            kept = stamps.stamp(directory, config, force=True)
+            print("agentrust: the head was stamped already" if kept is None else
+                  f"agentrust: head {kept['head']['seq']} stamped by {kept['url']}")
+            return 0
+        print(f"timestamps: {'on, from ' + chosen['url'] if chosen else 'off'}")
+        entries, _ = runs_ledger.read_at(directory)
+        for found in stamps.check(entries, stamps.read(directory),
+                                  chosen["roots"] if chosen else None):
+            seq = found["head"]["seq"] if isinstance(found["head"], dict) else "?"
+            print(f"  head {seq}\t{found['state']}\t{found.get('url') or ''}"
+                  f"{chr(9) + found['problem'] if found.get('problem') else ''}")
+        return 0
+    except (stamps.TimestampError, OSError, ValueError) as exc:
+        print(f"agentrust: {exc}", file=sys.stderr)
+        return EXIT_SETUP
 
 
 def _approvers(args: argparse.Namespace) -> int:
@@ -544,6 +617,7 @@ def _watch(args: argparse.Namespace) -> Watch | None:
     return Watch(pathlib.Path.cwd(), guard=[config / passkeys.FILE, config / servers.HOSTS_FILE,
                                             config / "trusted-requesters.json",
                                             launch.state_dir(os.environ) / "witnessed.json",
+                                            config / "timestamps.json",
                                             *runs_ledger.guarded(args.runs_dir.resolve())],
                  # Keys it may not even read: with them it could sign runs as you.
                  secrets=[args.requester_key.resolve(), config / runs_ledger.KEY],

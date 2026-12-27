@@ -12,7 +12,7 @@ import { outcomeOf, RunView } from "./RunView";
 import { inTreeOrder, LinkedRuns, useGroup, visibleRows } from "./linked";
 import { attemptsOf, latestAttempts, type Attempt } from "./attempts";
 import { disagree } from "./scan";
-import { examineLedger, goneRuns, keepHere, keptHere, ledgerWords, witnessWords, type LedgerView, type ServedLedger } from "./ledger";
+import { examineLedger, goneRuns, keepHere, keptHere, ledgerWords, stampWords, witnessWords, type LedgerView, type ServedLedger, type Stamp } from "./ledger";
 import { GroupView } from "./group";
 import { Home, Pill, type HomeRun } from "./Home";
 import { ago, dayOf, keeps, pillOf, startedMs, type RunFacts, type RunFilter } from "./home";
@@ -132,6 +132,7 @@ export function App() {
   const [runs, setRuns] = useState<Summary[] | null>(null);
   // This machine's run ledger: verified here, held to the head this browser kept.
   const [ledger, setLedger] = useState<LedgerView | null>(null);
+  const [stamps, setStamps] = useState<Stamp[]>([]);
   const [ledgerAt, setLedgerAt] = useState(0);
   const ledgerRunsKey = (runs ?? []).filter((r) => !r.host).map((r) => `${r.name}:${r.finished}`).join(",");
   useEffect(() => {
@@ -145,6 +146,7 @@ export function App() {
         if (!current) return;
         if (keep) keepHere(keep);
         setLedger(view);
+        setStamps(served.timestamps ?? []);
       })
       .catch(() => undefined);
     return () => {
@@ -415,6 +417,12 @@ export function App() {
               <button type="button" data-testid="ledger-accept"
                       onClick={() => { keepHere(null); setLedgerAt((n) => n + 1); }}
                       className="mt-1 underline decoration-dotted">Accept the ledger as it is now</button>)}
+          </div>)}
+        {stampWords(stamps) && (
+          <div className="border-b border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+               role="alert" data-testid="stamp-alarm">
+            <p className="font-semibold">{stampWords(stamps)}.</p>
+            <p className="mt-1">No key on this machine can make a timestamp for an earlier time.</p>
           </div>)}
         <header className="border-b border-neutral-200 p-3 dark:border-neutral-800">
           <div className="flex items-center gap-2">

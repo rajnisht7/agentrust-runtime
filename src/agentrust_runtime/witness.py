@@ -1,5 +1,5 @@
 """Machines witnessing each other's run ledgers (trace-spec docs/rfcs/run-ledger.md,
-section 5).
+section 5.1).
 
 A ledger is only as hard to rewrite as the heads kept of it are to reach. Each
 dashboard keeps, in its state directory, the last head it verified of each

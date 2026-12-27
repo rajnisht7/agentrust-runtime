@@ -138,3 +138,35 @@ def test_a_ledger_rewritten_after_this_browser_saw_it_is_said(page: Any, entered
         sync_api.expect(alarm).to_have_count(0, timeout=20000)
     finally:
         stop()
+
+
+def test_timestamps_shown_and_a_rewrite_after_one_alarmed(page: Any, entered: Any,
+                                                          tmp_path: pathlib.Path) -> None:
+    """The ledger's head stamped by a real RFC 3161 authority (openssl, here):
+    the scan report shows it, checked by the service; the ledger rewritten
+    after it, even with its own key, raises the stamp alarm."""
+    pytest.importorskip("rfc3161_client")
+    from agentrust_runtime import timestamps as stamps
+    from tests.test_timestamps import running_authority
+
+    runs, key, made = entered
+    with running_authority(tmp_path / "tsa") as found:
+        config = tmp_path / "config"
+        stamps.turn_on(config, found["url"], found["root"])
+        assert stamps.stamp(location(runs), config, force=True) is not None
+        url, stop = serve(create_app(runs, timestamps=config, poll=0.1))
+        try:
+            _open_run(page, url, made[0].name)
+            stamp = _ledger_section(page).get_by_test_id("scan-stamp")
+            sync_api.expect(stamp).to_have_attribute("data-state", "verified")
+            sync_api.expect(stamp).to_contain_text("Timestamped by 127.0.0.1")
+            assert page.get_by_test_id("stamp-alarm").count() == 0
+            # Rewritten with its own key: one run left out of a ledger made again.
+            (location(runs) / FILE).unlink()
+            book = Ledger(location(runs), key)
+            book.add("start", "sha256:" + "9" * 64, "made up", contract="sha256:" + "a" * 64)
+            page.reload()
+            sync_api.expect(page.get_by_test_id("stamp-alarm")).to_contain_text(
+                "rewritten after 127.0.0.1", timeout=20000)
+        finally:
+            stop()

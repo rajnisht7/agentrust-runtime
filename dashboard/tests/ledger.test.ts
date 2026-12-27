@@ -1,5 +1,5 @@
 import { describe as group, expect, it } from "vitest";
-import { examineLedger, goneRuns, ledgerWords, witnessWords } from "../src/ledger";
+import { examineLedger, goneRuns, hostOf, ledgerWords, stampWords, witnessWords } from "../src/ledger";
 // trace-spec's run ledger vectors (the package beside this one).
 import twoRuns from "../../../trace-spec/examples/run-ledger/02-two-runs.json";
 import editedEntry from "../../../trace-spec/examples/run-ledger/03-entry-edited.json";
@@ -50,5 +50,18 @@ group("other machines witnessing, said plainly", () => {
       .toBe("srv's run ledger was rewritten since this machine last saw it");
     expect(witnessWords({ name: "srv", witness: { ledger: "verified", yours: "rewritten" } }))
       .toContain("this machine's run ledger no longer holds what srv witnessed");
+  });
+});
+
+group("timestamps, said plainly", () => {
+  it("alarms only on a rewrite after a stamp, or a token that does not verify", () => {
+    const head = { seq: 3, digest: "sha256:" + "0".repeat(64) };
+    expect(stampWords(undefined)).toBeNull();
+    expect(stampWords([{ head, url: "https://freetsa.org/tsr", state: "verified", time: 1 }])).toBeNull();
+    expect(stampWords([{ head, url: null, state: "unchecked" }])).toBeNull();
+    expect(stampWords([{ head, url: "https://freetsa.org/tsr", state: "rewritten" }]))
+      .toBe("This machine's run ledger was rewritten after freetsa.org timestamped it (entry 3)");
+    expect(stampWords([{ head, url: "x", state: "invalid" }])).toContain("does not verify");
+    expect(hostOf("not a url")).toBe("not a url");
   });
 });

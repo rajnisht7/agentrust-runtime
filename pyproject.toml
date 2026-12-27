@@ -34,7 +34,10 @@ dependencies = [
 [project.optional-dependencies]
 # Delegation between runs (`agentrust run --delegate`, `agentrust host`) speaks cA2A.
 delegation = ["ca2a-runtime"]
+# Timestamps of the run ledger from an outside authority (RFC 3161), opt-in.
+timestamps = ["rfc3161-client>=1.0.9"]
 dev = [
+    "rfc3161-client>=1.0.9",
     "pytest>=9.1.1",
     "ruff>=0.17.2",
     "mypy>=2.4.0",

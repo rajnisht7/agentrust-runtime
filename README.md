@@ -775,6 +775,35 @@ the same as JSON. The home page charts the last 30 days of verified runs: runs
 by how they ended, tokens, your answers and policy refusals, how long agents
 waited for you, and the busiest tools.
 
+## Telling a changed, deleted or made-up run
+
+- **Changed blocks:** the dashboard scans every run as it starts, and each live
+  run as it grows, with both verifiers (Python in the service, TypeScript in the
+  page); **Scan** in a run says which block was edited, removed, added or
+  reordered, and where. If the two verifiers disagree, the run says so.
+- **Deleted runs:** each run is entered in this machine's run ledger as it
+  starts, at checkpoints and as it ends (a signed, chained list, kept in
+  `~/.local/share/agentrust/ledgers/`). A run whose folder is gone, or whose end
+  was cut off, is shown. Your browser remembers the ledger's head and alarms if
+  the ledger is later rewritten.
+- **Witnesses out of reach:** connected servers (`agentrust connect`) and this
+  machine keep each other's ledger heads, so a rewrite on either side shows on
+  the server's chip. `agentrust timestamps on` has an outside authority
+  (RFC 3161; FreeTSA by default, or `--url` and `--roots` for your own) sign the
+  ledger's head after a run ends, at most hourly: only a digest is sent. Needs
+  `pip install 'agentrust-runtime[timestamps]'`; `agentrust timestamps` says how
+  each token stands.
+- **Made-up runs:** each run says who started it: you (this machine's requester
+  key), a requester you trust, or a key you have not trusted.
+- **Kept from the agent:** a watched agent may not read the requester or ledger
+  keys, nor read or change any browser profile (`protected_refused`, hard); a
+  controls.md line ``- allow path `~/.config/chromium/Agent/**`: reason`` lets
+  it use one.
+
+What this cannot show: someone with full control of your account during a run
+can still change what no outside witness has seen yet. Check important runs with
+`agentrust verify`, installed separately.
+
 ## Agents on a server
 
 ```

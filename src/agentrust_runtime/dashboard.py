@@ -40,6 +40,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import shlex
 import os
 import pathlib
@@ -314,7 +315,10 @@ def _review_ok(value: Any) -> bool:
 
 
 #: How often the service looks for runs that changed, to scan them again (s).
+_LOG = logging.getLogger(__name__)
 SCAN_EVERY = 2.0
+#: How often the dashboard looks whether the run ledger is due a timestamp (s).
+STAMP_EVERY = 60.0
 
 
 class Runs:
@@ -984,7 +988,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                ssh_folder: pathlib.Path | None = None,
                approvers: pathlib.Path | None = None,
                requesters: pathlib.Path | None = None,
-               witnessed: pathlib.Path | None = None) -> Starlette:
+               witnessed: pathlib.Path | None = None,
+               timestamps: pathlib.Path | None = None) -> Starlette:
     """The dashboard for the runs in *runs_dir*; with *controls*, the rules file
     it shows and edits. A browser signs in with a code from *sign_in*
     (``app.state.sign_in``). With *hosts* (and *ssh_folder*, its connections'
@@ -1242,7 +1247,41 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         from agentrust_runtime import ledger as runs_ledger
 
         entries, keys = await asyncio.to_thread(runs_ledger.read, runs.root)
-        return JSONResponse({"entries": entries, "keys": keys})
+        return JSONResponse({"entries": entries, "keys": keys,
+                             "timestamps": await asyncio.to_thread(stamped, entries)})
+
+    def stamped(entries: list[Any]) -> list[dict[str, Any]]:
+        """The ledger's timestamps, each checked here (timestamps.check): the
+        page shows them; the browser cannot check an authority's token itself."""
+        from agentrust_runtime import ledger as runs_ledger
+
+        try:
+            from agentrust_runtime import timestamps as stamps
+        except ImportError:
+            return []
+        tokens = stamps.read(runs_ledger.location(runs.root))
+        if not tokens:
+            return []
+        try:
+            chosen = stamps.settings(timestamps) if timestamps is not None else None
+        except stamps.TimestampError:
+            chosen = None
+        return stamps.check(entries, tokens, chosen["roots"] if chosen else None)
+
+    def stamp_now() -> None:
+        """Have the ledger's head timestamped, if they are on and it is due."""
+        if timestamps is None:
+            return
+        from agentrust_runtime import ledger as runs_ledger
+
+        try:
+            from agentrust_runtime import timestamps as stamps
+        except ImportError:
+            return
+        try:
+            stamps.stamp(runs_ledger.location(runs.root), timestamps)
+        except (stamps.TimestampError, OSError, ValueError) as exc:
+            _LOG.warning("the run ledger was not timestamped: %s", exc)
 
     async def run_scan(request: Request) -> Response:
         """The run scanned by the Python verifier, here: the page scans it too,
@@ -1602,8 +1641,13 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
                 runs.scan_all()
                 stopping.wait(SCAN_EVERY)
 
+        def keep_stamping() -> None:
+            while not stopping.wait(STAMP_EVERY):
+                stamp_now()
+
         scanner = threading.Thread(target=keep_scanning, name="scan", daemon=True)
         scanner.start()
+        threading.Thread(target=keep_stamping, name="stamp", daemon=True).start()
         try:
             yield
         finally:

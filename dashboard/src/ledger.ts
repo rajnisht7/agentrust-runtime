@@ -11,6 +11,41 @@ import { holdsTo, jwkThumbprint, verifyLedger, type LedgerResult } from "@agentr
 export interface ServedLedger {
   entries: unknown[];
   keys: unknown[];
+  /** The ledger's timestamps from an outside authority, each checked by the
+   * dashboard service (a browser cannot check an RFC 3161 token itself). */
+  timestamps?: Stamp[];
+}
+
+/** One timestamp of the ledger's head, as the service checked it. */
+export interface Stamp {
+  head: { seq: number; digest: string } | null;
+  url: string | null;
+  /** The authority's time (ms), when the token verified. */
+  time?: number;
+  state: "verified" | "rewritten" | "invalid" | "unchecked";
+  problem?: string;
+}
+
+/** What is wrong with the ledger's timestamps, said plainly; null when nothing is. */
+export function stampWords(stamps: readonly Stamp[] | undefined): string | null {
+  const s = (stamps ?? []).find((one) => one.state === "rewritten");
+  if (s) {
+    return `This machine's run ledger was rewritten after ${hostOf(s.url)} timestamped it`
+      + ` (entry ${s.head?.seq ?? "?"}${s.time ? `, ${new Date(s.time).toLocaleString()}` : ""})`;
+  }
+  if ((stamps ?? []).some((s) => s.state === "invalid")) {
+    return "A timestamp kept beside this machine's run ledger does not verify";
+  }
+  return null;
+}
+
+/** An authority's host name, from its address. */
+export function hostOf(url: string | null): string {
+  try {
+    return url ? new URL(url).host : "an authority";
+  } catch {
+    return url ?? "an authority";
+  }
 }
 
 /** What this browser keeps of the ledger: its key, and the last head it verified. */

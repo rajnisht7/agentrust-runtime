@@ -273,7 +273,8 @@ def test_the_watch_keeps_the_agent_off_its_rules_and_key(home, upstream, monkeyp
     kept = [p.resolve() for p in ledger.guarded(launch.data_dir(home) / "runs", home)]
     assert watch.guard == [config / "controls.md", config / "hosts.json",
                            config / "approvers.json", config / "trusted-requesters.json",
-                           launch.state_dir(home).resolve() / "witnessed.json", *kept]
+                           launch.state_dir(home).resolve() / "witnessed.json",
+                           config / "timestamps.json", *kept]
     # The keys it may not even read: the requester's, and the ledger's.
     assert watch.secrets == [config / "requester.pem", config / "ledger.pem"]
     # Nor use the dashboard's SSH connections to servers.

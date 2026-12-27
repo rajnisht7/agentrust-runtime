@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { checkRun, scanContractedRun, type RunInLedger } from "@agentrust-io/trust-record-verify";
-import { examineLedger, keptHere, ledgerWords, type LedgerView, type ServedLedger } from "./ledger";
+import { examineLedger, hostOf, keptHere, ledgerWords, type LedgerView, type ServedLedger, type Stamp } from "./ledger";
 import { originWords, type Origin } from "./origin";
 import type { Scan } from "./model";
 import { agreement, findingWords, verdictWords, type ServiceScan } from "./scan";
@@ -34,7 +34,7 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
   const [scanning, setScanning] = useState(false);
   const [at, setAt] = useState<number>(() => Date.now());
   const [problem, setProblem] = useState<string | null>(null);
-  const [ledger, setLedger] = useState<{ view: LedgerView; run: RunInLedger | null } | null>(null);
+  const [ledger, setLedger] = useState<{ view: LedgerView; run: RunInLedger | null; stamps: Stamp[] } | null>(null);
 
   // Both scans again, of the run as it is on disk now.
   const again = useCallback(async (fresh: boolean) => {
@@ -60,7 +60,7 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
         const { view } = await examineLedger(served, keptHere());
         const standing = view.state === "verified"
           ? await checkRun(view.entries, data.blocks).catch(() => null) : null;
-        setLedger({ view, run: standing });
+        setLedger({ view, run: standing, stamps: served.timestamps ?? [] });
       } else {
         setLedger(null);
       }
@@ -173,6 +173,14 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
                     <li key={code} data-testid="scan-ledger-code" data-code={code}
                         className={code === "end_not_in_ledger" ? "" : "font-semibold text-red-700 dark:text-red-400"}>
                       {LEDGER_WORDS[code] ?? code}</li>))}</ul>}
+              {ledger.stamps.length > 0 && (
+                <ul className="mt-1 space-y-0.5" data-testid="scan-stamps">
+                  {ledger.stamps.map((s, i) => (
+                    <li key={i} data-testid="scan-stamp" data-state={s.state}
+                        className={s.state === "verified" || s.state === "unchecked" ? "" : "font-semibold text-red-700 dark:text-red-400"}>
+                      {STAMP_WORDS[s.state](s)}
+                    </li>))}
+                </ul>)}
             </div>
           </>
         )}
@@ -190,6 +198,16 @@ export function ScanReport({ run, scan, served, kept, digests, onOpenStep, onClo
     </div>
   );
 }
+
+/** Each timestamp of the ledger, said plainly. */
+const STAMP_WORDS: Record<Stamp["state"], (s: Stamp) => string> = {
+  verified: (s) => `Timestamped by ${hostOf(s.url)} at entry ${s.head?.seq}`
+    + `${s.time ? `, ${new Date(s.time).toLocaleString()}` : ""}: the ledger still holds it.`,
+  rewritten: (s) => `Rewritten after ${hostOf(s.url)} timestamped entry ${s.head?.seq}`
+    + `${s.time ? ` (${new Date(s.time).toLocaleString()})` : ""}: the ledger no longer holds it.`,
+  invalid: (s) => `A timestamp of entry ${s.head?.seq ?? "?"} does not verify${s.problem ? ` (${s.problem})` : ""}.`,
+  unchecked: (s) => `A timestamp of entry ${s.head?.seq ?? "?"} from ${hostOf(s.url)}: not checked (timestamps are off here).`,
+};
 
 /** How a run differs from what the ledger recorded of it, said plainly. */
 const LEDGER_WORDS: Record<string, string> = {

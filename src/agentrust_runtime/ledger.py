@@ -116,7 +116,11 @@ def read(runs_dir: pathlib.Path) -> tuple[list[Any], list[Any]]:
     """The entries of *runs_dir*'s ledger (each line, as JSON; a line that is
     not, as None) and its public keys, for a page to verify; ([], []) when there
     is none."""
-    directory = location(runs_dir)
+    return read_at(location(runs_dir))
+
+
+def read_at(directory: pathlib.Path) -> tuple[list[Any], list[Any]]:
+    """As read, for the ledger kept in *directory*."""
     entries: list[Any] = []
     try:
         text = (directory / FILE).read_text(encoding="utf-8")
@@ -149,7 +153,9 @@ def for_runs(runs_dir: pathlib.Path, config: pathlib.Path,
 
 def guarded(runs_dir: pathlib.Path, environ: Mapping[str, str] | None = None
             ) -> list[pathlib.Path]:
-    """What a watched agent may not change: the ledger and its public key. (Its
-    key, ``config / KEY``, it may not even read.)"""
+    """What a watched agent may not change: the ledger, its public key and its
+    timestamps. (Its key, ``config / KEY``, it may not even read.)"""
+    from agentrust_runtime import timestamps
+
     at = location(runs_dir, environ)
-    return [at / FILE, at / PUBLIC]
+    return [at / FILE, at / PUBLIC, at / timestamps.FILE]
