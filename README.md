@@ -775,6 +775,22 @@ the same as JSON. The home page charts the last 30 days of verified runs: runs
 by how they ended, tokens, your answers and policy refusals, how long agents
 waited for you, and the busiest tools.
 
+## What if
+
+Try rules before you keep them, on runs already recorded. In a run, **What
+if** takes rules as in controls.md (or a whole controls.md) and lists each
+step they would have refused, marked in the graph, the list and the steps
+table, and whether the run refused it too. In the Controls editor, **Try on
+recent runs** checks the file you are editing against your 20 most recent
+runs before you save. Steps are checked with the code that enforces rules in
+a real run, so a replay never disagrees with one:
+- **Tools, models and hand-offs:** by name, always.
+- **Commands, files, hosts and programs:** by the values the run kept, used
+  only where they match their signed commitments.
+
+A replay shows what would have been refused, not what the agent would have
+done instead, and leaves preferences out. Nothing is changed or signed.
+
 ## Your agents' track records
 
 Each run signs who its agent was: its name (the launcher's, or its program's),

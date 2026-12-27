@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { originOf, originWords, trustRequester, type Origin, type Requesters } from "./origin";
 import { ScanReport } from "./ScanReport";
+import { WhatIf, type WhatIfResult } from "./WhatIf";
 import { RerunMenu, StopButton } from "./RunControls";
 import { checkKept, lines, mergeKept, NOTHING_KEPT, summary, type Context, type Kept, type Line } from "./content";
 import { checkedTask, namesOf, NO_NAMES, runNames, titleOf, type Names } from "./naming";
@@ -180,6 +181,11 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
   const [answerProblem, setAnswerProblem] = useState<string | null>(null);
   const [rerunOpen, setRerunOpen] = useState(false);
   const [scanOpen, setScanOpen] = useState(false);
+  // What if: rules tried against this run, and the steps they would have refused.
+  const [whatIfOpen, setWhatIfOpen] = useState(false);
+  const [whatIfText, setWhatIfText] = useState("");
+  const [whatIf, setWhatIf] = useState<WhatIfResult | null>(null);
+  const marked = useMemo(() => new Set(whatIf?.hits.map((h) => h.block) ?? []), [whatIf]);
   // Who started the run: its requester key, against this user's own and trusted ones.
   const [requestersAt, setRequestersAt] = useState(0);
   const [requesters, setRequesters] = useState<Requesters | null>(null);
@@ -554,6 +560,12 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
             {served && !run.finished && (
               <StopButton run={run.name} onSaid={(text, good) => (good ? setToast(text) : setAnswerProblem(text))} />)}
             {served && <RerunMenu run={run.name} finished={run.finished} open={rerunOpen} setOpen={setRerunOpen} />}
+            {served && (
+              <HeaderButton onClick={() => setWhatIfOpen(true)} testId="whatif-open-button"
+                label="What if: try rules on this run"
+                title="What if: which steps of this run rules you are thinking of would have refused (a simulation)">
+                What if{whatIf ? ` (${whatIf.hits.length})` : ""}
+              </HeaderButton>)}
             <HeaderButton onClick={() => setScanOpen(true)} testId="scan-open" label="Scan the run"
               title="Scan the run: whether anything in it changed since it was recorded, and where, by two separate verifiers">
               Scan
@@ -606,13 +618,13 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
         <Graph analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                asks={asks} busy={busy} onAnswer={(a, allow, explore, restore) => void answer(a, allow, undefined, explore, undefined, undefined, restore)}
                ways={ways}
-               fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady} faded={faded}
+               fitKey={heartbeats ? "all" : "no-heartbeats"} onReady={onReady} faded={faded} marked={marked}
                onHover={(digest, x, y) => setHovered(details && digest ? { digest, x, y } : null)}
                corner={<ViewSwitch current="graph" onSwitch={setDisplay} />} />
         ) : display === "list" ? (
         <RunList analysis={analysis} selected={selected} highlight={tab === "incidents"} onSelect={setSelected}
                  asks={asks} busy={busy} onAnswer={(a, allow, explore, restore) => void answer(a, allow, undefined, explore, undefined, undefined, restore)}
-                 ways={ways} follow={!run.finished && !replaying} faded={faded}
+                 ways={ways} follow={!run.finished && !replaying} faded={faded} marked={marked}
                  runActions={served && !run.finished ? (
                    <>
                      <StopButton run={run.name} compact onSaid={(text, good) => (good ? setToast(text) : setAnswerProblem(text))} />
@@ -719,7 +731,8 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                   <StepRow node={r.node} selected={selected === r.node.digest} onSelect={setSelected}
                     text={stepText(r)} inGroup={inGroup}
                     onHover={(x, y) => setHovered(details ? { digest: r.node.digest, x, y } : null)}
-                    onLeave={() => setHovered(null)} start={runStart} review={reviews?.[r.node.digest]} />
+                    onLeave={() => setHovered(null)} start={runStart} review={reviews?.[r.node.digest]}
+                    would={marked.has(r.node.digest)} />
                 ))(item.row, item.inGroup)} />
             ) : analysis.incidents.length && !shownIncidents.length ? (
               <p className="p-3 text-xs text-neutral-500" data-testid="incidents">
@@ -787,6 +800,9 @@ export function RunView({ run, served, label = null, onReady, knownNames, links,
                                                onRule={served ? setRulesOpen : undefined} />}
       {rulesOpen && <RulePicker items={rulesOpen} runItems={everything} agent={agent}
                                 onClose={() => setRulesOpen(null)} />}
+      {whatIfOpen && (
+        <WhatIf run={run.name} text={whatIfText} setText={setWhatIfText} result={whatIf} setResult={setWhatIf}
+                onOpenStep={setSelected} onClose={() => setWhatIfOpen(false)} />)}
       {scanOpen && (
         <ScanReport run={run.name} scan={analysis.scan} served={served} origin={origin}
                     kept={available && kept.any ? { matched: kept.values.size, rejected: kept.rejected } : null}
@@ -2044,8 +2060,10 @@ function AskDetail({ ask, left, busy, onAnswer }: {
   );
 }
 
-function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, review, inGroup = false }: {
+function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, review, inGroup = false, would = false }: {
   node: Node; selected: boolean; onSelect: (d: string) => void; text: string | null;
+  /** What if: the rules being tried would have refused it. */
+  would?: boolean;
   onHover: (x: number, y: number) => void; onLeave: () => void; review?: Review;
   /** Shown inside an opened group of repeats: set in a little. */
   inGroup?: boolean;
@@ -2061,6 +2079,9 @@ function StepRow({ node, selected, onSelect, text, onHover, onLeave, start, revi
       <span className={`w-24 shrink-0 truncate text-neutral-500 ${inGroup ? "pl-3" : ""}`}>{node.block.edge}</span>
       <span className="min-w-0 flex-1 truncate">{text ?? describe(node.block)}</span>
       <ReasonBadges reasons={node.reasons} />
+      {would && <span className="shrink-0 rounded border border-dashed border-violet-500 px-1 text-[10px] text-violet-800 dark:text-violet-300"
+                      data-testid="step-whatif" title="What if: the rules you are trying would have refused this step">
+        would be refused</span>}
       {review && <ReviewMark review={review} />}
       <span className="min-w-16 shrink-0 text-right tabular-nums text-neutral-500" data-testid="step-time"
             title={typeof at === "number" ? new Date(at).toLocaleString() : undefined}>

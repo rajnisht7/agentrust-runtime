@@ -76,6 +76,7 @@ const NODE_TYPES = { block: BlockNode };
 
 const GAP_ROOM = 270;
 const NO_ASKS: readonly Ask[] = [];
+const NO_MARKS: ReadonlySet<string> = new Set();
 const NO_FADE: ReadonlySet<string> = new Set();
 const NO_WAYS: readonly Ways[] = [];
 
@@ -347,8 +348,11 @@ function Ready({ onReady, settled, fit }: {
  * hash links are solid lines; a derived "asked for" link is dashed, and a hole
  * in the record is a dotted, labelled marker, never a link. */
 export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover, onReady, opening, textOf,
-                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS, corner, faded = NO_FADE }: {
+                       asks = NO_ASKS, busy, onAnswer, ways = NO_WAYS, corner, faded = NO_FADE,
+                       marked = NO_MARKS }: {
   analysis: Analysis;
+  /** What-if: the steps rules being tried would have refused (outlined). */
+  marked?: ReadonlySet<string>;
   /** Replaying: the steps that have not happened yet, drawn faint. */
   faded?: ReadonlySet<string>;
   /** Shown under the legend: the switch to the list view. */
@@ -484,6 +488,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
           borderStyle: n.block.kind === "edge_stopped" ? "dashed" : "solid",
           borderColor: hard || failed ? "#dc2626" : signalled ? "#f59e0b" : KIND_COLOUR[n.block.kind] ?? "#a3a3a3",
           opacity: faded.has(n.digest) ? 0.12 : highlight && !signalled ? 0.35 : 1,
+          ...(marked.has(n.digest) ? { outline: "2px dashed #7c3aed", outlineOffset: 3 } : {}),
         },
       };
     });
@@ -695,7 +700,7 @@ export function Graph({ analysis, selected, highlight, onSelect, fitKey, onHover
       return { ...node, position: { x: node.position.x, y }, ...(size ? { measured: size } : {}) };
     });
     return { nodes, edges, shown, focus, tops };
-  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, ways, faded, heights]);
+  }, [analysis, selected, highlight, sizes, onResize, opening, textOf, asks, busy, ways, faded, heights, marked]);
 
   const [pointed, setPointed] = useState<string | null>(null);
   const [allLabels, setAllLabels] = useState(false);

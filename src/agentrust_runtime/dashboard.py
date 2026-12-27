@@ -1356,6 +1356,92 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         found = await asyncio.to_thread(runs.run, request.path_params["name"])
         return JSONResponse(found) if found else JSONResponse({"error": "no such run"}, 404)
 
+    def whatif_rules(text: str, blocks: list[Any]) -> Any:
+        """*text* as the rules a run of the run's agent gets: a file as
+        controls.md is, or bare rule lines (read as for all agents)."""
+        from agentrust_runtime import controls as controls_file
+        from agentrust_runtime import whatif
+
+        if any(line.lstrip().startswith("## ") for line in text.splitlines()):
+            return controls_file.for_agent(text, whatif.agent_of(blocks))
+        try:
+            return controls_file.for_agent(f"## {controls_file.SHARED}\n{text}",
+                                           whatif.agent_of(blocks))
+        except controls_file.ControlsError as exc:
+            # Lines as the person wrote them: not counting the heading put before them.
+            moved = [controls_file.Problem(max(1, p.line - 1), p.message) for p in exc.problems]
+            raise controls_file.ControlsError(None, moved) from None
+
+    def replay_run(name: str, text: str) -> dict[str, Any] | None:
+        from agentrust_runtime import whatif
+
+        directory = runs.directory(name)
+        if directory is None:
+            return None
+        snap = runs.snapshot(directory)[0]
+        blocks = [b for b in snap.get("blocks") or [] if isinstance(b, dict)]
+        rules = whatif_rules(text, blocks)
+        return whatif.replay(blocks, snap.get("contract") if isinstance(snap.get("contract"), dict)
+                             else None, whatif.kept_values(directory), rules)
+
+    async def run_whatif(request: Request) -> Response:
+        """POST ``{"rules": text}``: the steps of this run those rules would have
+        refused (whatif.py): rule lines, or a file as controls.md is. Nothing is
+        changed or signed: a simulation."""
+        from agentrust_runtime import controls as controls_file
+
+        try:
+            body = json.loads(await request.body())
+            text = body["rules"] if isinstance(body, dict) else None
+            if not isinstance(text, str) or len(text) > 64 * 1024:
+                raise ValueError('send {"rules": text}')
+            found = await asyncio.to_thread(replay_run, request.path_params["name"], text)
+        except controls_file.ControlsError as exc:
+            return JSONResponse({"error": str(exc),
+                                 "problems": [{"line": p.line, "message": p.message}
+                                              for p in exc.problems]}, 400)
+        except (ValueError, KeyError) as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        return JSONResponse(found) if found is not None else JSONResponse(
+            {"error": "no such run"}, 404)
+
+    async def whatif_recent(request: Request) -> Response:
+        """POST ``{"controls": text, "runs": n}``: the latest *n* ended runs (at
+        most 50, default 20), each with how many of its steps those rules would
+        have refused, and the first few."""
+        from agentrust_runtime import controls as controls_file
+
+        try:
+            body = json.loads(await request.body())
+            text = body["controls"] if isinstance(body, dict) else None
+            n = body.get("runs", 20) if isinstance(body, dict) else 20
+            if not isinstance(text, str) or len(text) > 64 * 1024 or isinstance(n, bool) \
+                    or not isinstance(n, int) or not 1 <= n <= 50:
+                raise ValueError('send {"controls": text, "runs": 1 to 50}')
+
+            def each() -> list[dict[str, Any]]:
+                out = []
+                for name in sorted(runs.names(), reverse=True):
+                    directory = runs.directory(name)
+                    if directory is None or not (directory / "bundle.json").exists():
+                        continue
+                    found = replay_run(name, text)
+                    if found is not None:
+                        out.append({"run": name, "count": len(found["hits"]),
+                                    "hits": found["hits"][:5], "unchecked": found["unchecked"]})
+                    if len(out) >= n:
+                        break
+                return out
+
+            found = await asyncio.to_thread(each)
+        except controls_file.ControlsError as exc:
+            return JSONResponse({"error": str(exc),
+                                 "problems": [{"line": p.line, "message": p.message}
+                                              for p in exc.problems]}, 400)
+        except (ValueError, KeyError) as exc:
+            return JSONResponse({"error": str(exc)}, 400)
+        return JSONResponse({"runs": found})
+
     async def run_content(request: Request) -> Response:
         """{"key": the run's commitment key or null, "items": [{"commitment",
         "data"}], "task": {"statement", "salt"} or null}: what the edges and the
@@ -1661,6 +1747,8 @@ def create_app(runs_dir: pathlib.Path, *, static: pathlib.Path = STATIC,
         Route("/api/ledger", run_ledger),
         Route("/api/witness", witness_heads, methods=["GET", "POST"]),
         Route("/api/runs/{name}/content", run_content),
+        Route("/api/runs/{name}/whatif", run_whatif, methods=["POST"]),
+        Route("/api/whatif", whatif_recent, methods=["POST"]),
         Route("/api/runs/{name}/inputs", run_inputs),
         Route("/api/runs/{name}/audit", run_audit),
         Route("/api/runs/{name}/log/{edge}", run_log),

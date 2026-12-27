@@ -1,6 +1,13 @@
 // The rules file (controls.md): read, edited and saved from the dashboard.
 
 import { useEffect, useRef, useState } from "react";
+
+/** One recent run, tried with the rules being edited (the service's /api/whatif). */
+interface RecentTry {
+  run: string;
+  count: number;
+  hits: { what: string; words: string }[];
+}
 import { lineRange, loadControls, saveControls, type ControlsProblem, type ControlsState } from "./controls";
 
 export function ControlsPanel({ onClose }: { onClose: () => void }) {
@@ -10,6 +17,29 @@ export function ControlsPanel({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  // What if: the rules being edited, tried on recent runs before saving.
+  const [tried, setTried] = useState<RecentTry[] | null>(null);
+  const [trying, setTrying] = useState(false);
+  const tryRecent = async () => {
+    setTrying(true);
+    setError(null);
+    try {
+      const r = await fetch("api/whatif", { method: "POST", headers: { "content-type": "application/json" },
+                                            body: JSON.stringify({ controls: text, runs: 20 }) });
+      const said = await r.json() as { runs?: RecentTry[]; error?: string; problems?: ControlsProblem[] };
+      if (!r.ok) {
+        setProblems(said.problems ?? []);
+        setError(said.error ?? `the dashboard answered ${r.status}`);
+        setTried(null);
+      } else {
+        setTried(said.runs ?? []);
+      }
+    } catch {
+      setError("the dashboard service could not be reached");
+    } finally {
+      setTrying(false);
+    }
+  };
   const editor = useRef<HTMLTextAreaElement>(null);
 
   const take = (s: ControlsState) => {
@@ -99,11 +129,31 @@ export function ControlsPanel({ onClose }: { onClose: () => void }) {
                 if (!changed || window.confirm("Discard your changes and reload the file?")) reload();
               }} data-testid="controls-reload"
                 className="rounded border border-neutral-300 px-3 py-1 dark:border-neutral-700">Reload</button>
+              <button onClick={() => void tryRecent()} disabled={trying} data-testid="controls-try"
+                title="What if: which steps of your 20 most recent runs these rules would have refused (a simulation, before you save)"
+                className="rounded border border-violet-400 px-3 py-1 text-violet-800 disabled:opacity-40 dark:text-violet-300">
+                {trying ? "Trying…" : "Try on recent runs"}</button>
               {saved && !changed && <span className="text-emerald-700 dark:text-emerald-400" data-testid="controls-saved">
                 Saved. The rules apply from each agent's next run.</span>}
               {changed && <span className="text-neutral-500">Unsaved changes</span>}
             </div>
             {error && <p className="mt-2 text-red-700 dark:text-red-400" data-testid="controls-error">{error}</p>}
+            {tried && (
+              <div className="mt-2 max-h-40 overflow-y-auto rounded border border-violet-200 p-2 dark:border-violet-900"
+                   data-testid="controls-tried">
+                <p className="font-semibold">
+                  {tried.every((r) => r.count === 0)
+                    ? `These rules would have refused nothing in your ${tried.length} most recent runs.`
+                    : `Would have refused steps in ${tried.filter((r) => r.count > 0).length} of your ${tried.length} most recent runs:`}</p>
+                <ul className="mt-1 space-y-0.5">
+                  {tried.filter((r) => r.count > 0).map((r) => (
+                    <li key={r.run} data-testid="controls-tried-run">
+                      <a href={`#run=${encodeURIComponent(r.run)}`} className="font-mono underline decoration-dotted">{r.run}</a>
+                      {": "}{r.count} step{r.count === 1 ? "" : "s"}, such as {r.hits[0]?.what} (by {r.hits[0]?.words})
+                    </li>))}
+                </ul>
+                <p className="mt-1 text-neutral-500">A simulation: it cannot show what the agents would have done instead.</p>
+              </div>)}
             {problems.length > 0 && (
               <ul className="mt-1 max-h-32 overflow-y-auto" data-testid="controls-problems">
                 {problems.map((p) => (

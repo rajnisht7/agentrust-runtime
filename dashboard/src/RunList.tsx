@@ -22,8 +22,11 @@ const FOLD_ABOVE = 12;
  * and everything that can be done there (choosing a step, answering what waits
  * for a person, following what links to what), read in order instead of lanes. */
 export function RunList({ analysis, selected, highlight, onSelect, onHover, asks = NO_ASKS, busy, onAnswer,
-                          ways = NO_WAYS, textOf, follow = false, corner, faded = NO_FADE, runActions }: {
+                          ways = NO_WAYS, textOf, follow = false, corner, faded = NO_FADE, runActions,
+                          marked = NO_FADE }: {
   analysis: Analysis;
+  /** What-if: the steps rules being tried would have refused. */
+  marked?: ReadonlySet<string>;
   /** Replaying: the steps that have not happened yet, drawn faint. */
   faded?: ReadonlySet<string>;
   selected: string | null;
@@ -319,6 +322,10 @@ export function RunList({ analysis, selected, highlight, onSelect, onHover, asks
                 <span className="text-xs font-semibold uppercase tracking-wide text-neutral-500">
                   {KIND_WORD[n.block.kind] ?? n.block.kind.replaceAll("_", " ")}</span>
                 {tool && <code className="rounded bg-neutral-100 px-1.5 py-0.5 text-xs text-neutral-800 dark:bg-neutral-800 dark:text-neutral-200">{tool}</code>}
+                {marked.has(n.digest) && (
+                  <span className="rounded border border-dashed border-violet-500 px-1.5 text-[11px] text-violet-800 dark:text-violet-300"
+                        data-testid="list-whatif" title="What if: the rules you are trying would have refused this step">
+                    would be refused</span>)}
                 {item.parallel && (
                   <span className="rounded bg-neutral-100 px-1.5 text-[11px] text-neutral-500 dark:bg-neutral-800" data-testid="list-parallel"
                         title="No signed link orders this after the step above: they happened at the same point, listed by the edges' clocks">
