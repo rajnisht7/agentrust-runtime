@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 
-import type { Evidence, EvidenceItem } from "./actionEvidence";
+import { NOTABLE_PLACES, type Evidence, type EvidenceItem } from "./actionEvidence";
 import { useDismiss } from "./dismiss";
 
 const KIND_WORD: Record<EvidenceItem["kind"], string> = {
@@ -17,13 +17,14 @@ function Item({ item, chosen, onGo }: { item: EvidenceItem; chosen: boolean; onG
           : item.origins.length ? "border-violet-300 dark:border-violet-800" : "border-neutral-200 dark:border-neutral-800"}`}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-500">{KIND_WORD[item.kind]}</span>
-        <span className="min-w-0 flex-1 font-medium">{item.title}</span>
+        <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{item.title}</span>
         {item.fresh && item.kind !== "machine" && (
           <span className="rounded bg-sky-100 px-1.5 text-[11px] text-sky-900 dark:bg-sky-950 dark:text-sky-200"
                 data-testid="evidence-fresh" title="It came into the model's input since its previous call">new for this decision</span>)}
         {item.error && <span className="rounded bg-red-100 px-1.5 text-[11px] text-red-800 dark:bg-red-950 dark:text-red-200">the tool said it failed</span>}
       </div>
-      {item.source && <p className="mt-0.5 text-xs text-neutral-500">from {item.source}</p>}
+      {item.source && <p className="mt-0.5 text-xs text-neutral-500 [overflow-wrap:anywhere]">from {item.source}
+        {item.times && item.times > 1 ? ` · ${item.times} times` : ""}</p>}
       {item.origins.map((v) => (
         <p key={v} className="mt-1 text-xs text-violet-800 dark:text-violet-300" data-testid="evidence-origin"
            title="This value of the action's input appears here first, character for character">
@@ -50,6 +51,46 @@ function Item({ item, chosen, onGo }: { item: EvidenceItem; chosen: boolean; onG
   );
 }
 
+/** Each routine place, said of one call and of several. */
+const PLACE_WORD: Record<string, [string, string]> = {
+  system: ["system file", "system files"], device: ["device or /proc entry", "devices or /proc entries"],
+  agent: ["of the agent's own files", "of the agent's own files"], temp: ["temporary file", "temporary files"],
+  edge: ["call to the run's own edges", "calls to the run's own edges"], dns: ["name lookup", "name lookups"],
+};
+
+/** Worth a look: a call in a notable place, or any program run, wherever it lives. */
+const notableCall = (i: EvidenceItem): boolean => NOTABLE_PLACES.has(i.place ?? "") || i.title.startsWith("exec ");
+
+/** What the watch saw: the calls worth a look listed, the routine ones counted
+ * (and listed on asking). */
+function Machine({ items, chosen, onGo }: { items: EvidenceItem[]; chosen: string | null; onGo: (d: string) => void }) {
+  const [all, setAll] = useState(false);
+  const notable = items.filter(notableCall);
+  const routine = items.filter((i) => !notableCall(i));
+  const counts = new Map<string, number>();
+  for (const i of routine) counts.set(i.place ?? "", (counts.get(i.place ?? "") ?? 0) + 1);
+  const shown = all ? items : notable;
+  return (
+    <>
+      <h3 className="mb-2 mt-4 text-xs font-semibold text-neutral-500" data-testid="evidence-machine">
+        On the machine since the model's previous call: what happened, not necessarily what the model read</h3>
+      {shown.length === 0 && <p className="text-xs text-neutral-500">Nothing outside routine places.</p>}
+      <ol className="space-y-2">
+        {shown.map((i) => <Item key={i.key} item={i} chosen={chosen === i.block} onGo={onGo} />)}
+      </ol>
+      {routine.length > 0 && (
+        <p className="mt-2 text-xs text-neutral-500" data-testid="evidence-routine">
+          {all ? "Including " : "Also "}
+          {[...counts].map(([place, n]) => `${n} ${PLACE_WORD[place]?.[n === 1 ? 0 : 1] ?? place}`).join(", ")}
+          {" "}(routine for any program).{" "}
+          <button type="button" onClick={() => setAll((a) => !a)} data-testid="evidence-routine-toggle"
+                  className="text-violet-700 underline decoration-dotted dark:text-violet-300">
+            {all ? "Hide them" : "Show them"}</button>
+        </p>)}
+    </>
+  );
+}
+
 /** The evidence for one action, in the order the agent worked, first on top. */
 export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false }: {
   evidence: Evidence;
@@ -71,7 +112,7 @@ export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false
           <h2 className="text-base font-semibold">Evidence</h2>
           <button type="button" onClick={onClose} className="ml-auto text-neutral-500 hover:text-neutral-900" aria-label="Close">✕</button>
         </div>
-        <p className="mt-1 font-mono text-xs" data-testid="evidence-action">
+        <p className="mt-1 font-mono text-xs [overflow-wrap:anywhere]" data-testid="evidence-action">
           {evidence.tool}{evidence.input !== null ? `(${evidence.input.length > 160 ? `${evidence.input.slice(0, 160)}…` : evidence.input})` : ""}</p>
         <p className="mt-2 text-xs text-neutral-600 dark:text-neutral-400">
           What was in front of the model when it asked for this, from the run's signed record and the content it kept
@@ -95,15 +136,7 @@ export function EvidencePanel({ evidence, chosen, onGo, onClose, reading = false
               {evidence.items.map((i) => <Item key={i.key} item={i} chosen={chosen === i.block} onGo={onGo} />)}
             </ol>
           </>)}
-        {evidence.machine.length > 0 && (
-          <>
-            <h3 className="mb-2 mt-4 text-xs font-semibold text-neutral-500" data-testid="evidence-machine">
-              On the machine since the model's previous call ({evidence.machine.length}): what happened, not
-              necessarily what the model read</h3>
-            <ol className="space-y-2">
-              {evidence.machine.map((i) => <Item key={i.key} item={i} chosen={chosen === i.block} onGo={onGo} />)}
-            </ol>
-          </>)}
+        {evidence.machine.length > 0 && <Machine items={evidence.machine} chosen={chosen} onGo={onGo} />}
       </div>
     </aside>
   );

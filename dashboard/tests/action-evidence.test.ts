@@ -141,3 +141,37 @@ group("requests recorded in real runs", () => {
     expect(items[2]?.text).toContain("sunny in Paris");
   });
 });
+
+group("a request Codex really sent (its texts left out of the fixture)", () => {
+  it("reads custom tool calls and their outputs, and skips tool definitions", () => {
+    const { items } = contextOf(bytes(recorded.codex));
+    const roles = items.map((i) => i.role);
+    expect(roles.filter((r) => r === "instructions")).toHaveLength(4);
+    expect(roles.slice(-2)).toEqual(["assistant", "tool"]);
+    const call = items.at(-2)?.calls?.[0];
+    expect(call?.name).toBe("exec");
+    expect(call?.input).toContain("tools.exec_command");
+    const result = items.at(-1);
+    expect(result?.answers).toBe(call?.id);
+    expect(result?.text).toContain("notes.txt");
+    expect(items.some((i) => i.text.includes("First run ls on its own"))).toBe(true);
+  });
+});
+
+group("what the watch saw, for an action", () => {
+  it("merges the same call into one line, counted, and keeps where it was", () => {
+    const c = (n: number) => `hmac-sha256:${String(n).padStart(64, "0")}`;
+    const kept = new Map([[c(1), bytes("/usr/bin/ls")], [c(2), bytes("/work")]]);
+    const nodes: Node[] = [
+      node("M0", "model_call", "model-gateway", 10, { request: c(9), response: c(8) }),
+      node("V0", "activity", "watch", 20, { entries: [
+        { op: "exec", target: c(1), place: "system", process: 2, count: 1 },
+        { op: "list", target: c(2), place: "work", process: 2, count: 2 }] }),
+      node("V1", "activity", "watch", 25, { entries: [{ op: "list", target: c(2), place: "work", process: 2, count: 3 }] }),
+      node("M1", "model_call", "model-gateway", 30, { request: c(7), response: c(6), requested_tools: [{ tool: "x", args: c(5) }] }),
+    ];
+    const e = evidenceFor(nodes, kept, nodes[3] as Node, 0);
+    expect(e.machine.map((m) => [m.title, m.place, m.times, m.block])).toEqual([
+      ["exec /usr/bin/ls", "system", 1, "V0"], ["list /work", "work", 5, "V0"]]);
+  });
+});

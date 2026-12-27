@@ -65,11 +65,18 @@ export function contextOf(request: Uint8Array | undefined): { items: ContextItem
     if (typeof body.instructions === "string") push("instructions", body.instructions);
     const input = typeof body.input === "string" ? [{ type: "message", role: "user", content: body.input }] : body.input;
     for (const it of Array.isArray(input) ? input : []) {
-      if (it?.type === "function_call") {
+      if (it?.type === "function_call" || it?.type === "custom_tool_call") {
+        // A custom (free-form) tool's input is text; a function's, JSON arguments.
+        const input = it.type === "custom_tool_call" ? String(it.input ?? "") : json(it.arguments);
         items.push({ role: "assistant", text: "", calls: [{ id: String(it.call_id ?? it.id ?? ""), name: String(it.name ?? ""),
-                                                           input: json(it.arguments) }] });
-      } else if (it?.type === "function_call_output") {
-        push("tool", typeof it.output === "string" ? it.output : json(it.output), { answers: String(it.call_id ?? "") });
+                                                           input }] });
+      } else if (it?.type === "function_call_output" || it?.type === "custom_tool_call_output") {
+        // An output is text, or a list of parts.
+        push("tool", Array.isArray(it.output) ? it.output : typeof it.output === "string" ? it.output : json(it.output),
+             { answers: String(it.call_id ?? "") });
+      } else if (it?.type === "reasoning" || it?.type === "additional_tools") {
+        // The model's own reasoning (encrypted, not readable here) and tool definitions: not evidence.
+        continue;
       } else if (it?.type === "message" || it?.role) {
         const role = it.role === "assistant" ? "assistant" : it.role === "system" || it.role === "developer"
           ? "instructions" : "user";
@@ -131,7 +138,15 @@ export interface EvidenceItem {
   error?: boolean;
   /** More about it, for View more detail. */
   details: { label: string; value: string }[];
+  /** Machine: where it was, as the watch classed it, and how many such calls. */
+  place?: string;
+  times?: number;
 }
+
+/** Places on the machine where a call is worth a look; the rest (system
+ * libraries, devices, the agent's own files, temporary files, the run's own
+ * edges, name lookups) are routine for any program. */
+export const NOTABLE_PLACES = new Set(["work", "home", "private", "internet", "other", "controls", "local"]);
 
 export interface Evidence {
   /** The model call that asked for the action, and the action's position in it. */
@@ -268,17 +283,28 @@ export function evidenceFor(nodes: readonly Node[], kept: Kept, model: Node, ind
   // What the watch saw since the model's previous call, up to this one.
   const since = models.length ? Math.max(...models.map(at)) : -Infinity;
   const machine: EvidenceItem[] = [];
+  const seen = new Map<string, EvidenceItem>();
   for (const n of nodes) {
     if (n.block.kind !== "activity" || n.block.edge !== "watch" || at(n) <= since || at(n) > at(model)) continue;
     const entries = (n.block.body as { entries?: Record<string, unknown>[] }).entries ?? [];
     entries.forEach((e, i) => {
       const target = keptText(kept, e.target);
-      machine.push({
-        key: `${n.digest}:${i}`, kind: "machine", fresh: true, origins: [], block: n.digest,
-        title: `${String(e.op)} ${target ?? "(not kept)"}`, text: target ?? "", source: `the watch, ${String(e.place)}`,
+      const count = typeof e.count === "number" ? e.count : 1;
+      const same = `${String(e.op)}\u0000${target ?? String(e.target)}`;
+      const known = seen.get(same);
+      if (known) {  // the same call again: one line, counted
+        known.times = (known.times ?? 1) + count;
+        return;
+      }
+      const item: EvidenceItem = {
+        key: `${n.digest}:${i}`, kind: "machine", fresh: true, origins: [], block: n.digest, place: String(e.place),
+        times: count, title: `${String(e.op)} ${target ?? "(not kept)"}`, text: "",  // the title says it all
+        source: `the watch, ${String(e.place)}`,
         details: [{ label: "place", value: String(e.place) }, { label: "process", value: String(e.process) },
                   ...(e.held ? [{ label: "held", value: JSON.stringify(e.held) }] : [])],
-      });
+      };
+      seen.set(same, item);
+      machine.push(item);
     });
   }
   return { model: model.digest, index, tool: String(action.tool ?? ""), input: inputText, items, machine, notes };
