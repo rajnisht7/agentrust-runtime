@@ -55,6 +55,7 @@ from agentrust_runtime import controls as controls_file
 from agentrust_runtime import approvers as passkeys
 from agentrust_runtime import hosts as servers
 from agentrust_runtime import tpm
+from agentrust_runtime.identity import identity
 
 #: Where each provider's SDK sends requests unless told otherwise.
 PROVIDER_URLS = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
@@ -82,6 +83,8 @@ class Profile:
     #: Arguments after its name, from the run's environment: what points it at
     #: the gateway when no base URL variable does.
     arguments: Callable[[Mapping[str, str]], list[str]] | None = None
+    #: It answers --version (the run signs what it says).
+    versioned: bool = False
     #: More arguments when a person may hold its calls (--approvals): what keeps
     #: it waiting as long as that takes.
     waiting: tuple[str, ...] = ()
@@ -124,7 +127,8 @@ PROFILES = {
         "claude", "Claude Code", ("anthropic",),
         (TOOLS_UNWATCHED,),
         own=(".claude", ".claude.json", ".claude.json.backup", ".cache/claude",
-             ".cache/claude-cli-nodejs", ".local/share/claude", ".local/state/claude")),
+             ".cache/claude-cli-nodejs", ".local/share/claude", ".local/state/claude"),
+        versioned=True),
     "codex": Profile(
         "codex", "Codex CLI", ("openai",),
         (TOOLS_UNWATCHED,
@@ -134,7 +138,7 @@ PROFILES = {
         # comment is not one), and re-sends the request. While a person decides,
         # nothing comes; a model that stalls is cut off by the gateway (600 s).
         waiting=("-c", "model_providers.agentrust.stream_idle_timeout_ms=86400000"),
-        own=(".codex",)),
+        own=(".codex",), versioned=True),
 }
 
 
@@ -679,7 +683,8 @@ def launch(argv: Sequence[str], environ: Mapping[str, str] | None = None,
                 watch=new_watch(),
                 controls=controls_file.with_run(rules, added) or None, continues=continues,
                 restartable=True, relaunch=list(argv), own_rules=added, ledger=book,
-                attest=tpm.attester(config_dir(environ)), honeytokens=options.honeytokens)
+                attest=tpm.attester(config_dir(environ)), honeytokens=options.honeytokens,
+                agent=identity(command, profile.name, ask_version=profile.versioned))
         except (OSError, ValueError, RunError) as exc:
             say(str(exc))
             return EXIT_SETUP

@@ -74,6 +74,7 @@ def test_a_buffered_call_passes_through_and_is_signed(both, openai_upstream):
         "usage": {"input_tokens": 17, "output_tokens": 29},
         "status": 200,
         "error": False,
+        "provider": "127.0.0.1",  # the upstream's host
     }
     assert run.verify() == {"classification": "verified", "codes": []}
 

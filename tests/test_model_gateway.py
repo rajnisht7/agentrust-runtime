@@ -85,6 +85,7 @@ def test_a_buffered_call_passes_through_and_is_signed(gateway):
         "usage": {"input_tokens": 21, "output_tokens": 34},
         "status": 200,
         "error": False,
+        "provider": "127.0.0.1",  # the upstream's host
     }
     assert run.verify() == {"classification": "verified", "codes": []}
 

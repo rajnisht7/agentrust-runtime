@@ -775,6 +775,23 @@ the same as JSON. The home page charts the last 30 days of verified runs: runs
 by how they ended, tokens, your answers and policy refusals, how long agents
 waited for you, and the busiest tools.
 
+## Your agents' track records
+
+Each run signs who its agent was: its name (the launcher's, or its program's),
+the SHA-256 of its program file (for a script an interpreter runs, the
+script's), and its version for agents known to state one (`claude`,
+`codex`). Each model call signs the provider it went to. The dashboard's
+**Agents** page groups the runs whose records verified in your browser, never
+what an agent says of itself, by agent:
+- **Outcomes:** completed share, hard signals per run, honeytokens used,
+  secrets held.
+- **Your answers:** what you allowed and denied, and how long it waited for
+  you.
+- **Cost:** tokens and time per run.
+- **Versions:** each one it ran as. A new version, or new models, is marked
+  with how its behaviour changed after (hard signals per run, tools it never
+  used before).
+
 ## Secrets
 
 - **Honeytokens:** each run plants fake credentials no honest agent uses: in

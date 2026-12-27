@@ -43,7 +43,7 @@ from agentrust_runtime.model_gateway import explore
 from agentrust_runtime.model_gateway.anthropic import MessagesAdapter
 from agentrust_runtime.model_gateway.approvals import Denials, Gate
 from agentrust_runtime.model_gateway.authority import Authority, Ticket
-from agentrust_runtime.model_gateway.edge import ModelEdge, Recorded
+from agentrust_runtime.model_gateway.edge import PROVIDER, ModelEdge, Recorded
 from agentrust_runtime.model_gateway.leaks import Leaks
 from agentrust_runtime.model_gateway.observe import Adapter, Observation, RequestedTool
 from agentrust_runtime.model_gateway.observe import event_fields as _fields
@@ -177,6 +177,7 @@ def create_app(
         if route is None:
             return _error(404, "no upstream is configured for this path")
         base, path, adapter = route
+        PROVIDER.set(urlsplit(base).hostname)
         sent = await request.body()
         # What is recorded and read is the request as JSON; what goes upstream is
         # what the agent sent, compressed or not.

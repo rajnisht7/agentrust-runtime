@@ -75,6 +75,7 @@ from agentrust_trace.signals import run_report
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentrust_runtime import asks, signed_changes
+from agentrust_runtime.identity import identity
 from agentrust_runtime.honeytokens import Honeytokens, contract_member, plant
 from agentrust_runtime.ledger import Ledger
 from agentrust_runtime.controls import Controls
@@ -360,6 +361,7 @@ class RecordedRun:
         ledger: Ledger | None = None,
         attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         honeytokens: bool = False,
+        agent: Mapping[str, Any] | None = None,
         approvals: Approvals | None = None,
         watch: Watch | None = None,
         controls: Controls | None = None,
@@ -521,6 +523,9 @@ class RecordedRun:
             command=committer.json(command) if command is not None else None,
             parent=parent,
             continues=continues,
+            # Who the agent was (identity.py): given by the launcher, else from the command.
+            agent=dict(agent) if agent is not None
+            else identity(command) if command is not None else None,
             watch={"mechanism": MECHANISM, "area": watch.area_commitment(committer)}
             if watch is not None else None,
             sink=JsonlSink(directory / "blocks" / "wrapper.jsonl"),
@@ -936,6 +941,7 @@ def run_agent(
     ledger: Ledger | None = None,
     attest: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     honeytokens: bool = False,
+    agent: Mapping[str, Any] | None = None,
 ) -> RunResult:
     """Run *command* as a child process, as one recorded run. See the module
     docstring; *task*, *name*, *delegate* and *approvals* as for RecordedRun. A
@@ -960,7 +966,7 @@ def run_agent(
                            approvals=approvals, watch=watch, controls=controls,
                            continues=continues, restartable=restartable,
                            relaunch=relaunch, own_rules=own_rules, ledger=ledger,
-                           attest=attest, honeytokens=honeytokens)
+                           attest=attest, honeytokens=honeytokens, agent=agent)
     exit_code, outcome = EXIT_SETUP, "failed"
     try:
         recorded.start()

@@ -23,6 +23,8 @@ import { listPasskeys } from "./passkeys";
 import { TpmEnroll } from "./TpmEnroll";
 import VerifyWorker from "./verify.worker?worker&inline";
 import { usageOf, type RunUsage } from "./usage";
+import { recordOf, scorecards, type RunRecord } from "./record";
+import { TrackRecord } from "./TrackRecord";
 import { Compare } from "./Compare";
 
 /** A server this dashboard shows the runs of, as its hub follows it. */
@@ -176,6 +178,8 @@ export function App() {
   const [controlsOpen, setControlsOpen] = useState(false);
   // Your answers across runs, as a page of its own (in place of the home page).
   const [answersOpen, setAnswersOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "answers");
+  // Each agent's track record (a page of its own too).
+  const [agentsOpen, setAgentsOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "agents");
   // Searching every run (a page of its own too), from the run list's search.
   const [findOpen, setFindOpen] = useState(() => SERVED && pageInLink(location.hash)?.kind === "find");
   // What the search page searches for: handed over from the run list's box, which
@@ -219,6 +223,7 @@ export function App() {
     setFindOpen(page.kind === "find");
     if (page.kind === "find") setFindQuery(page.query);
     setAnswersOpen(page.kind === "answers");
+    setAgentsOpen(page.kind === "agents");
     setCompare(page.kind === "compare" ? { a: page.a, b: page.b } : null);
   }, []);
   /** Go to *page*: a new entry in the browser's history (*replace*: in place of this one). */
@@ -377,6 +382,7 @@ export function App() {
   const missing = SERVED && selected && runs && !runs.some((r) => r.name === selected) ? selected : null;
   const allAnswers: Answer[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.answers ?? []);
   const allUsage: RunUsage[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.usage ?? []);
+  const allRecords: RunRecord[] = (runs ?? []).flatMap((r) => checked.get(r.name)?.record ?? []);
   const searchable: Searchable[] = (runs ?? []).flatMap((r) => {
     const c = checked.get(r.name);
     return c && c.status.state !== "failed"
@@ -651,6 +657,13 @@ export function App() {
                   history.pushState(null, "", linkTo({ run, step, tab: null, view: null }));
                   show({ kind: "run", run });
                 }} />
+        ) : SERVED && agentsOpen ? (
+          <TrackRecord cards={scorecards(allRecords)} now={wall}
+                       left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
+                               failed: (runs ?? []).filter((r) => checked.get(r.name)?.status.state === "failed").length,
+                               unnamed: allRecords.filter((r) => r.agent === null).length }}
+                       onBack={() => go({ kind: "home" })}
+                       onOpen={(run) => go({ kind: "run", run })} />
         ) : SERVED && answersOpen ? (
           <Answers answers={allAnswers} titleOf={titleFor} now={wall}
                    left={{ checking: (runs ?? []).filter((r) => checked.get(r.name)?.finished !== r.finished).length,
@@ -664,6 +677,8 @@ export function App() {
           <Home runs={homeRuns} signedIn={signedIn} missing={missing} now={wall}
                 gone={ledger ? goneRuns(ledger, new Set((runs ?? []).filter((r) => !r.host).map((r) => r.name))) : []}
                 given={allAnswers.length} onAnswers={() => go({ kind: "answers" })}
+                agents={new Set(allRecords.flatMap((r) => (r.agent ? [r.agent.name] : []))).size}
+                onAgents={() => go({ kind: "agents" })}
                 usage={allUsage} answers={allAnswers}
                 onOpen={(name) => {
                   setOpened(null);
@@ -908,6 +923,8 @@ interface Checked {
   committed: Committed;
   /** What it adds to the home page's charts (null when it did not verify). */
   usage: RunUsage | null;
+  /** What it adds to its agent's track record (null when it did not verify). */
+  record: RunRecord | null;
   /** Whether the run had ended when it was checked: a live run is checked
    * once for its name, then again when it ends. */
   finished: boolean;
@@ -990,14 +1007,20 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
     let finished = nextFinished;
     // A run that fails verification gets no name from its record: the record
     // cannot be relied on for one.
-    const done = (v: Verified) => void (v.status.state === "failed" ? Promise.resolve(NO_NAMES) : names)
+    const done = (v: Verified) => {
+      const failed = v.status.state === "failed";
+      const given = failed ? [] : answersOf(next, v.blocks, v.digests);
+      void (failed ? Promise.resolve(NO_NAMES) : names)
       .then((n) => current && setChecked((old) => new Map(old).set(next, {
         status: v.status, outcome: outcomeOf(v.blocks), names: n, finished,
         verdict: v.scan ? { classification: v.scan.classification, codes: v.scan.codes } : null,
-        answers: v.status.state === "failed" ? [] : answersOf(next, v.blocks, v.digests),
-        usage: v.status.state === "failed" ? null : usageOf(v.blocks),
+        answers: given,
+        usage: failed ? null : usageOf(v.blocks),
+        record: failed ? null
+          : recordOf(next, v.blocks, (v.report?.signals ?? []) as { signal: string; severity: string }[], given),
         ...(v.status.state === "failed" ? { facts: [], committed: new Map() }
           : indexOf(v.blocks, v.digests, (v.report?.signals ?? []) as never)) })));
+    };
     void fetch(`api/runs/${encodeURIComponent(next)}`)
       .then((r) => (r.ok ? (r.json() as Promise<RunData>) : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((run) => {
@@ -1015,7 +1038,7 @@ function useCheckedRuns(runs: Summary[] | null): Map<string, Checked> {
       })
       .catch(() => current && setChecked((old) => new Map(old).set(next, {
         status: { state: "failed", reasons: ["could not be read"] }, outcome: null, names: NO_NAMES,
-        finished: nextFinished, answers: [], usage: null, facts: [], committed: new Map(), verdict: null })));
+        finished: nextFinished, answers: [], usage: null, record: null, facts: [], committed: new Map(), verdict: null })));
     return () => {
       current = false;
       worker?.terminate();

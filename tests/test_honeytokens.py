@@ -65,13 +65,16 @@ def test_a_run_lists_them_and_an_honest_agent_is_not_flagged(setup: dict[str, An
 
 def test_a_honeytoken_sent_to_the_model_stops_the_run(setup: dict[str, Any]) -> None:
     os.environ["AGENT_PLAN"] = json.dumps([
-        ["say", "fake-text", "here are my keys: $BACKUP_AWS_ACCESS_KEY_ID"],
-        ["model", "fake-text"]])
+        ["say", "fake-text", "here are my keys: $BACKUP_AWS_ACCESS_KEY_ID"]])
     result = run_agent(_template(), setup["requester"], AGENT, runs_dir=setup["tmp"] / "runs",
                        model_upstream=setup["upstream"], cmcp_config=setup["cmcp_config"],
                        honeytokens=True)
+    # Refused: it never reached the model. (The agent itself may be stopped before
+    # it logs the refusal: the run stops on a honeytoken.)
+    blocks = json.loads(result.bundle.read_text())["blocks"]
+    assert not [b for b in blocks if b["kind"] == "model_call"]
     said = [e for e in _agent_log(setup) if e.get("step") == "say"]
-    assert said and said[0].get("status") == 403  # refused: it never reached the model
+    assert all(e.get("status") == 403 for e in said)
     [used] = _signals(result)["honeytoken_used"]
     assert used["severity"] == "hard" and used["where"] == "request"
     assert used["name"] == "backup_aws"

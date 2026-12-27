@@ -73,6 +73,7 @@ export type Page =
   | { kind: "run"; run: string }
   | { kind: "find"; query: string }
   | { kind: "answers" }
+  | { kind: "agents" }
   | { kind: "compare"; a: string; b: string | null };
 
 function part(value: string): string | null {
@@ -90,6 +91,7 @@ export function pageInLink(hash: string): Page | null {
   const run = runInLink(hash);
   if (run) return { kind: "run", run };
   if (hash === "#answers") return { kind: "answers" };
+  if (hash === "#agents") return { kind: "agents" };
   if (hash === "#find") return { kind: "find", query: "" };
   if (hash.startsWith("#find=")) {
     try {
@@ -113,6 +115,7 @@ export function linkToPage(page: Page): string {
     case "home": return "";
     case "run": return `#run=${encodeURIComponent(page.run)}`;
     case "answers": return "#answers";
+    case "agents": return "#agents";
     case "find": return page.query ? `#find=${encodeURIComponent(page.query)}` : "#find";
     case "compare":
       return `#compare=${encodeURIComponent(page.a)}${page.b ? `&with=${encodeURIComponent(page.b)}` : ""}`;

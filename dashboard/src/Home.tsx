@@ -22,7 +22,7 @@ export interface HomeRun {
 /** The home page: what needs the person first, then what is running, then
  * what went wrong lately, then the latest runs; and how to record an agent. */
 export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, usage = [], answers: yourAnswers = [],
-                      gone = [] }: {
+                      gone = [], agents = 0, onAgents }: {
   runs: readonly HomeRun[];
   /** Runs this machine's ledger has whose folder is gone. */
   gone?: readonly LedgerRun[];
@@ -33,6 +33,9 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
   /** How many answers you gave across the runs, and opening the page of them. */
   given: number;
   onAnswers: () => void;
+  /** How many agents the verified runs name, and opening their track records. */
+  agents?: number;
+  onAgents?: () => void;
   /** Whether this browser may answer (null: not known yet). */
   signedIn: boolean | null;
   /** The run a link named that is not here, if any. */
@@ -77,7 +80,7 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
         )}
         <h2 className="text-xl font-semibold text-neutral-900 dark:text-neutral-100">Your agents' runs</h2>
         <p className="mt-0.5 text-sm text-neutral-500">Every run is verified here, in this browser, from what its edges signed.</p>
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6" data-testid="home-counts">
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7" data-testid="home-counts">
           <Tile label="Needs you" value={waiting.length} tone={waiting.length ? "ask" : "muted"} hint="Runs waiting for your answer" />
           <Tile label="Live" value={live.length} tone={live.length ? "live" : "muted"} hint="Runs still being recorded" />
           <Tile label="Problems" value={problems.length} tone={problems.length ? "bad" : "muted"} hint="Runs where a hard rule fired, verification failed, or the record is truncated" />
@@ -85,6 +88,9 @@ export function Home({ runs, onOpen, signedIn, missing, now, given, onAnswers, u
           <Tile label="All runs" value={runs.length} tone="muted" hint="Runs in this dashboard's folder, sub-runs included" />
           <Tile label="Approval history" value={given} tone="muted" onClick={onAnswers} testId="home-answers"
                 hint="Everything you allowed or denied, across your runs: open the list" />
+          {onAgents && (
+            <Tile label="Agents" value={agents} tone="muted" onClick={onAgents} testId="home-agents"
+                  hint="Each agent's track record, versions and how it changed: open them" />)}
         </div>
 
         {waiting.length > 0 && (

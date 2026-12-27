@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import threading
 from collections.abc import Mapping
@@ -33,6 +34,11 @@ class Recorded:
     requested: list[dict[str, str]] = field(default_factory=list)
     #: Its place on the gateway's chain.
     seq: int = -1
+
+
+#: The host of the upstream the current request goes to (set by the gateway for
+#: each request; every call it records for that request names it).
+PROVIDER: contextvars.ContextVar[str | None] = contextvars.ContextVar("provider", default=None)
 
 
 class ModelEdge:
@@ -146,6 +152,9 @@ class ModelEdge:
             body["explores"] = explores
         if self._instructions and any(text in request for text in self._instructions):
             body["preferred"] = True
+        host = PROVIDER.get()
+        if host:  # where the call went: the upstream's host
+            body["provider"] = identifier(host)[0]
         block = self._live.append(
             "model_call", body, parents=after, provenance=provenance or None,
             duration_ms=duration_ms,
