@@ -4,6 +4,55 @@ Edges that record an agent run as signed behavior-trace blocks
 (trace-spec `docs/rfcs/behavior-trace.md`). Each edge is a point the agent has to
 pass through; what it records is observed there, not reported by the agent.
 
+## Screenshots
+
+The dashboard, on demo runs recorded with real models.
+
+**Home**: what needs you, problems, live runs, and how to record another agent.
+![home](docs/screenshots/01-home.png)
+
+**A run as a graph**: one lane per edge, the person's approval and denial, the "never run" action, and the "In brief" summary.
+![run graph](docs/screenshots/02-run-graph.png)
+
+**An action held for approval**: Allow, Deny or Explore, with a countdown.
+![action held for approval](docs/screenshots/03-action-held-for-approval.png)
+
+**A tool asks the person**: an MCP elicitation form answered from the dashboard.
+![tool asks for input](docs/screenshots/04-tool-asks-for-input.png)
+
+**List view**: the same run, turn by turn.
+![list view](docs/screenshots/05-list-view.png)
+
+**Timeline view**: where the time went, including waiting for the person.
+![timeline view](docs/screenshots/06-timeline-view.png)
+
+**Evidence**: what the model had in front of it when it asked for an action.
+![evidence](docs/screenshots/07-evidence.png)
+
+**A multi-agent run**: a researcher handing tasks to summarisers, verified as one group.
+![multi agent group](docs/screenshots/08-multi-agent-group.png)
+
+**A tampered run**: a tool call and its result reordered after recording. The run fails verification and the graph shows the broken links.
+![tampered run](docs/screenshots/09-tampered-run.png)
+
+**Scan**: exactly which blocks changed, checked by two verifiers that agree.
+![scan](docs/screenshots/10-scan.png)
+
+**Approval history** across runs.
+![approval history](docs/screenshots/11-approval-history.png)
+
+**Compare two runs**: figures, where they part, and how their contracts differ.
+![compare runs](docs/screenshots/12-compare-runs.png)
+
+**What if**: rules tried on a past run, with the steps they would have refused marked.
+![what if](docs/screenshots/13-what-if.png)
+
+**Controls**: rules for all agents or for one agent.
+![controls](docs/screenshots/14-controls.png)
+
+**Incidents**: findings in plain words, with review filters.
+![incidents](docs/screenshots/15-incidents.png)
+
 ## One command
 
 ```
